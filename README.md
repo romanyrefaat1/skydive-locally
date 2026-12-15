@@ -20,3 +20,4 @@ cd native-macos && swift run MacAgentNative
 # Terminal 2:
 cd core && cargo run
 ```
+# skydive-locally
