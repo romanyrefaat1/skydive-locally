@@ -1,0 +1,493 @@
+use agent_core::planner::{count_interactive_elements, Planner, StatePayload};
+use agent_core::policy::{PolicyEngine, RiskTier};
+use agent_core::schema::{ActionType, OcrElement, UiElement, UiSnapshot, VisionCapture};
+
+fn make_snapshot(elements: Vec<UiElement>) -> UiSnapshot {
+    UiSnapshot {
+        timestamp_ms: 1000,
+        app_name: "Google Chrome".into(),
+        bundle_id: "com.google.Chrome".into(),
+        pid: 123,
+        window_title: Some("Excalidraw".into()),
+        window_bounds: None,
+        elements,
+        from_notification: false,
+    }
+}
+
+fn make_el(role: &str, title: Option<&str>) -> UiElement {
+    UiElement {
+        id: format!("{role}_1"),
+        role: role.into(),
+        subrole: None,
+        title: title.map(str::to_string),
+        label: None,
+        value: None,
+        identifier: None,
+        bounds: None,
+        enabled: true,
+        focused: false,
+        actions: vec![],
+    }
+}
+
+#[test]
+fn mouse_actions_are_reversible() {
+    assert_eq!(
+        PolicyEngine::classify(ActionType::MouseClick),
+        RiskTier::Reversible
+    );
+    assert_eq!(
+        PolicyEngine::classify(ActionType::MouseDrag),
+        RiskTier::Reversible
+    );
+}
+
+#[test]
+fn weak_ax_tree_detection_ignores_window_chrome() {
+    let snap = make_snapshot(vec![
+        make_el("AXWindow", Some("Excalidraw")),
+        make_el("AXCloseButton", None),
+        make_el("AXMinimizeButton", None),
+        make_el("AXFullScreenButton", None),
+        make_el("AXButton", Some("Share")),
+    ]);
+    assert_eq!(count_interactive_elements(&snap), 1);
+}
+
+#[test]
+fn ocr_prompt_injection_renders_center_coordinates() {
+    let snap = make_snapshot(vec![]);
+    let cap = VisionCapture {
+        ocr_elements: vec![OcrElement {
+            text: "Create new post".into(),
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 20.0,
+        }],
+        image_base64: None,
+        window_width: 1200.0,
+        window_height: 800.0,
+        window_x: 0.0,
+        window_y: 0.0,
+        image_pixel_width: 0.0,
+        image_pixel_height: 0.0,
+    };
+
+    let prompt = Planner::<agent_core::llm::OpenAiCompatClient>::build_user_prompt_with_ocr(
+        "Click create new post",
+        StatePayload::Full(&snap),
+        Some(&cap),
+        None,
+    )
+    .expect("prompt builds");
+
+    assert!(prompt.contains("<OCR_VISIBLE_TEXT>"));
+    assert!(prompt.contains("Create new post"));
+    assert!(prompt.contains("\"cx\":140"));
+    assert!(prompt.contains("\"cy\":210"));
+}
+
+#[test]
+fn extract_write_payload_handles_app_prefix_and_asr_right() {
+    assert_eq!(
+        agent_core::router::extract_write_payload("in Notion, write hello").as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        agent_core::router::extract_write_payload("And notion right, hello.").as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        agent_core::router::extract_write_payload("Right hello in notion.").as_deref(),
+        Some("hello")
+    );
+}
+
+#[test]
+fn macro_cache_records_and_replays_by_bundle_and_intent() {
+    use agent_core::macro_cache::MacroCache;
+    use agent_core::schema::{Action, ActionTarget};
+    let tmp = std::env::temp_dir().join("mac_agent_macro_test.json");
+    let _ = std::fs::remove_file(&tmp);
+    let mut cache = MacroCache::load(tmp.clone());
+    let act = Action {
+        id: "m1".into(),
+        action: ActionType::PressShortcut,
+        target: ActionTarget::None,
+        params: Default::default(),
+        preconditions: Default::default(),
+        expected_result: Default::default(),
+    };
+    cache.record("notion.id", "Create a new page", vec![act]);
+    let found = cache.lookup("notion.id", "create a new page!");
+    assert!(found.is_some());
+    assert_eq!(found.unwrap().len(), 1);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn shortcut_policy_blocks_unsupported_app_shortcuts() {
+    use agent_core::policy::validate_app_shortcut;
+    assert!(validate_app_shortcut("command+n", Some("com.apple.Safari")).is_some());
+    assert!(validate_app_shortcut("command+s", Some("com.apple.Safari")).is_some());
+    assert!(validate_app_shortcut("command+t", Some("com.apple.Safari")).is_none());
+    assert!(validate_app_shortcut("command+n", Some("com.apple.TextEdit")).is_none());
+    assert!(validate_app_shortcut("command+k", Some("com.apple.Safari")).is_some());
+}
+
+#[test]
+fn natural_field_write_extracts_subject_and_payload() {
+    let (hint, payload) = agent_core::router::extract_write_with_field(
+        "I want the subject of the new message to be Hi, I'm Romany",
+    )
+    .expect("should match");
+    assert_eq!(hint.as_deref(), Some("subject"));
+    assert_eq!(payload, "Hi, I'm Romany");
+}
+
+#[test]
+fn visual_vlm_predictor_skips_labeled_ax_and_triggers_on_spatial_or_missing() {
+    use agent_core::planner::needs_visual_vlm;
+    let snap = make_snapshot(vec![
+        make_el("AXButton", Some("Compose")),
+        make_el("AXButton", Some("Inbox")),
+        make_el("AXButton", Some("Sent")),
+        make_el("AXButton", Some("Drafts")),
+        make_el("AXTextField", Some("Search")),
+    ]);
+    assert!(!needs_visual_vlm("Click Compose", &snap, None));
+    assert!(needs_visual_vlm(
+        "Click the button next to my profile",
+        &snap,
+        None
+    ));
+    assert!(needs_visual_vlm("Click the trash icon", &snap, None));
+
+    let vscode = make_snapshot(vec![make_el("AXButton", Some("Split Terminal"))]);
+    assert!(needs_visual_vlm(
+        "Open a new tab and click Compose after you open it",
+        &vscode,
+        None
+    ));
+
+    let prompt = Planner::<agent_core::llm::OpenAiCompatClient>::build_user_prompt(
+        "Click Compose",
+        StatePayload::Full(&snap),
+        None,
+    )
+    .expect("prompt builds");
+    assert!(prompt.contains("No screenshot, OCR elements, or numbered SOM targets"));
+}
+
+#[test]
+fn planner_limits_each_turn_to_one_action_before_reobservation() {
+    use agent_core::planner::{limit_plan_to_next_action, PlannerPlan};
+    use agent_core::schema::{Action, ActionTarget, ActionType, ExpectedResult, Precondition};
+
+    let action = Action {
+        id: "open_site".into(),
+        action: ActionType::OpenUrl,
+        target: ActionTarget::None,
+        params: Default::default(),
+        preconditions: Precondition::default(),
+        expected_result: ExpectedResult::default(),
+    };
+    let mut plan = PlannerPlan {
+        done: false,
+        summary: "Open the site, then interact with it".into(),
+        actions: vec![action.clone(), action],
+    };
+
+    limit_plan_to_next_action(&mut plan);
+
+    assert_eq!(plan.actions.len(), 1);
+}
+
+#[test]
+fn phonetic_lm_disambiguates_right_write_and_screen_names() {
+    use agent_core::phonetic_lm::PhoneticLm;
+    let lm = PhoneticLm::new();
+    assert_eq!(lm.disambiguate("right hello", &[]), "write hello");
+    assert_eq!(lm.disambiguate("right high", &[]), "write hi");
+    assert_eq!(
+        lm.disambiguate("click right arrow", &[]),
+        "click right arrow"
+    );
+    assert_eq!(
+        lm.disambiguate("Hi, I'm Romani", &["Romany Refaat".to_string()]),
+        "Hi, I'm Romany"
+    );
+}
+
+#[test]
+fn som_target_resolves_to_box_center_and_rejects_unknown_index() {
+    use agent_core::planner::resolve_som_targets;
+    use agent_core::schema::{Action, ActionTarget, ActionType, ExpectedResult, Precondition};
+
+    let cap = VisionCapture {
+        ocr_elements: vec![
+            OcrElement {
+                text: "Compose".into(),
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+            },
+            OcrElement {
+                text: "[box]".into(),
+                x: 300.0,
+                y: 400.0,
+                width: 50.0,
+                height: 50.0,
+            },
+        ],
+        image_base64: None,
+        window_width: 1200.0,
+        window_height: 800.0,
+        window_x: 0.0,
+        window_y: 0.0,
+        image_pixel_width: 0.0,
+        image_pixel_height: 0.0,
+    };
+
+    let mut actions = vec![Action {
+        id: "click_som_2".into(),
+        action: ActionType::MouseClick,
+        target: ActionTarget::Som { index: 2 },
+        params: Default::default(),
+        preconditions: Precondition::default(),
+        expected_result: ExpectedResult::default(),
+    }];
+    resolve_som_targets(&mut actions, Some(&cap)).expect("som 2 resolves");
+    assert_eq!(
+        actions[0].target,
+        ActionTarget::Coordinates { x: 325.0, y: 425.0 }
+    );
+    let mut no_ocr = actions.clone();
+    no_ocr[0].target = ActionTarget::Som { index: 1 };
+    assert!(resolve_som_targets(&mut no_ocr, None).is_err());
+
+    let mut bad = vec![Action {
+        id: "click_som_99".into(),
+        action: ActionType::MouseClick,
+        target: ActionTarget::Som { index: 99 },
+        params: Default::default(),
+        preconditions: Precondition::default(),
+        expected_result: ExpectedResult::default(),
+    }];
+    assert!(resolve_som_targets(&mut bad, Some(&cap)).is_err());
+}
+
+#[test]
+fn prompt_omits_massive_ax_tree_and_keeps_header_and_focused() {
+    let mut focused = make_el("AXTextField", Some("Subject"));
+    focused.focused = true;
+    let snap = make_snapshot(vec![
+        make_el("AXButton", Some("UnfocusedButtonOne")),
+        make_el("AXButton", Some("UnfocusedButtonTwo")),
+        focused,
+    ]);
+    let prompt = Planner::<agent_core::llm::OpenAiCompatClient>::build_user_prompt_with_ocr(
+        "Type hello",
+        StatePayload::Full(&snap),
+        None,
+        None,
+    )
+    .expect("prompt builds");
+
+    assert!(prompt.contains("focused="));
+    assert!(prompt.contains("Subject"));
+    assert!(prompt.contains("<ACTIONABLE_AX_ELEMENTS>"));
+    assert!(prompt.contains("UnfocusedButtonOne"));
+    assert!(prompt.contains("UnfocusedButtonTwo"));
+}
+
+#[test]
+fn filler_utterances_are_filtered_out() {
+    use agent_core::voice::is_filler_utterance;
+    assert!(is_filler_utterance("Yeah, maybe."));
+    assert!(is_filler_utterance("um okay"));
+    assert!(is_filler_utterance("Hold on"));
+    assert!(is_filler_utterance("uh"));
+    assert!(!is_filler_utterance("Click Compose"));
+    assert!(!is_filler_utterance("Open Safari"));
+}
+
+#[test]
+fn command_splitter_parses_split_and_cant_split_json() {
+    use agent_core::llm::{CommandSplitter, CommandStepStrategy};
+
+    let ok = CommandSplitter::parse_split_json(
+        r#"{"can_split": true, "steps": ["open Safari", "open github.com"]}"#,
+    )
+    .expect("should split");
+    assert_eq!(ok, vec!["open Safari", "open github.com"]);
+
+    assert!(CommandSplitter::parse_split_json(r#"{"can_split": false, "steps": []}"#).is_none());
+
+    assert!(CommandSplitter::parse_split_json(
+        r#"{"can_split": true, "steps": ["only one step"]}"#
+    )
+    .is_none());
+
+    let plan = CommandSplitter::parse_split_plan_json(
+        r#"{"can_split":true,"steps":[{"instruction":"open a browser","strategy":"function"},{"instruction":"click the requested control","strategy":"visual"}]}"#,
+    )
+    .expect("should parse classified steps");
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0].strategy, CommandStepStrategy::Function);
+    assert_eq!(plan[1].strategy, CommandStepStrategy::Visual);
+}
+
+#[test]
+fn actionable_ax_prompt_is_small_and_includes_grounding_fields() {
+    let mut compose = make_el("AXButton", Some("Compose"));
+    compose.id = "gmail_compose".into();
+    compose.label = Some("Compose".into());
+    compose.actions = vec!["AXPress".into()];
+    compose.bounds = Some(agent_core::schema::Rect {
+        x: 24.0,
+        y: 30.0,
+        width: 110.0,
+        height: 40.0,
+    });
+    let mut unrelated = make_el("AXButton", Some("Archive"));
+    unrelated.id = "gmail_archive".into();
+    let snap = make_snapshot(vec![compose, unrelated]);
+
+    let prompt = Planner::<agent_core::llm::OpenAiCompatClient>::build_user_prompt(
+        "Click Compose",
+        StatePayload::Full(&snap),
+        None,
+    )
+    .expect("prompt builds");
+
+    assert!(prompt.contains("<ACTIONABLE_AX_ELEMENTS>"));
+    assert!(prompt.contains("\"id\":\"gmail_compose\""));
+    assert!(prompt.contains("\"role\":\"AXButton\""));
+    assert!(prompt.contains("\"label\":\"Compose\""));
+    assert!(prompt.contains("\"enabled\":true"));
+    assert!(prompt.contains("\"actions\":[\"AXPress\"]"));
+    assert!(prompt.contains("\"x\":24.0"));
+    assert!(!prompt.contains("gmail_archive"));
+}
+
+#[test]
+fn image_planner_prompt_declares_the_attached_screenshot_geometry() {
+    let snap = make_snapshot(vec![]);
+    let capture = VisionCapture {
+        ocr_elements: vec![],
+        image_base64: Some("encoded-image".into()),
+        window_width: 676.0,
+        window_height: 848.0,
+        window_x: 100.0,
+        window_y: 200.0,
+        image_pixel_width: 1352.0,
+        image_pixel_height: 1696.0,
+    };
+
+    let prompt = Planner::<agent_core::llm::OpenAiCompatClient>::build_user_prompt_with_image(
+        "Click the Compose button",
+        StatePayload::Full(&snap),
+        &capture,
+        None,
+    )
+    .expect("prompt builds");
+
+    assert!(prompt.contains("<SCREENSHOT_GEOMETRY>"));
+    assert!(prompt.contains("coordinate_space=image_pixels_top_left"));
+    assert!(prompt.contains("image=1352x1696"));
+    assert!(prompt.contains("window_origin=(100,200)"));
+    assert!(prompt.contains("screenshot is attached"));
+}
+
+#[test]
+fn compose_click_requires_matching_ax_or_grounded_screenshot_coordinates() {
+    use agent_core::planner::{resolve_visual_coordinates, validate_grounded_actions};
+    use agent_core::schema::{Action, ActionTarget, ActionType, ExpectedResult, Precondition};
+
+    let mut compose = make_el("AXButton", Some("Compose"));
+    compose.id = "gmail_compose".into();
+    compose.actions = vec!["AXPress".into()];
+    let snap = make_snapshot(vec![compose]);
+    let mut press = Action {
+        id: "press_compose".into(),
+        action: ActionType::PressElement,
+        target: ActionTarget::ElementId {
+            id: "gmail_compose".into(),
+        },
+        params: Default::default(),
+        preconditions: Precondition::default(),
+        expected_result: ExpectedResult::default(),
+    };
+    assert!(validate_grounded_actions(
+        std::slice::from_mut(&mut press),
+        "Click the Compose button in Gmail",
+        &snap,
+        None
+    )
+    .is_ok());
+
+    let mut guessed = Action {
+        id: "guessed_compose".into(),
+        action: ActionType::MouseClick,
+        target: ActionTarget::Coordinates { x: 100.0, y: 50.0 },
+        params: Default::default(),
+        preconditions: Precondition::default(),
+        expected_result: ExpectedResult::default(),
+    };
+    assert!(validate_grounded_actions(
+        std::slice::from_mut(&mut guessed),
+        "Click the Compose button in Gmail",
+        &snap,
+        None
+    )
+    .is_err());
+
+    let mut screenshot_target = make_el("AXButton", Some("Archive"));
+    screenshot_target.id = "archive".into();
+    let screenshot_snap = make_snapshot(vec![screenshot_target]);
+    let screenshot = VisionCapture {
+        ocr_elements: vec![OcrElement {
+            text: "[box]".into(),
+            x: 190.0,
+            y: 240.0,
+            width: 20.0,
+            height: 20.0,
+        }],
+        image_base64: Some("encoded-image".into()),
+        window_width: 676.0,
+        window_height: 848.0,
+        window_x: 100.0,
+        window_y: 200.0,
+        image_pixel_width: 1352.0,
+        image_pixel_height: 1696.0,
+    };
+    let mut screenshot_click = Action {
+        id: "screenshot_compose".into(),
+        action: ActionType::MouseClick,
+        target: ActionTarget::Coordinates { x: 200.0, y: 100.0 },
+        params: Default::default(),
+        preconditions: Precondition::default(),
+        expected_result: ExpectedResult::default(),
+    };
+    resolve_visual_coordinates(std::slice::from_mut(&mut screenshot_click), &screenshot)
+        .expect("pixel coordinates map to screen points");
+    assert_eq!(
+        screenshot_click.target,
+        ActionTarget::Coordinates { x: 200.0, y: 250.0 }
+    );
+    assert_eq!(
+        screenshot_click.params["grounding_source"],
+        serde_json::json!("screenshot_pixels")
+    );
+    assert!(validate_grounded_actions(
+        std::slice::from_mut(&mut screenshot_click),
+        "Click the Compose button in Gmail",
+        &screenshot_snap,
+        Some(&screenshot)
+    )
+    .is_ok());
+}

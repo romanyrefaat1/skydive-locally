@@ -1,0 +1,146 @@
+import Foundation
+
+public struct RectDTO: Codable, Equatable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct UiElementDTO: Codable, Equatable {
+    public let id: String
+    public let role: String
+    public let subrole: String?
+    public let title: String?
+    public let label: String?
+    public let value: String?
+    public let identifier: String?
+    public let bounds: RectDTO?
+    public let enabled: Bool
+    public let focused: Bool
+    public let actions: [String]
+}
+
+public struct UiSnapshotDTO: Codable, Equatable {
+    public let timestamp_ms: UInt64
+    public let app_name: String
+    public let bundle_id: String
+    public let pid: Int32
+    public let window_title: String?
+    public let window_bounds: RectDTO?
+    public let elements: [UiElementDTO]
+    public let from_notification: Bool
+}
+
+public struct PermissionStatusDTO: Codable, Equatable {
+    public let accessibility_trusted: Bool
+    public let screen_recording_granted: Bool
+    public let microphone_granted: Bool
+}
+
+public struct ActionDTO: Codable {
+    public let id: String
+    public let action: String
+    public let target: ActionTargetDTO
+    public let params: [String: JSONValue]?
+}
+
+public struct ActionTargetDTO: Codable {
+    public let kind: String
+    public let id: String?
+    public let bundle_id: String?
+    public let path: [String]?
+    public let keys: [String]?
+    public let x: Double?
+    public let y: Double?
+}
+
+public enum JSONValue: Codable, Equatable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let n = try? container.decode(Double.self) {
+            self = .number(n)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else {
+            self = .null
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try container.encode(s)
+        case .number(let n): try container.encode(n)
+        case .bool(let b): try container.encode(b)
+        case .null: try container.encodeNil()
+        }
+    }
+
+    public var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    public var numberValue: Double? {
+        if case .number(let n) = self { return n }
+        if case .string(let s) = self { return Double(s) }
+        return nil
+    }
+}
+
+public struct IpcRequestDTO: Codable {
+    public let type: String
+    public let id: String
+    public let force_refresh: Bool?
+    public let action: ActionDTO?
+    public let title: String?
+    public let detail: String?
+    public let delay_ms: UInt64?
+    public let status: String?
+    public let audio_path: String?
+    public let include_image: Bool?
+    public let request_id: String?
+}
+
+public enum StableId {
+    /// Generates a deterministic 64-bit FNV-1a hex ID for an accessibility element
+    /// using pid, role, identifier/title, and structural path.
+    public static func make(
+        pid: Int32,
+        role: String,
+        identifier: String?,
+        title: String?,
+        path: String
+    ) -> String {
+        let key = "\(pid)|\(role)|\(identifier ?? "")|\(title ?? "")|\(path)"
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return String(format: "ax_%016llx", hash)
+    }
+}
+
+public struct MenuItemDTO: Codable, Equatable {
+    public let title: String
+    public let path: [String]
+    public let enabled: Bool
+}

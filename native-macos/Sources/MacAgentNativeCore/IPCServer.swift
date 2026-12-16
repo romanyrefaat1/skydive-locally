@@ -1,0 +1,321 @@
+import Darwin
+import Foundation
+
+/// Lightweight NDJSON Unix Domain Socket server bridging Swift native APIs to the Rust agent core.
+public final class IPCServer {
+    private let socketPath: String
+    private let observer: AccessibilityObserver
+    private let executor: NativeActionExecutor
+    private let appIndex: AppIndex
+    private let voiceListener: VoiceListener?
+    private let visionFallback = VisionFallback()
+    private let captureGate = CaptureSerialGate()
+    private let captureTaskLock = NSLock()
+    private var captureTasks: [String: Task<Void, Never>] = [:]
+    private var captureTimings: [String: TimingLogger.TimingMeasurement] = [:]
+    private var listenFd: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var clientFds: [Int32] = []
+    private let clientLock = NSLock()
+    private let queue = DispatchQueue(label: "com.macagent.ipc", qos: .userInteractive)
+
+    public init(socketPath: String, observer: AccessibilityObserver, executor: NativeActionExecutor, appIndex: AppIndex, voiceListener: VoiceListener? = nil) {
+        self.socketPath = socketPath
+        self.observer = observer
+        self.executor = executor
+        self.appIndex = appIndex
+        self.voiceListener = voiceListener
+    }
+
+    public func start() throws {
+        unlink(socketPath)
+        listenFd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listenFd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = socketPath.utf8CString
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+            close(listenFd)
+            throw NSError(domain: "IPCServer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Socket path too long"])
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path.0) { ptr in
+            bytes.withUnsafeBufferPointer { buf in
+                ptr.initialize(from: buf.baseAddress!, count: buf.count)
+            }
+        }
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            close(listenFd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard listen(listenFd, 8) == 0 else {
+            close(listenFd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: listenFd, queue: queue)
+        src.setEventHandler { [weak self] in
+            self?.acceptClient()
+        }
+        src.resume()
+        acceptSource = src
+    }
+
+    private func acceptClient() {
+        let fd = accept(listenFd, nil, nil)
+        guard fd >= 0 else { return }
+        clientLock.lock()
+        clientFds.append(fd)
+        clientLock.unlock()
+
+        let readSrc = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        var buffer = Data()
+        readSrc.setEventHandler { [weak self] in
+            guard let self else { return }
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            let n = read(fd, &chunk, chunk.count)
+            if n <= 0 {
+                readSrc.cancel()
+                self.removeClient(fd)
+                close(fd)
+                return
+            }
+            buffer.append(contentsOf: chunk[0..<n])
+            while let newlineIdx = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<newlineIdx)
+                buffer.removeSubrange(0...newlineIdx)
+                self.handleLine(lineData, fd: fd)
+            }
+        }
+        readSrc.resume()
+    }
+
+    private func removeClient(_ fd: Int32) {
+        clientLock.lock()
+        clientFds.removeAll { $0 == fd }
+        clientLock.unlock()
+    }
+
+    public func broadcastEvent(_ payload: [String: Any]) {
+        let envelope: [String: Any] = ["type": "event", "event": payload]
+        guard let data = try? JSONSerialization.data(withJSONObject: envelope),
+              var line = String(data: data, encoding: .utf8) else { return }
+        line.append("\n")
+
+        clientLock.lock()
+        let fds = clientFds
+        clientLock.unlock()
+
+        let bytes = Array(line.utf8)
+        for fd in fds {
+            _ = write(fd, bytes, bytes.count)
+        }
+    }
+
+    private func handleLine(_ data: Data, fd: Int32) {
+        guard let req = try? JSONDecoder().decode(IpcRequestDTO.self, from: data) else {
+            sendResponse(fd: fd, id: "unknown", ok: false, payload: nil, error: "Invalid JSON request")
+            return
+        }
+
+        switch req.type {
+        case "ping":
+            sendResponse(fd: fd, id: req.id, ok: true, payload: ["pong": true], error: nil)
+
+        case "check_permissions":
+            let perms = PermissionManager.status(promptIfNeeded: true)
+            sendEncodableResponse(fd: fd, id: req.id, value: perms)
+
+        case "list_apps":
+            sendEncodableResponse(fd: fd, id: req.id, value: appIndex.list())
+
+        case "list_menu_items":
+            sendEncodableResponse(fd: fd, id: req.id, value: observer.listMenuItems())
+
+        case "get_snapshot":
+            let snap = observer.getSnapshot(forceRefresh: req.force_refresh ?? false)
+            sendEncodableResponse(fd: fd, id: req.id, value: snap)
+
+        case "execute_native_action":
+            guard let action = req.action else {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "Missing action")
+                return
+            }
+            do {
+                let observed = try executor.execute(action)
+                var payload: [String: Any] = [:]
+                if let observed { payload["observed_value"] = observed }
+                sendResponse(fd: fd, id: req.id, ok: true, payload: payload, error: nil)
+            } catch {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: error.localizedDescription)
+            }
+
+        case "show_confirmation":
+            let approved = ConfirmationOverlay.prompt(
+                title: req.title ?? "Confirm Action",
+                detail: req.detail ?? "",
+                delayMs: req.delay_ms ?? 1500
+            )
+            sendResponse(fd: fd, id: req.id, ok: true, payload: ["approved": approved], error: nil)
+
+        case "set_agent_status":
+            sendResponse(fd: fd, id: req.id, ok: true, payload: [:], error: nil)
+
+        case "start_voice":
+            guard let voiceListener else {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "VoiceListener not configured")
+                return
+            }
+            sendResponse(fd: fd, id: req.id, ok: true, payload: ["listening": true], error: nil)
+            Task {
+                do {
+                    try await voiceListener.startListening()
+                } catch {
+                    self.broadcastEvent([
+                        "kind": "voice_status",
+                        "state": "error",
+                        "detail": error.localizedDescription,
+                    ])
+                }
+            }
+
+        case "stop_voice":
+            voiceListener?.stopListening()
+            sendResponse(fd: fd, id: req.id, ok: true, payload: ["listening": false], error: nil)
+
+        case "capture_ocr":
+            let includeImage = req.include_image ?? false
+            startCapture(requestID: req.id, includeImage: includeImage, fd: fd)
+
+        case "cancel_capture":
+            guard let requestID = req.request_id else {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "Missing request_id")
+                return
+            }
+            cancelCapture(requestID: requestID)
+
+        case "transcribe_audio":
+            guard let voiceListener else {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "VoiceListener not configured")
+                return
+            }
+            guard let audioPath = req.audio_path, !audioPath.isEmpty else {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "Missing audio_path")
+                return
+            }
+            Task {
+                do {
+                    let text = try await voiceListener.transcribeAudioFile(path: audioPath)
+                    self.sendResponse(fd: fd, id: req.id, ok: true, payload: ["text": text], error: nil)
+                } catch {
+                    self.sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: error.localizedDescription)
+                }
+            }
+
+        default:
+            sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "Unknown request type: \(req.type)")
+        }
+    }
+
+    private func startCapture(requestID: String, includeImage: Bool, fd: Int32) {
+        let timing = TimingLogger.start(
+            "ipc.capture_ocr",
+            details: ["request_id": requestID, "include_image": includeImage]
+        )
+        captureTaskLock.lock()
+        captureTimings[requestID] = timing
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.captureGate.acquire()
+            let permitTiming = TimingLogger.start(
+                "vision.capture_permit",
+                details: ["request_id": requestID, "active_count": 1]
+            )
+            defer {
+                self.removeCaptureTask(requestID: requestID)
+            }
+            do {
+                try Task.checkCancellation()
+                let result = try await self.visionFallback.captureFrontmostWindow(
+                    requestID: requestID,
+                    includeImage: includeImage
+                )
+                try Task.checkCancellation()
+                permitTiming.finish(
+                    phase: "success",
+                    details: ["request_id": requestID, "active_count": 0]
+                )
+                timing.finish(phase: "success", details: ["request_id": requestID])
+                await self.captureGate.release()
+                self.sendEncodableResponse(fd: fd, id: requestID, value: result)
+            } catch {
+                let phase = Task.isCancelled ? "timeout" : "error"
+                permitTiming.finish(
+                    phase: phase,
+                    details: ["request_id": requestID, "active_count": 0]
+                )
+                timing.finish(
+                    phase: phase,
+                    details: ["request_id": requestID, "error": error.localizedDescription]
+                )
+                await self.captureGate.release()
+                self.sendResponse(
+                    fd: fd,
+                    id: requestID,
+                    ok: false,
+                    payload: nil,
+                    error: error.localizedDescription
+                )
+            }
+        }
+        captureTasks[requestID] = task
+        captureTaskLock.unlock()
+    }
+
+    private func removeCaptureTask(requestID: String) {
+        captureTaskLock.lock()
+        captureTasks.removeValue(forKey: requestID)
+        captureTimings.removeValue(forKey: requestID)
+        captureTaskLock.unlock()
+    }
+
+    private func cancelCapture(requestID: String) {
+        let timing = TimingLogger.start("ipc.cancel_capture", details: ["request_id": requestID])
+        captureTaskLock.lock()
+        let task = captureTasks[requestID]
+        let captureTiming = captureTimings[requestID]
+        captureTaskLock.unlock()
+        visionFallback.cancelCapture(requestID: requestID)
+        captureTiming?.finish(phase: "timeout", details: ["request_id": requestID])
+        task?.cancel()
+        timing.finish(details: ["task_found": task != nil])
+    }
+
+    private func sendEncodableResponse<T: Encodable>(fd: Int32, id: String, value: T) {
+        guard let encoded = try? JSONEncoder().encode(value),
+              let obj = try? JSONSerialization.jsonObject(with: encoded) else {
+            sendResponse(fd: fd, id: id, ok: false, payload: nil, error: "Failed to encode payload")
+            return
+        }
+        sendResponse(fd: fd, id: id, ok: true, payload: obj, error: nil)
+    }
+
+    private func sendResponse(fd: Int32, id: String, ok: Bool, payload: Any?, error: String?) {
+        var msg: [String: Any] = ["type": "response", "id": id, "ok": ok]
+        if let payload { msg["payload"] = payload }
+        if let error { msg["error"] = error }
+        guard let data = try? JSONSerialization.data(withJSONObject: msg),
+              var line = String(data: data, encoding: .utf8) else { return }
+        line.append("\n")
+        let bytes = Array(line.utf8)
+        _ = write(fd, bytes, bytes.count)
+    }
+}

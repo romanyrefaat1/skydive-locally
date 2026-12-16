@@ -1,0 +1,21 @@
+# Rust build output
+core/target/
+
+# SwiftPM and Xcode build output
+native-macos/.build/
+native-macos/.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Runtime traces and timing logs
+**/trace.jsonl
+**/timings.jsonl
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store

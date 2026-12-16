@@ -1,0 +1,1412 @@
+use crate::bridge::NativeBridge;
+use crate::schema::{
+    Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, Precondition,
+    UiElement,
+};
+use crate::trace::TimingSpan;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastIntent {
+    OpenTarget,
+    OpenFolder,
+    ScrollDown,
+    ScrollUp,
+    FocusWindow,
+    WindowMinimize,
+    WindowMaximize,
+    WindowTileLeft,
+    WindowTileRight,
+    WindowFullscreen,
+    WindowClose,
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    MediaMute,
+    MediaVolUp,
+    MediaVolDown,
+    ShortcutNewTab,
+    ShortcutCloseTab,
+    ShortcutFind,
+    ShortcutCopy,
+    ShortcutPaste,
+    ShortcutUndo,
+    ShortcutSave,
+    ClickElement,
+    SelectMenu,
+    WriteFocused,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteMatch {
+    pub intent: FastIntent,
+    pub action: Action,
+    pub confidence: f32,
+}
+
+pub trait Embedder: Send + Sync {
+    fn embed<'a>(
+        &'a self,
+        texts: &'a [String],
+    ) -> crate::llm::BoxFuture<'a, Result<Vec<Vec<f32>>, crate::llm::LlmError>>;
+}
+
+pub struct OllamaEmbedder {
+    base_url: String,
+    model: String,
+    http: reqwest::Client,
+}
+
+impl OllamaEmbedder {
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            http: reqwest::Client::new(),
+        }
+    }
+}
+
+impl Embedder for OllamaEmbedder {
+    fn embed<'a>(
+        &'a self,
+        texts: &'a [String],
+    ) -> crate::llm::BoxFuture<'a, Result<Vec<Vec<f32>>, crate::llm::LlmError>> {
+        Box::pin(async move {
+            let _timing = TimingSpan::start(
+                None,
+                "model.embedding",
+                serde_json::json!({"provider": "ollama", "model": self.model, "input_count": texts.len()}),
+            );
+            let url = format!("{}/api/embed", self.base_url);
+            let body = serde_json::json!({
+                "model": self.model,
+                "input": texts,
+            });
+            let mut req_builder = self.http.post(&url).json(&body);
+            if let Some(key) = crate::llm::resolve_omlx_api_key() {
+                req_builder = req_builder.bearer_auth(key);
+            }
+            let resp = req_builder.send().await?;
+            let status = resp.status();
+            let val: serde_json::Value = resp.json().await?;
+            if !status.is_success() {
+                return Err(crate::llm::LlmError::Provider(format!(
+                    "HTTP {status}: {val}"
+                )));
+            }
+            let arr = val
+                .get("embeddings")
+                .and_then(|e| e.as_array())
+                .ok_or_else(|| crate::llm::LlmError::InvalidJson("Missing embeddings".into()))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for row in arr {
+                let vec: Vec<f32> = serde_json::from_value(row.clone())
+                    .map_err(|e| crate::llm::LlmError::InvalidJson(e.to_string()))?;
+                out.push(vec);
+            }
+            Ok(out)
+        })
+    }
+}
+
+pub struct OpenAiEmbedder {
+    base_url: String,
+    model: String,
+    http: reqwest::Client,
+}
+
+impl OpenAiEmbedder {
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Queries `/v1/models` on an OpenAI-compatible server (e.g. oMLX) and picks
+    /// the best available embedding model (preferring Qwen3-Embedding-0.6B,
+    /// BGE/ModernBERT/EmbeddingGemma, or Qwen3-VL-Embedding).
+    pub async fn discover_model(base_url: &str) -> Option<String> {
+        let base = base_url.trim_end_matches('/');
+        let url = format!("{base}/v1/models");
+        let mut req_builder = reqwest::Client::new().get(&url);
+        if let Some(key) = crate::llm::resolve_omlx_api_key() {
+            req_builder = req_builder.bearer_auth(key);
+        }
+        let resp = req_builder.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        let data = val.get("data")?.as_array()?;
+        let ids: Vec<String> = data
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+
+        for needle in [
+            "qwen3-embedding-0.6b",
+            "qwen3-embedding",
+            "bge-",
+            "modernbert",
+            "embeddinggemma",
+            "qwen3-vl-embedding",
+            "embed",
+        ] {
+            if let Some(found) = ids.iter().find(|id| id.to_lowercase().contains(needle)) {
+                return Some(found.clone());
+            }
+        }
+        None
+    }
+}
+
+impl Embedder for OpenAiEmbedder {
+    fn embed<'a>(
+        &'a self,
+        texts: &'a [String],
+    ) -> crate::llm::BoxFuture<'a, Result<Vec<Vec<f32>>, crate::llm::LlmError>> {
+        Box::pin(async move {
+            let _timing = TimingSpan::start(
+                None,
+                "model.embedding",
+                serde_json::json!({"provider": "openai-compatible", "model": self.model, "input_count": texts.len()}),
+            );
+            let url = format!("{}/v1/embeddings", self.base_url);
+            let body = serde_json::json!({
+                "model": self.model,
+                "input": texts,
+            });
+            let mut req_builder = self.http.post(&url).json(&body);
+            if let Some(key) = crate::llm::resolve_omlx_api_key() {
+                req_builder = req_builder.bearer_auth(key);
+            }
+            let resp = req_builder.send().await?;
+            let status = resp.status();
+            let val: serde_json::Value = resp.json().await?;
+            if !status.is_success() {
+                return Err(crate::llm::LlmError::Provider(format!(
+                    "HTTP {status}: {val}"
+                )));
+            }
+            let data = val
+                .get("data")
+                .and_then(|d| d.as_array())
+                .ok_or_else(|| crate::llm::LlmError::InvalidJson("Missing data array".into()))?;
+            let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+            for (fallback_idx, item) in data.iter().enumerate() {
+                let idx = item
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(fallback_idx);
+                let emb_val = item.get("embedding").ok_or_else(|| {
+                    crate::llm::LlmError::InvalidJson("Missing embedding field".into())
+                })?;
+                let vec: Vec<f32> = serde_json::from_value(emb_val.clone())
+                    .map_err(|e| crate::llm::LlmError::InvalidJson(e.to_string()))?;
+                indexed.push((idx, vec));
+            }
+            indexed.sort_by_key(|(idx, _)| *idx);
+            Ok(indexed.into_iter().map(|(_, v)| v).collect())
+        })
+    }
+}
+
+pub enum AnyEmbedder {
+    OpenAi(OpenAiEmbedder),
+    Ollama(OllamaEmbedder),
+}
+
+impl Embedder for AnyEmbedder {
+    fn embed<'a>(
+        &'a self,
+        texts: &'a [String],
+    ) -> crate::llm::BoxFuture<'a, Result<Vec<Vec<f32>>, crate::llm::LlmError>> {
+        match self {
+            AnyEmbedder::OpenAi(e) => e.embed(texts),
+            AnyEmbedder::Ollama(e) => e.embed(texts),
+        }
+    }
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+/// Embedding-based deterministic fast-path router covering apps, URLs, folders,
+/// window tiling, media keys, shortcuts, menu bar items, single-click AX targets,
+/// and direct typing into the focused field.
+pub struct SemanticRouter<E: Embedder> {
+    embedder: E,
+    prototypes: Vec<(FastIntent, Vec<f32>)>,
+    min_confidence: f32,
+}
+
+impl<E: Embedder> SemanticRouter<E> {
+    pub async fn init(embedder: E) -> Result<Self, crate::llm::LlmError> {
+        let pairs: Vec<(FastIntent, &str)> = vec![
+            (FastIntent::OpenTarget, "open app"),
+            (FastIntent::OpenTarget, "launch application"),
+            (FastIntent::OpenTarget, "switch to program"),
+            (FastIntent::OpenTarget, "open website"),
+            (FastIntent::OpenFolder, "open downloads folder"),
+            (FastIntent::OpenFolder, "show desktop folder in finder"),
+            (FastIntent::OpenFolder, "open documents directory"),
+            (FastIntent::ScrollDown, "scroll down"),
+            (FastIntent::ScrollUp, "scroll up"),
+            (FastIntent::FocusWindow, "focus window"),
+            (FastIntent::WindowMinimize, "minimize window"),
+            (FastIntent::WindowMaximize, "maximize window"),
+            (FastIntent::WindowTileLeft, "snap window left"),
+            (FastIntent::WindowTileRight, "tile window right"),
+            (FastIntent::WindowFullscreen, "enter full screen"),
+            (FastIntent::WindowClose, "close window"),
+            (FastIntent::MediaPlayPause, "play or pause music"),
+            (FastIntent::MediaNext, "next track skip song"),
+            (FastIntent::MediaPrev, "previous track"),
+            (FastIntent::MediaMute, "mute audio sound"),
+            (FastIntent::MediaVolUp, "turn volume up"),
+            (FastIntent::MediaVolDown, "turn volume down"),
+            (FastIntent::ShortcutNewTab, "new tab"),
+            (FastIntent::ShortcutCloseTab, "close tab"),
+            (FastIntent::ShortcutFind, "find in page"),
+            (FastIntent::ShortcutCopy, "copy selection"),
+            (FastIntent::ShortcutPaste, "paste clipboard"),
+            (FastIntent::ShortcutUndo, "undo last action"),
+            (FastIntent::ShortcutSave, "save file"),
+            (FastIntent::ClickElement, "click button on screen"),
+            (FastIntent::ClickElement, "press button"),
+            (FastIntent::SelectMenu, "click menu bar item"),
+            (FastIntent::WriteFocused, "write text into focused field"),
+            (FastIntent::WriteFocused, "type message here"),
+        ];
+
+        let texts: Vec<String> = pairs.iter().map(|(_, t)| (*t).to_string()).collect();
+        let vecs = embedder.embed(&texts).await?;
+        let prototypes = pairs.into_iter().map(|(i, _)| i).zip(vecs).collect();
+        Ok(Self {
+            embedder,
+            prototypes,
+            min_confidence: 0.52,
+        })
+    }
+
+    pub async fn try_route<B: NativeBridge>(
+        &self,
+        instruction: &str,
+        bridge: &B,
+    ) -> Option<RouteMatch> {
+        let lower = instruction.to_lowercase();
+        // Multi-step instructions (e.g. "Open TextEdit and type Hello") belong to the LLM planner,
+        // but ignore ASR "and <app>" artifacts (e.g. "and notion" for "in notion") unless followed by another action verb.
+        if lower.contains(" then ") {
+            return None;
+        }
+        if let Some((_, after_and)) = lower.split_once(" and ") {
+            let has_second_verb = after_and.split(|c: char| !c.is_alphanumeric()).any(|w| {
+                matches!(
+                    w,
+                    "type"
+                        | "write"
+                        | "click"
+                        | "press"
+                        | "open"
+                        | "close"
+                        | "scroll"
+                        | "create"
+                        | "send"
+                        | "draw"
+                        | "save"
+                        | "delete"
+                        | "find"
+                )
+            });
+            if has_second_verb {
+                return None;
+            }
+        }
+
+        // Pure app-launch/switch check first so short commands like "Open Notion"
+        // never misroute to a shortcut prototype.
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.len() <= 5
+            && words
+                .iter()
+                .any(|w| matches!(*w, "open" | "launch" | "start" | "switch"))
+            && !words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "tab" | "page" | "new" | "create" | "type" | "write" | "click" | "folder"
+                )
+            })
+        {
+            if let Ok(apps) = cached_list_apps(bridge).await {
+                if let Some(app) = match_installed_app(instruction, &apps) {
+                    return Some(RouteMatch {
+                        intent: FastIntent::OpenTarget,
+                        action: Action {
+                            id: "fast_open_app".into(),
+                            action: ActionType::OpenApp,
+                            target: ActionTarget::App {
+                                bundle_id: app.bundle_id.clone(),
+                            },
+                            params: BTreeMap::new(),
+                            preconditions: Precondition::default(),
+                            expected_result: ExpectedResult {
+                                active_bundle_id: Some(app.bundle_id),
+                                ..Default::default()
+                            },
+                        },
+                        confidence: 0.95,
+                    });
+                }
+            }
+        }
+
+        if let Some(hit) = try_deterministic_route(instruction, bridge).await {
+            return Some(hit);
+        }
+
+        let vecs = self.embedder.embed(&[instruction.to_string()]).await.ok()?;
+        let query_vec = vecs.first()?;
+
+        let mut best: Option<(FastIntent, f32)> = None;
+        for (intent, pvec) in &self.prototypes {
+            let sim = cosine_similarity(query_vec, pvec);
+            if best.map(|(_, b)| sim > b).unwrap_or(true) {
+                best = Some((*intent, sim));
+            }
+        }
+
+        let (intent, confidence) = best?;
+        if confidence < self.min_confidence {
+            return None;
+        }
+        self.execute_intent(intent, confidence, instruction, query_vec, bridge)
+            .await
+    }
+
+    async fn execute_intent<B: NativeBridge>(
+        &self,
+        intent: FastIntent,
+        confidence: f32,
+        instruction: &str,
+        query_vec: &[f32],
+        bridge: &B,
+    ) -> Option<RouteMatch> {
+        let lower = instruction.to_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let wrap = |action: Action| {
+            Some(RouteMatch {
+                intent,
+                action,
+                confidence,
+            })
+        };
+
+        match intent {
+            FastIntent::ScrollDown => wrap(simple_action(
+                "fast_scroll_down",
+                ActionType::Scroll,
+                [("dy", "-8")],
+            )),
+            FastIntent::ScrollUp => wrap(simple_action(
+                "fast_scroll_up",
+                ActionType::Scroll,
+                [("dy", "8")],
+            )),
+            FastIntent::FocusWindow => wrap(simple_action(
+                "fast_focus_window",
+                ActionType::FocusWindow,
+                [],
+            )),
+            FastIntent::WindowMinimize => wrap(simple_action(
+                "fast_win_min",
+                ActionType::WindowControl,
+                [("op", "minimize")],
+            )),
+            FastIntent::WindowMaximize => wrap(simple_action(
+                "fast_win_max",
+                ActionType::WindowControl,
+                [("op", "maximize")],
+            )),
+            FastIntent::WindowTileLeft => wrap(simple_action(
+                "fast_win_left",
+                ActionType::WindowControl,
+                [("op", "tile_left")],
+            )),
+            FastIntent::WindowTileRight => wrap(simple_action(
+                "fast_win_right",
+                ActionType::WindowControl,
+                [("op", "tile_right")],
+            )),
+            FastIntent::WindowFullscreen => wrap(simple_action(
+                "fast_win_fs",
+                ActionType::WindowControl,
+                [("op", "fullscreen")],
+            )),
+            FastIntent::WindowClose => {
+                if confidence < 0.72 || !lower.contains("close") {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_win_close",
+                    ActionType::WindowControl,
+                    [("op", "close")],
+                ))
+            }
+            FastIntent::MediaPlayPause => {
+                if !lower.contains("play")
+                    && !lower.contains("pause")
+                    && !lower.contains("music")
+                    && !lower.contains("song")
+                {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_media_play",
+                    ActionType::MediaControl,
+                    [("op", "play_pause")],
+                ))
+            }
+            FastIntent::MediaNext => {
+                if !lower.contains("next")
+                    && !lower.contains("skip")
+                    && !lower.contains("track")
+                    && !lower.contains("song")
+                {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_media_next",
+                    ActionType::MediaControl,
+                    [("op", "next")],
+                ))
+            }
+            FastIntent::MediaPrev => {
+                if !lower.contains("prev")
+                    && !lower.contains("back")
+                    && !lower.contains("track")
+                    && !lower.contains("song")
+                {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_media_prev",
+                    ActionType::MediaControl,
+                    [("op", "previous")],
+                ))
+            }
+            FastIntent::MediaMute => {
+                if !lower.contains("mute") && !lower.contains("silent") {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_media_mute",
+                    ActionType::MediaControl,
+                    [("op", "mute")],
+                ))
+            }
+            FastIntent::MediaVolUp => {
+                if !lower.contains("volume")
+                    && !lower.contains("louder")
+                    && !lower.contains("sound")
+                {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_media_vol_up",
+                    ActionType::MediaControl,
+                    [("op", "volume_up")],
+                ))
+            }
+            FastIntent::MediaVolDown => {
+                if !lower.contains("volume")
+                    && !lower.contains("quieter")
+                    && !lower.contains("sound")
+                {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_media_vol_down",
+                    ActionType::MediaControl,
+                    [("op", "volume_down")],
+                ))
+            }
+            FastIntent::ShortcutNewTab => {
+                if !lower.contains("tab") {
+                    return None;
+                }
+                let snap = bridge.get_snapshot(false).await.ok()?;
+                if crate::policy::validate_app_shortcut("command+t", Some(&snap.bundle_id))
+                    .is_some()
+                {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_new_tab",
+                    ActionType::PressShortcut,
+                    [("text", "command+t")],
+                ))
+            }
+            FastIntent::ShortcutCloseTab => {
+                if confidence < 0.72 || !lower.contains("close") || !lower.contains("tab") {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_close_tab",
+                    ActionType::PressShortcut,
+                    [("text", "command+w")],
+                ))
+            }
+            FastIntent::ShortcutFind => {
+                if !lower.contains("find") && !lower.contains("search") {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_find",
+                    ActionType::PressShortcut,
+                    [("text", "command+f")],
+                ))
+            }
+            FastIntent::ShortcutCopy => {
+                if !lower.contains("copy") {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_copy",
+                    ActionType::PressShortcut,
+                    [("text", "command+c")],
+                ))
+            }
+            FastIntent::ShortcutPaste => {
+                if !lower.contains("paste") {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_paste",
+                    ActionType::PressShortcut,
+                    [("text", "command+v")],
+                ))
+            }
+            FastIntent::ShortcutUndo => {
+                if !lower.contains("undo") {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_undo",
+                    ActionType::PressShortcut,
+                    [("text", "command+z")],
+                ))
+            }
+            FastIntent::ShortcutSave => {
+                if !lower.contains("save") {
+                    return None;
+                }
+                let snap = bridge.get_snapshot(false).await.ok()?;
+                if crate::policy::validate_app_shortcut("command+s", Some(&snap.bundle_id))
+                    .is_some()
+                {
+                    return None;
+                }
+                wrap(simple_action(
+                    "fast_save",
+                    ActionType::PressShortcut,
+                    [("text", "command+s")],
+                ))
+            }
+            FastIntent::OpenFolder => {
+                let folder = detect_folder(instruction).unwrap_or("downloads");
+                wrap(simple_action(
+                    "fast_open_folder",
+                    ActionType::OpenFolder,
+                    [("folder", folder)],
+                ))
+            }
+            FastIntent::OpenTarget => {
+                if let Some(folder) = detect_folder(instruction) {
+                    return wrap(simple_action(
+                        "fast_open_folder",
+                        ActionType::OpenFolder,
+                        [("folder", folder)],
+                    ));
+                }
+                let apps = bridge.list_apps().await.ok()?;
+                if let Some(app) = match_installed_app(instruction, &apps) {
+                    return wrap(Action {
+                        id: "fast_open_app".into(),
+                        action: ActionType::OpenApp,
+                        target: ActionTarget::App {
+                            bundle_id: app.bundle_id.clone(),
+                        },
+                        params: BTreeMap::new(),
+                        preconditions: Precondition::default(),
+                        expected_result: ExpectedResult {
+                            active_bundle_id: Some(app.bundle_id),
+                            ..Default::default()
+                        },
+                    });
+                }
+                let has_action_verb = words.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "create"
+                            | "post"
+                            | "write"
+                            | "type"
+                            | "click"
+                            | "scroll"
+                            | "make"
+                            | "send"
+                            | "draw"
+                            | "delete"
+                            | "close"
+                    )
+                });
+                if !has_action_verb {
+                    if let Some(url) = extract_web_url(instruction) {
+                        return wrap(simple_action(
+                            "fast_open_url",
+                            ActionType::OpenUrl,
+                            [("url", url.as_str())],
+                        ));
+                    }
+                }
+                None
+            }
+            FastIntent::SelectMenu => {
+                let items = bridge.list_menu_items().await.ok()?;
+                let item = self.match_menu_item(query_vec, &items).await?;
+                wrap(Action {
+                    id: "fast_select_menu".into(),
+                    action: ActionType::SelectMenuItem,
+                    target: ActionTarget::MenuPath { path: item.path },
+                    params: BTreeMap::new(),
+                    preconditions: Precondition::default(),
+                    expected_result: ExpectedResult::default(),
+                })
+            }
+            FastIntent::ClickElement => {
+                let has_click_verb = words.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "click" | "press" | "tap" | "hit" | "select" | "choose" | "open"
+                    )
+                });
+                if !has_click_verb {
+                    return None;
+                }
+                let snap = bridge.get_snapshot(false).await.ok()?;
+                let el = self.match_ax_element(query_vec, &snap.elements).await?;
+                wrap(Action {
+                    id: "fast_click_el".into(),
+                    action: ActionType::PressElement,
+                    target: ActionTarget::ElementId { id: el.id },
+                    params: BTreeMap::new(),
+                    preconditions: Precondition {
+                        target_must_exist: Some(true),
+                        target_must_be_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    expected_result: ExpectedResult::default(),
+                })
+            }
+            FastIntent::WriteFocused => {
+                let text = extract_write_payload(instruction)?;
+                let snap = bridge.get_snapshot(true).await.ok()?;
+                let target = snap
+                    .elements
+                    .iter()
+                    .find(|e| {
+                        e.focused
+                            && matches!(
+                                e.role.as_str(),
+                                "AXTextArea" | "AXTextField" | "AXComboBox"
+                            )
+                    })
+                    .or_else(|| {
+                        snap.elements
+                            .iter()
+                            .find(|e| matches!(e.role.as_str(), "AXTextArea" | "AXTextField"))
+                    });
+
+                let mut params = BTreeMap::new();
+                params.insert("text".into(), serde_json::json!(text));
+                let (action_target, preconditions, expected_result) = match target {
+                    Some(el) => (
+                        ActionTarget::ElementId { id: el.id.clone() },
+                        Precondition {
+                            target_must_exist: Some(true),
+                            target_must_be_enabled: Some(true),
+                            ..Default::default()
+                        },
+                        ExpectedResult {
+                            field_contains: Some(text),
+                            ..Default::default()
+                        },
+                    ),
+                    None => (
+                        ActionTarget::None,
+                        Precondition::default(),
+                        ExpectedResult::default(),
+                    ),
+                };
+                wrap(Action {
+                    id: "fast_write_focused".into(),
+                    action: ActionType::TypeText,
+                    target: action_target,
+                    params,
+                    preconditions,
+                    expected_result,
+                })
+            }
+        }
+    }
+
+    async fn match_ax_element(
+        &self,
+        query_vec: &[f32],
+        elements: &[UiElement],
+    ) -> Option<UiElement> {
+        let candidates: Vec<&UiElement> = elements
+            .iter()
+            .filter(|e| e.enabled && e.actions.iter().any(|a| a == "AXPress"))
+            .filter(|e| e.title.is_some() || e.label.is_some())
+            .take(40)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = candidates
+            .iter()
+            .map(|e| {
+                e.title
+                    .as_deref()
+                    .or(e.label.as_deref())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        let vecs = self.embedder.embed(&labels).await.ok()?;
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, v) in vecs.iter().enumerate() {
+            let sim = cosine_similarity(query_vec, v);
+            if best.map(|(_, b)| sim > b).unwrap_or(true) {
+                best = Some((idx, sim));
+            }
+        }
+        let (idx, sim) = best?;
+        if sim >= 0.55 {
+            Some(candidates[idx].clone())
+        } else {
+            None
+        }
+    }
+
+    async fn match_menu_item(
+        &self,
+        query_vec: &[f32],
+        items: &[MenuItemEntry],
+    ) -> Option<MenuItemEntry> {
+        let enabled: Vec<&MenuItemEntry> = items.iter().filter(|i| i.enabled).take(60).collect();
+        if enabled.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = enabled.iter().map(|i| i.title.clone()).collect();
+        let vecs = self.embedder.embed(&labels).await.ok()?;
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, v) in vecs.iter().enumerate() {
+            let sim = cosine_similarity(query_vec, v);
+            if best.map(|(_, b)| sim > b).unwrap_or(true) {
+                best = Some((idx, sim));
+            }
+        }
+        let (idx, sim) = best?;
+        if sim >= 0.58 {
+            Some(enabled[idx].clone())
+        } else {
+            None
+        }
+    }
+}
+
+fn simple_action<const N: usize>(id: &str, action: ActionType, kvs: [(&str, &str); N]) -> Action {
+    let mut params = BTreeMap::new();
+    for (k, v) in kvs {
+        params.insert(k.to_string(), serde_json::json!(v));
+    }
+    Action {
+        id: id.to_string(),
+        action,
+        target: ActionTarget::None,
+        params,
+        preconditions: Precondition::default(),
+        expected_result: ExpectedResult::default(),
+    }
+}
+
+pub fn detect_folder(instruction: &str) -> Option<&'static str> {
+    let lower = instruction.to_lowercase();
+    for (kw, name) in [
+        ("downloads", "downloads"),
+        ("desktop", "desktop"),
+        ("documents", "documents"),
+        ("pictures", "pictures"),
+        ("music", "music"),
+        ("movies", "movies"),
+        ("applications", "applications"),
+    ] {
+        if lower.contains(kw) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Normalizes common Parakeet voice ASR homophones before routing/planning
+/// (e.g. leading "Right hello in notion" -> "Write hello in notion").
+pub fn normalize_asr_command_with_screen(instruction: &str, screen_words: &[String]) -> String {
+    static PHONETIC_LM: std::sync::OnceLock<crate::phonetic_lm::PhoneticLm> =
+        std::sync::OnceLock::new();
+    let lm = PHONETIC_LM.get_or_init(crate::phonetic_lm::PhoneticLm::new);
+    let disambiguated = lm.disambiguate(instruction, screen_words);
+    let trimmed = disambiguated.trim();
+    let lower = trimmed.to_lowercase();
+    for prefix in ["right, ", "right "] {
+        if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
+            let rest = trimmed[prefix.len()..].trim();
+            let first_next = rest
+                .split(|c: char| !c.is_alphanumeric())
+                .find(|w| !w.is_empty())
+                .map(|w| w.to_lowercase())
+                .unwrap_or_default();
+            if !matches!(
+                first_next.as_str(),
+                "arrow" | "click" | "side" | "half" | "now" | "away" | "here" | "there"
+            ) {
+                return format!("write {rest}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn normalize_asr_command(instruction: &str) -> String {
+    normalize_asr_command_with_screen(instruction, &[])
+}
+
+pub fn extract_write_payload(instruction: &str) -> Option<String> {
+    let normalized = normalize_asr_command(instruction);
+    let trimmed = normalized.trim();
+    let lower = trimmed.to_lowercase();
+
+    for verb in ["write ", "type ", "enter ", "dictate ", "insert "] {
+        if lower.starts_with(verb) && trimmed.len() > verb.len() {
+            let mut rest = trimmed[verb.len()..].trim();
+            if rest.to_lowercase().starts_with("in ") {
+                if let Some((_, tail)) = rest[3..].split_once(' ') {
+                    let tail = tail.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+                    if !tail.is_empty() {
+                        rest = tail;
+                    }
+                }
+            }
+            let cleaned = strip_trailing_app_phrase(rest);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+        if let Some(pos) = lower.find(&format!(" {verb}")) {
+            let after = strip_trailing_app_phrase(trimmed[pos + 1 + verb.len()..].trim());
+            if !after.is_empty() {
+                return Some(after);
+            }
+        }
+    }
+
+    // Handle Parakeet ASR homophone "right" for "write" (e.g. "And notion right, hello.")
+    for marker in [" right, ", " right "] {
+        if let Some(pos) = lower.find(marker) {
+            let after = strip_trailing_app_phrase(trimmed[pos + marker.len()..].trim());
+            if !after.is_empty() {
+                return Some(after);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn match_installed_app(instruction: &str, apps: &[AppEntry]) -> Option<AppEntry> {
+    // If the user explicitly gave a web URL / domain (e.g. "facebook.com" or "flooper dot app"),
+    // never hijack it as a local app name.
+    let lower = instruction.to_lowercase().replace(" dot ", ".");
+    if lower.split_whitespace().any(|w| {
+        let c = w.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '.');
+        c.ends_with(".com")
+            || c.ends_with(".org")
+            || c.ends_with(".net")
+            || c.ends_with(".io")
+            || c.ends_with(".app")
+            || c.ends_with(".dev")
+    }) {
+        return None;
+    }
+
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // 1. Exact full app name match on word boundaries (prefer longer app names first).
+    let mut by_len: Vec<&AppEntry> = apps.iter().collect();
+    by_len.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+    let spaceless = tokens.join("");
+    for app in &by_len {
+        let app_spaceless: String = app
+            .name
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        if app_spaceless.len() >= 5 && spaceless.contains(&app_spaceless) {
+            return Some((*app).clone());
+        }
+        let app_words: Vec<String> = app
+            .name
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect();
+        if !app_words.is_empty()
+            && tokens
+                .windows(app_words.len())
+                .any(|win| win.iter().zip(app_words.iter()).all(|(a, b)| *a == b))
+        {
+            return Some((*app).clone());
+        }
+    }
+
+    // 2. Whole-word match on a distinctive token (>= 4 chars, not common English/command words).
+    for tok in &tokens {
+        if tok.len() < 4
+            || matches!(
+                *tok,
+                "open"
+                    | "launch"
+                    | "start"
+                    | "run"
+                    | "switch"
+                    | "this"
+                    | "that"
+                    | "with"
+                    | "from"
+                    | "into"
+                    | "page"
+                    | "site"
+                    | "website"
+                    | "scroll"
+                    | "down"
+                    | "little"
+                    | "more"
+                    | "create"
+                    | "make"
+                    | "name"
+                    | "click"
+                    | "button"
+                    | "window"
+                    | "just"
+                    | "want"
+            )
+        {
+            continue;
+        }
+        if let Some(app) = by_len.iter().find(|a| {
+            a.name
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == *tok)
+        }) {
+            return Some((*app).clone());
+        }
+    }
+    None
+}
+
+pub fn extract_web_url(instruction: &str) -> Option<String> {
+    let normalized = instruction.replace(" dot ", ".").replace(" Dot ", ".");
+    for word in normalized.split_whitespace() {
+        let clean =
+            word.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != ':' && c != '/');
+        if clean.starts_with("http://") || clean.starts_with("https://") {
+            return Some(clean.to_string());
+        }
+        if clean.contains('.') && !clean.starts_with('.') && !clean.ends_with('.') {
+            return Some(format!("https://{clean}"));
+        }
+    }
+    let nouns: Vec<&str> = instruction
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            !matches!(
+                t.to_lowercase().as_str(),
+                "open"
+                    | "launch"
+                    | "start"
+                    | "go"
+                    | "to"
+                    | "visit"
+                    | "pull"
+                    | "up"
+                    | "the"
+                    | "app"
+                    | "website"
+            )
+        })
+        .collect();
+    if nouns.len() == 1 {
+        Some(format!("https://{}.com", nouns[0].to_lowercase()))
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_app_phrase(text: &str) -> String {
+    let trimmed = text
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c == '!' || c == ',');
+    let lower = trimmed.to_lowercase();
+    for prep in [" in ", " on ", " into "] {
+        if let Some(pos) = lower.rfind(prep) {
+            let tail = lower[pos + prep.len()..].trim();
+            if matches!(
+                tail,
+                "notion"
+                    | "textedit"
+                    | "text edit"
+                    | "notes"
+                    | "safari"
+                    | "chrome"
+                    | "google chrome"
+                    | "slack"
+                    | "discord"
+                    | "messages"
+            ) {
+                return trimmed[..pos].trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Zero-HTTP deterministic fast-path router for unambiguous 1-step commands.
+/// Runs even when the embedding/LLM server is offline.
+pub async fn try_deterministic_route<B: NativeBridge>(
+    instruction: &str,
+    bridge: &B,
+) -> Option<RouteMatch> {
+    let lower = instruction.to_lowercase();
+    if lower.contains(" then ") {
+        return None;
+    }
+    if let Some((_, after_and)) = lower.split_once(" and ") {
+        let has_second_verb = after_and.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            matches!(
+                w,
+                "type"
+                    | "write"
+                    | "click"
+                    | "press"
+                    | "open"
+                    | "close"
+                    | "scroll"
+                    | "create"
+                    | "send"
+                    | "draw"
+                    | "save"
+                    | "delete"
+                    | "find"
+            )
+        });
+        if has_second_verb {
+            return None;
+        }
+    }
+
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    // 0. Explicit URL / domain open (e.g. "open example.com", "visit github.com")
+    if words.len() <= 5
+        && words
+            .iter()
+            .any(|w| matches!(*w, "open" | "visit" | "go" | "launch" | "pull"))
+    {
+        if let Some(url) = extract_web_url(instruction) {
+            if url.contains('.') {
+                return Some(RouteMatch {
+                    intent: FastIntent::OpenTarget,
+                    action: simple_action(
+                        "fast_open_url",
+                        ActionType::OpenUrl,
+                        [("url", url.as_str())],
+                    ),
+                    confidence: 0.97,
+                });
+            }
+        }
+    }
+
+    // 1. Pure app open/launch/switch
+    if words.len() <= 5
+        && words
+            .iter()
+            .any(|w| matches!(*w, "open" | "launch" | "start" | "switch"))
+        && !words.iter().any(|w| {
+            matches!(
+                *w,
+                "tab" | "page" | "new" | "create" | "type" | "write" | "click" | "folder"
+            )
+        })
+    {
+        if let Ok(apps) = bridge.list_apps().await {
+            if let Some(app) = match_installed_app(instruction, &apps) {
+                return Some(RouteMatch {
+                    intent: FastIntent::OpenTarget,
+                    action: Action {
+                        id: "fast_open_app".into(),
+                        action: ActionType::OpenApp,
+                        target: ActionTarget::App {
+                            bundle_id: app.bundle_id.clone(),
+                        },
+                        params: BTreeMap::new(),
+                        preconditions: Precondition::default(),
+                        expected_result: ExpectedResult {
+                            active_bundle_id: Some(app.bundle_id),
+                            ..Default::default()
+                        },
+                    },
+                    confidence: 0.96,
+                });
+            }
+        }
+    }
+
+    // 2. Write/type into focused or named field (e.g. "I want the subject ... to be Hi")
+    if let Some((field_hint, text)) = extract_write_with_field(instruction) {
+        let snap = bridge.get_snapshot(true).await.ok()?;
+        let target = if let Some(hint) = field_hint.as_deref() {
+            snap.elements
+                .iter()
+                .find(|e| {
+                    matches!(
+                        e.role.as_str(),
+                        "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField"
+                    ) && [
+                        e.title.as_deref(),
+                        e.label.as_deref(),
+                        e.identifier.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.to_lowercase().contains(hint))
+                })
+                .or_else(|| {
+                    snap.elements.iter().find(|e| {
+                        e.focused
+                            && matches!(
+                                e.role.as_str(),
+                                "AXTextArea" | "AXTextField" | "AXComboBox"
+                            )
+                    })
+                })
+        } else {
+            snap.elements
+                .iter()
+                .find(|e| {
+                    e.focused
+                        && matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox")
+                })
+                .or_else(|| {
+                    snap.elements
+                        .iter()
+                        .find(|e| matches!(e.role.as_str(), "AXTextArea" | "AXTextField"))
+                })
+        };
+        let mut params = BTreeMap::new();
+        params.insert("text".into(), serde_json::json!(text));
+        let (action_target, preconditions, expected_result) = match target {
+            Some(el) => (
+                ActionTarget::ElementId { id: el.id.clone() },
+                Precondition {
+                    target_must_exist: Some(true),
+                    target_must_be_enabled: Some(true),
+                    ..Default::default()
+                },
+                if snap.bundle_id.starts_with("com.apple.") {
+                    ExpectedResult {
+                        field_contains: Some(text),
+                        ..Default::default()
+                    }
+                } else {
+                    ExpectedResult::default()
+                },
+            ),
+            None => (
+                ActionTarget::None,
+                Precondition::default(),
+                ExpectedResult::default(),
+            ),
+        };
+        return Some(RouteMatch {
+            intent: FastIntent::WriteFocused,
+            action: Action {
+                id: "fast_write_focused".into(),
+                action: ActionType::TypeText,
+                target: action_target,
+                params,
+                preconditions,
+                expected_result,
+            },
+            confidence: 0.96,
+        });
+    }
+
+    // 3. Common shortcuts & scroll
+    if (lower.contains("new tab") || lower.contains("open tab") || lower.contains("create tab"))
+        && !lower.contains("close")
+    {
+        return Some(RouteMatch {
+            intent: FastIntent::ShortcutNewTab,
+            action: simple_action(
+                "fast_new_tab",
+                ActionType::PressShortcut,
+                [("text", "command+t")],
+            ),
+            confidence: 0.96,
+        });
+    }
+    if lower.contains("close tab") || lower.contains("close this tab") {
+        return Some(RouteMatch {
+            intent: FastIntent::ShortcutCloseTab,
+            action: simple_action(
+                "fast_close_tab",
+                ActionType::PressShortcut,
+                [("text", "command+w")],
+            ),
+            confidence: 0.96,
+        });
+    }
+    if lower.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ') == "scroll down" {
+        return Some(RouteMatch {
+            intent: FastIntent::ScrollDown,
+            action: simple_action("fast_scroll_down", ActionType::Scroll, [("dy", "-8")]),
+            confidence: 0.96,
+        });
+    }
+    if lower.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ') == "scroll up" {
+        return Some(RouteMatch {
+            intent: FastIntent::ScrollUp,
+            action: simple_action("fast_scroll_up", ActionType::Scroll, [("dy", "8")]),
+            confidence: 0.96,
+        });
+    }
+
+    None
+}
+
+/// Extracts `(optional_field_hint, payload_text)` from both imperative commands
+/// ("write hello") and natural phrasing ("I want the subject of the new message to be Hi").
+pub fn extract_write_with_field(instruction: &str) -> Option<(Option<String>, String)> {
+    if let Some(text) = extract_write_payload(instruction) {
+        return Some((None, text));
+    }
+    let trimmed = instruction.trim();
+    let lower = trimmed.to_lowercase();
+    for sep in [" to be ", " should be ", " to "] {
+        if let Some(pos) = lower.find(sep) {
+            let prefix = &lower[..pos];
+            let has_intent = prefix.contains("subject")
+                || prefix.contains("title")
+                || prefix.contains("body")
+                || prefix.contains("message")
+                || prefix.contains("field")
+                || prefix.contains("search")
+                || prefix.starts_with("set ")
+                || prefix.starts_with("make ")
+                || prefix.contains("want ");
+            if has_intent {
+                let payload = trimmed[pos + sep.len()..].trim();
+                if !payload.is_empty() {
+                    let hint = [
+                        "subject",
+                        "title",
+                        "body",
+                        "message",
+                        "search",
+                        "recipient",
+                        "to",
+                    ]
+                    .into_iter()
+                    .find(|kw| prefix.contains(kw))
+                    .map(str::to_string);
+                    return Some((hint, payload.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub async fn cached_list_apps<B: NativeBridge>(
+    bridge: &B,
+) -> Result<Vec<AppEntry>, crate::bridge::BridgeError> {
+    static APP_CACHE: std::sync::OnceLock<
+        tokio::sync::Mutex<Option<(std::time::Instant, Vec<AppEntry>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = APP_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().await;
+        if let Some((ts, apps)) = guard.as_ref() {
+            if ts.elapsed() < std::time::Duration::from_secs(30) {
+                return Ok(apps.clone());
+            }
+        }
+    }
+    let apps = bridge.list_apps().await?;
+    *cache.lock().await = Some((std::time::Instant::now(), apps.clone()));
+    Ok(apps)
+}

@@ -20,4 +20,17 @@ cd native-macos && swift run MacAgentNative
 # Terminal 2:
 cd core && cargo run
 ```
+
+## Voice mode
+
+`scripts/run.sh --voice` enables read-only speculative planning by default; set `SPECULATIVE_LLM=0` to disable it. The planner starts on an eligible partial transcript, while at most one OCR/image prewarm is taken per utterance and only after speech reaches 6 seconds. Actions are never executed from partial events, and shorter utterances are observed normally after the final transcript. This is not a global screenshot limit; completed tasks and future tools can still request screenshots.
+
+Planner turns propose one action at a time and re-observe before continuing. Opening an app or URL is allowed from the user's instruction without seeing the destination first; clicks and other target interactions still require grounded UI evidence.
+
+Supported one-step commands are handled by the deterministic/semantic fast paths before planner or screenshot work. For compound commands that are not already routable, an optional compact oMLX splitter classifies ordered steps as direct functions, AX/text planning, or visual grounding. Function routes execute immediately; remaining steps use the normal task planner, with screenshots requested only when the step needs visual grounding. Each step must verify before the next begins, and a failed step stops the sequence.
+
+Native screenshot/OCR requests are serialized so at most one capture is active at a time; requests are not count-limited. Capture timing spans end with `success`, `error`, or `timeout`, and visual coordinate actions are mapped from screenshot pixels to screen points while retaining their grounding source in the action trace.
+
+Timed-out OCR capture requests send a best-effort cancellation to the native daemon. Capture timing events include request IDs and stage outcomes for diagnosing capture stalls.
+
 # skydive-locally

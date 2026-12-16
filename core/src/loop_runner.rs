@@ -1,0 +1,561 @@
+use crate::bridge::NativeBridge;
+use crate::executor::AgentExecutor;
+use crate::llm::{LlmClient, VlmClient};
+use crate::macro_cache::MacroCache;
+use crate::planner::{
+    has_actionable_ax_elements, limit_plan_to_next_action, navigation_precedes_interaction,
+    needs_visual_vlm, parse_plan_json, resolve_som_targets, resolve_visual_coordinates,
+    validate_actions, validate_grounded_actions, PlanOutput, Planner, StatePayload,
+    FIXED_SYSTEM_PROMPT,
+};
+use crate::schema::{Action, VisionCapture};
+use crate::trace::{append_trace, redact_action, StepLatency, TimingScope, TimingSpan, TraceEntry};
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct TaskOutcome {
+    pub completed: bool,
+    pub summary: String,
+    pub steps_taken: usize,
+    pub replans: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopConfig {
+    pub max_turns: usize,
+    pub max_replans: usize,
+    pub trace_path: Option<PathBuf>,
+    pub force_visual: bool,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            max_turns: 10,
+            max_replans: 3,
+            trace_path: None,
+            force_visual: false,
+        }
+    }
+}
+
+/// Runs the Phase 2 Observe -> Plan -> Policy -> Execute -> Verify -> Replan loop.
+pub async fn run_task_loop<B: NativeBridge, C: LlmClient>(
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    instruction: &str,
+    cfg: LoopConfig,
+) -> TaskOutcome {
+    run_task_loop_with_ocr(exec, planner, instruction, cfg, None).await
+}
+
+pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    instruction: &str,
+    cfg: LoopConfig,
+    mut prewarmed_ocr: Option<VisionCapture>,
+) -> TaskOutcome {
+    let task_timing = TimingScope::new("agent_task", serde_json::json!({"source": "task_loop"}));
+    let task_id = task_timing.task_id();
+    exec.policy_mut().reset_task();
+    exec.interrupts().reset_all();
+    let mut last_error: Option<String> = None;
+    let mut steps_taken = 0usize;
+    let mut replans = 0usize;
+    let mut executed_actions: Vec<Action> = Vec::new();
+    let initial_bundle_id = exec
+        .cache()
+        .current()
+        .map(|s| s.bundle_id.clone())
+        .unwrap_or_default();
+
+    for turn in 0..cfg.max_turns {
+        if let Err(reason) = exec.interrupts().check() {
+            return TaskOutcome {
+                completed: false,
+                summary: format!("Stopped: {reason}"),
+                steps_taken,
+                replans,
+            };
+        }
+
+        let obs_start = Instant::now();
+        let force_refresh = turn == 0 || last_error.is_some();
+        let refresh_result = {
+            let _timing = TimingSpan::start(
+                Some(task_id),
+                "ui.refresh_for_planning",
+                serde_json::json!({"turn": turn, "force_refresh": force_refresh}),
+            );
+            exec.refresh_state(force_refresh).await
+        };
+        if let Err(e) = refresh_result {
+            return TaskOutcome {
+                completed: false,
+                summary: format!("Failed to observe UI: {e}"),
+                steps_taken,
+                replans,
+            };
+        }
+        let ax_observation_ms = obs_start.elapsed().as_millis() as u64;
+
+        let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
+        let vlm_client = VlmClient::discover_omlx(&base_url).await;
+
+        let mut ocr_capture = {
+            if turn == 0 {
+                prewarmed_ocr.take()
+            } else {
+                None
+            }
+        };
+
+        let defer_visual_until_navigation =
+            !cfg.force_visual && steps_taken == 0 && navigation_precedes_interaction(instruction);
+        let visual_needed_before_capture = !defer_visual_until_navigation
+            && (cfg.force_visual
+                || replans >= 1
+                || exec
+                    .cache()
+                    .current()
+                    .map(|snap| needs_visual_vlm(instruction, snap, ocr_capture.as_ref()))
+                    .unwrap_or(false));
+        let wants_vlm_image = vlm_client.is_some() && visual_needed_before_capture;
+        let missing_ocr = visual_needed_before_capture && ocr_capture.is_none();
+        let missing_image = wants_vlm_image
+            && ocr_capture
+                .as_ref()
+                .and_then(|capture| capture.image_base64.as_ref())
+                .is_none();
+
+        if missing_ocr || missing_image {
+            let include_image = wants_vlm_image;
+            let capture_result = {
+                let mut timing = TimingSpan::start(
+                    Some(task_id),
+                    "vision.ocr_capture",
+                    serde_json::json!({"turn": turn, "include_image": include_image, "timeout_ms": 3000}),
+                );
+                let result = exec
+                    .bridge()
+                    .capture_ocr_with_image_timeout(
+                        include_image,
+                        std::time::Duration::from_secs(3),
+                    )
+                    .await;
+                timing.finish(capture_result_phase(&result));
+                result
+            };
+            ocr_capture = match capture_result {
+                Ok(capture) => Some(capture),
+                Err(error) => {
+                    eprintln!(
+                        "[Vision] OCR capture failed; falling back to AX-only planning: {error}"
+                    );
+                    None
+                }
+            };
+        }
+
+        if instruction_requests_ui_action(instruction)
+            && !has_grounding_observation(exec.cache().current(), ocr_capture.as_ref())
+            && !instruction_has_navigation_step(instruction)
+        {
+            return TaskOutcome {
+                completed: false,
+                summary: "Unable to observe target: no actionable accessibility elements, OCR, or screenshot are available; stopped without guessing or retrying the same observation.".into(),
+                steps_taken,
+                replans,
+            };
+        }
+
+        let use_vlm = vlm_client.is_some()
+            && visual_needed_before_capture
+            && ocr_capture
+                .as_ref()
+                .and_then(|capture| capture.image_base64.as_ref())
+                .is_some();
+
+        let state_payload = match exec.cache().current() {
+            Some(snap) => StatePayload::Full(snap),
+            None => {
+                return TaskOutcome {
+                    completed: false,
+                    summary: "No UI snapshot available".into(),
+                    steps_taken,
+                    replans,
+                };
+            }
+        };
+
+        let plan_fut = async {
+            if use_vlm {
+                if let (Some(vlm), Some(cap)) = (vlm_client.as_ref(), ocr_capture.as_ref()) {
+                    if let Some(img_b64) = cap.image_base64.as_deref() {
+                        let ser_start = Instant::now();
+                        let prompt_text = Planner::<C>::build_user_prompt_with_image(
+                            instruction,
+                            state_payload,
+                            cap,
+                            last_error.as_deref(),
+                        )
+                        .map_err(|e| crate::llm::LlmError::InvalidJson(e.to_string()))?;
+                        let serialization_ms = ser_start.elapsed().as_millis() as u64;
+                        let resp = vlm
+                            .complete_with_image(FIXED_SYSTEM_PROMPT, &prompt_text, img_b64)
+                            .await?;
+                        let mut plan = parse_plan_json(&resp.raw_text)?;
+                        if plan.actions.is_empty() {
+                            eprintln!(
+                                "[Vision] Visual grounding returned no actions; retrying with the text planner"
+                            );
+                            let fallback_reason = "Visual grounding returned no actions. Re-evaluate the user's requested UI action using the current accessibility and OCR observations; do not claim completion unless the requested action is already satisfied.";
+                            let _fallback_timing = TimingSpan::start(
+                                Some(task_id),
+                                "planning.text_fallback",
+                                serde_json::json!({"reason": "visual_grounding_no_actions"}),
+                            );
+                            return planner
+                                .plan_with_ocr(
+                                    instruction,
+                                    state_payload,
+                                    exec.cache(),
+                                    ocr_capture.as_ref(),
+                                    Some(fallback_reason),
+                                )
+                                .await;
+                        }
+                        limit_plan_to_next_action(&mut plan);
+                        resolve_visual_coordinates(&mut plan.actions, cap)?;
+                        if let Some(snapshot) = exec.cache().current() {
+                            validate_grounded_actions(
+                                &mut plan.actions,
+                                instruction,
+                                snapshot,
+                                Some(cap),
+                            )?;
+                        }
+                        resolve_som_targets(&mut plan.actions, Some(cap))?;
+                        validate_actions(&plan.actions, exec.cache())?;
+                        return Ok(PlanOutput {
+                            plan,
+                            prompt_text,
+                            raw_response: resp.raw_text,
+                            serialization_ms,
+                            inference_ms: resp.inference_ms,
+                        });
+                    }
+                }
+            }
+            planner
+                .plan_with_ocr(
+                    instruction,
+                    state_payload,
+                    exec.cache(),
+                    ocr_capture.as_ref(),
+                    last_error.as_deref(),
+                )
+                .await
+        };
+
+        let plan_res = {
+            let _timing = TimingSpan::start(
+                Some(task_id),
+                "planning_turn",
+                serde_json::json!({"turn": turn, "use_vlm": use_vlm}),
+            );
+            tokio::select! {
+                res = plan_fut => res,
+                reason = exec.interrupts().wait_for_think_interrupt() => {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!("Stopped while thinking: {reason}"),
+                        steps_taken,
+                        replans,
+                    };
+                }
+            }
+        };
+        let plan_out = match plan_res {
+            Ok(out) => out,
+            Err(e) => {
+                let planner_error = format!("Planner error: {e}");
+                let unsupported_som = matches!(
+                    &e,
+                    crate::llm::LlmError::InvalidJson(message)
+                        if message.contains("no OCR/SOM mapping")
+                );
+                let unable_to_observe = matches!(
+                    &e,
+                    crate::llm::LlmError::InvalidJson(message)
+                        if message.starts_with("Unable to observe target:")
+                );
+                if unable_to_observe || (unsupported_som && ocr_capture.is_none()) {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!(
+                            "{planner_error}; stopped without retrying against unchanged observations"
+                        ),
+                        steps_taken,
+                        replans,
+                    };
+                }
+                replans += 1;
+                if last_error.as_deref() == Some(planner_error.as_str()) {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!("Stopped after repeated {planner_error}"),
+                        steps_taken,
+                        replans,
+                    };
+                }
+                last_error = Some(planner_error);
+                if replans > cfg.max_replans {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!("Planner failed after {replans} attempts: {e}"),
+                        steps_taken,
+                        replans,
+                    };
+                }
+                continue;
+            }
+        };
+
+        if plan_out.plan.actions.is_empty()
+            && steps_taken == 0
+            && instruction_requests_ui_action(instruction)
+        {
+            return TaskOutcome {
+                completed: false,
+                summary: format!(
+                    "Unable to observe target or produce a grounded action: {}",
+                    plan_out.plan.summary
+                ),
+                steps_taken,
+                replans,
+            };
+        }
+
+        if plan_out.plan.done || plan_out.plan.actions.is_empty() {
+            if plan_out.plan.done && !executed_actions.is_empty() {
+                let bundle = if !initial_bundle_id.is_empty() {
+                    initial_bundle_id.clone()
+                } else {
+                    exec.cache()
+                        .current()
+                        .map(|s| s.bundle_id.clone())
+                        .unwrap_or_default()
+                };
+                MacroCache::load_default().record(&bundle, instruction, executed_actions);
+            }
+            return TaskOutcome {
+                completed: plan_out.plan.done,
+                summary: plan_out.plan.summary,
+                steps_taken,
+                replans,
+            };
+        }
+
+        exec.interrupts().resume_from_pause();
+        let mut batch_failed = false;
+        for (idx, action) in plan_out.plan.actions.into_iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(55)).await;
+            }
+            steps_taken += 1;
+            let prev_snap = exec.cache().current().cloned();
+            let res = {
+                let _timing = TimingSpan::start(
+                    Some(task_id),
+                    "action.execute_and_verify",
+                    serde_json::json!({"step": steps_taken, "action": format!("{:?}", action.action)}),
+                );
+                exec.execute(action.clone()).await
+            };
+
+            if let Some(path) = &cfg.trace_path {
+                let entry = TraceEntry {
+                    step: steps_taken,
+                    model: planner.model_name().to_string(),
+                    user_instruction: instruction.to_string(),
+                    active_bundle_id: prev_snap
+                        .as_ref()
+                        .map(|s| s.bundle_id.clone())
+                        .unwrap_or_default(),
+                    model_prompt: plan_out.prompt_text.clone(),
+                    model_response: plan_out.raw_response.clone(),
+                    action: redact_action(&action),
+                    result: res.clone(),
+                    latency: StepLatency {
+                        ax_observation_ms,
+                        serialization_ms: plan_out.serialization_ms,
+                        inference_ms: plan_out.inference_ms,
+                        execution_ms: res.execution_ms,
+                        verification_ms: res.verification_ms,
+                    },
+                };
+                let _ = append_trace(path, &entry);
+            }
+
+            if !res.success || !res.verified {
+                batch_failed = true;
+                replans += 1;
+                let action_error = res
+                    .error
+                    .unwrap_or_else(|| "Action failed postcondition verification".into());
+                if last_error.as_deref() == Some(action_error.as_str()) {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!("Stopped after repeated action failure: {action_error}"),
+                        steps_taken,
+                        replans,
+                    };
+                }
+                last_error = Some(action_error);
+                // Refresh state immediately so the next plan sees the real post-failure UI.
+                let _refresh_result = {
+                    let _timing = TimingSpan::start(
+                        Some(task_id),
+                        "ui.refresh_after_failure",
+                        serde_json::json!({"step": steps_taken}),
+                    );
+                    exec.refresh_state(true).await
+                };
+                break;
+            } else {
+                executed_actions.push(action);
+                last_error = None;
+            }
+        }
+
+        if batch_failed && replans > cfg.max_replans {
+            return TaskOutcome {
+                completed: false,
+                summary: format!(
+                    "Task failed after {replans} replans: {}",
+                    last_error.unwrap_or_default()
+                ),
+                steps_taken,
+                replans,
+            };
+        }
+    }
+
+    TaskOutcome {
+        completed: false,
+        summary: format!("Reached max_turns ({})", cfg.max_turns),
+        steps_taken,
+        replans,
+    }
+}
+
+fn instruction_requests_ui_action(instruction: &str) -> bool {
+    const ACTION_WORDS: &[&str] = &[
+        "click", "press", "tap", "open", "launch", "switch", "focus", "go", "navigate", "type",
+        "write", "fill", "enter", "select", "scroll", "drag", "create", "compose", "delete",
+        "send",
+    ];
+    instruction
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| {
+            ACTION_WORDS
+                .iter()
+                .any(|action| word.eq_ignore_ascii_case(action))
+        })
+}
+
+fn instruction_has_navigation_step(instruction: &str) -> bool {
+    instruction
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "open" | "launch" | "visit" | "navigate" | "switch" | "go"
+            )
+        })
+}
+
+fn has_grounding_observation(
+    snapshot: Option<&crate::schema::UiSnapshot>,
+    capture: Option<&VisionCapture>,
+) -> bool {
+    snapshot.is_some_and(has_actionable_ax_elements)
+        || capture.is_some_and(|capture| {
+            !capture.ocr_elements.is_empty() || capture.image_base64.is_some()
+        })
+}
+
+fn capture_result_phase(
+    result: &Result<VisionCapture, crate::bridge::BridgeError>,
+) -> &'static str {
+    match result {
+        Ok(_) => "success",
+        Err(crate::bridge::BridgeError::Timeout(_)) => "timeout",
+        Err(_) => "error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        capture_result_phase, has_grounding_observation, instruction_has_navigation_step,
+        instruction_requests_ui_action,
+    };
+    use crate::bridge::BridgeError;
+    use crate::schema::{UiSnapshot, VisionCapture};
+
+    #[test]
+    fn identifies_explicit_ui_action_requests() {
+        assert!(instruction_requests_ui_action(
+            "Please open Gmail and Safari and click Compose"
+        ));
+        assert!(!instruction_requests_ui_action(
+            "What is currently visible in Safari?"
+        ));
+        assert!(instruction_has_navigation_step(
+            "Open a new browser tab and click Compose"
+        ));
+        assert!(!instruction_has_navigation_step("Click Compose"));
+    }
+
+    #[test]
+    fn missing_observations_and_capture_outcomes_are_explicit() {
+        assert!(!has_grounding_observation(None, None));
+        let snapshot = UiSnapshot {
+            timestamp_ms: 0,
+            app_name: "Safari".into(),
+            bundle_id: "com.apple.Safari".into(),
+            pid: 1,
+            window_title: None,
+            window_bounds: None,
+            elements: vec![],
+            from_notification: false,
+        };
+        assert!(!has_grounding_observation(Some(&snapshot), None));
+
+        assert_eq!(
+            capture_result_phase(&Ok(VisionCapture {
+                ocr_elements: vec![],
+                image_base64: None,
+                window_width: 0.0,
+                window_height: 0.0,
+                window_x: 0.0,
+                window_y: 0.0,
+                image_pixel_width: 0.0,
+                image_pixel_height: 0.0,
+            })),
+            "success"
+        );
+        assert_eq!(
+            capture_result_phase(&Err(BridgeError::Timeout(800))),
+            "timeout"
+        );
+        assert_eq!(
+            capture_result_phase(&Err(BridgeError::Remote("failed".into()))),
+            "error"
+        );
+    }
+}

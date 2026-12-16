@@ -1,0 +1,436 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+/// Continuous macOS Accessibility observer.
+/// Subscribes to AXObserver notifications on the focused application and falls back
+/// to an on-demand refresh when notifications are unavailable or throttled.
+public final class AccessibilityObserver {
+    private var currentObserver: AXObserver?
+    private var observedPid: pid_t = 0
+    private var elementCache: [String: AXUIElement] = [:]
+    private var lastSnapshot: UiSnapshotDTO?
+    private let lock = NSLock()
+    private var pendingDebounce: DispatchWorkItem?
+    private let maxDepth = 16
+    private let maxElements = 60
+
+    public var onSnapshotChanged: ((UiSnapshotDTO) -> Void)?
+
+    public init() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleActiveAppChanged(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        attachToFrontmostApp()
+    }
+
+    deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        detachObserver()
+    }
+
+    @objc private func handleActiveAppChanged(_ notification: Notification) {
+        attachToFrontmostApp()
+        let snap = captureSnapshot(fromNotification: true)
+        onSnapshotChanged?(snap)
+    }
+
+    public func element(for id: String) -> AXUIElement? {
+        lock.lock()
+        defer { lock.unlock() }
+        return elementCache[id]
+    }
+
+    public func getSnapshot(forceRefresh: Bool) -> UiSnapshotDTO {
+        lock.lock()
+        let cached = lastSnapshot
+        lock.unlock()
+
+        if !forceRefresh, let cached {
+            return cached
+        }
+        lock.lock()
+        pendingDebounce?.cancel()
+        pendingDebounce = nil
+        lock.unlock()
+        return captureSnapshot(fromNotification: false)
+    }
+
+    private func attachToFrontmostApp() {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        let pid = app.processIdentifier
+        if pid == observedPid { return }
+
+        detachObserver()
+        observedPid = pid
+
+        var observer: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let me = Unmanaged<AccessibilityObserver>.fromOpaque(refcon).takeUnretainedValue()
+            me.scheduleDebouncedCapture()
+        }
+
+        if AXObserverCreate(pid, callback, &observer) == .success, let observer {
+            let appElement = AXUIElementCreateApplication(pid)
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            let notifications: [CFString] = [
+                kAXFocusedWindowChangedNotification as CFString,
+                kAXWindowCreatedNotification as CFString,
+                kAXUIElementDestroyedNotification as CFString,
+                kAXValueChangedNotification as CFString,
+                kAXTitleChangedNotification as CFString,
+            ]
+            for notif in notifications {
+                AXObserverAddNotification(observer, appElement, notif, refcon)
+            }
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            currentObserver = observer
+        }
+    }
+
+    private func scheduleDebouncedCapture() {
+        lock.lock()
+        pendingDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let snap = self.captureSnapshot(fromNotification: true)
+            self.onSnapshotChanged?(snap)
+        }
+        pendingDebounce = work
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func detachObserver() {
+        lock.lock()
+        pendingDebounce?.cancel()
+        pendingDebounce = nil
+        lock.unlock()
+        if let observer = currentObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            currentObserver = nil
+        }
+        observedPid = 0
+    }
+
+    public func captureSnapshot(fromNotification: Bool) -> UiSnapshotDTO {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            return UiSnapshotDTO(
+                timestamp_ms: nowMs,
+                app_name: "Unknown",
+                bundle_id: "",
+                pid: 0,
+                window_title: nil,
+                window_bounds: nil,
+                elements: [],
+                from_notification: fromNotification
+            )
+        }
+
+        let pid = app.processIdentifier
+        let appEl = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        let focusedWin: AXUIElement? = copyAttr(appEl, kAXFocusedWindowAttribute as CFString)
+        let windowTitle: String? = focusedWin.flatMap { copyAttr($0, kAXTitleAttribute as CFString) }
+
+        let winBounds = focusedWin.flatMap { extractBounds($0) }
+        var collected: [UiElementDTO] = []
+        var newMap: [String: AXUIElement] = [:]
+
+        if let win = focusedWin {
+            // If this is a browser or Electron app with an active AXWebArea, prioritize visible page elements
+            // while keeping window/tab/address-bar controls compact.
+            if let webArea = findFocusedWebArea(in: win, depth: 0, winBounds: winBounds) {
+                let webBounds = extractBounds(webArea) ?? winBounds
+                // 1. Collect compact chrome controls (max 12) outside AXWebArea (tabs, address bar, toolbar)
+                traverse(
+                    element: win,
+                    pid: pid,
+                    path: "0",
+                    depth: 0,
+                    maxTraverseDepth: 6,
+                    maxCollect: 12,
+                    winBounds: winBounds,
+                    skipWebAreas: true,
+                    collected: &collected,
+                    map: &newMap
+                )
+                // 2. Traverse active AXWebArea starting at depth 0 so deep DOMs aren't starved
+                traverse(
+                    element: webArea,
+                    pid: pid,
+                    path: "web",
+                    depth: 0,
+                    maxTraverseDepth: maxDepth,
+                    maxCollect: maxElements,
+                    winBounds: webBounds,
+                    skipWebAreas: false,
+                    collected: &collected,
+                    map: &newMap
+                )
+            } else {
+                traverse(
+                    element: win,
+                    pid: pid,
+                    path: "0",
+                    depth: 0,
+                    maxTraverseDepth: maxDepth,
+                    maxCollect: maxElements,
+                    winBounds: winBounds,
+                    skipWebAreas: false,
+                    collected: &collected,
+                    map: &newMap
+                )
+            }
+        }
+
+        let snap = UiSnapshotDTO(
+            timestamp_ms: nowMs,
+            app_name: app.localizedName ?? "Unknown",
+            bundle_id: app.bundleIdentifier ?? "",
+            pid: pid,
+            window_title: windowTitle,
+            window_bounds: winBounds,
+            elements: collected,
+            from_notification: fromNotification
+        )
+
+        lock.lock()
+        self.elementCache = newMap
+        self.lastSnapshot = snap
+        lock.unlock()
+
+        return snap
+    }
+
+    private func isVisible(_ bounds: RectDTO?, within winBounds: RectDTO?) -> Bool {
+        guard let b = bounds else { return true }
+        if b.width <= 1 || b.height <= 1 { return false }
+        guard let w = winBounds else { return true }
+        let horizOverlap = (b.x + b.width) > w.x && b.x < (w.x + w.width)
+        let vertOverlap = (b.y + b.height) > w.y && b.y < (w.y + w.height)
+        return horizOverlap && vertOverlap
+    }
+
+    private func findFocusedWebArea(in element: AXUIElement, depth: Int, winBounds: RectDTO?) -> AXUIElement? {
+        if depth > 8 { return nil }
+        let role: String = copyAttr(element, kAXRoleAttribute as CFString) ?? ""
+        if role == "AXWebArea" {
+            let b = extractBounds(element)
+            if isVisible(b, within: winBounds) {
+                return element
+            }
+            return nil
+        }
+        if let children: [AXUIElement] = copyAttr(element, kAXChildrenAttribute as CFString) {
+            for child in children {
+                if let found = findFocusedWebArea(in: child, depth: depth + 1, winBounds: winBounds) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    private func clampText(_ s: String?, limit: Int = 100) -> String? {
+        guard let s, !s.isEmpty else { return nil }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        return trimmed.count > limit ? String(trimmed.prefix(limit)) + "…" : trimmed
+    }
+
+    private func traverse(
+        element: AXUIElement,
+        pid: pid_t,
+        path: String,
+        depth: Int,
+        maxTraverseDepth: Int,
+        maxCollect: Int,
+        winBounds: RectDTO?,
+        skipWebAreas: Bool,
+        collected: inout [UiElementDTO],
+        map: inout [String: AXUIElement]
+    ) {
+        if depth > maxTraverseDepth || collected.count >= maxCollect { return }
+
+        let role: String = copyAttr(element, kAXRoleAttribute as CFString) ?? "AXUnknown"
+        if skipWebAreas && role == "AXWebArea" { return }
+        if role == "AXRulerMarker" || role == "AXGrowArea" || role == "AXScrollBar" || role == "AXSplitter" || role == "AXBusyIndicator" {
+            return
+        }
+
+        let elBounds = extractBounds(element)
+        if depth > 0 && !isVisible(elBounds, within: winBounds) { return }
+
+        let subrole: String? = copyAttr(element, kAXSubroleAttribute as CFString)
+        let title = clampText(copyAttr(element, kAXTitleAttribute as CFString))
+        let label = clampText(copyAttr(element, kAXDescriptionAttribute as CFString))
+        let identifier: String? = copyAttr(element, kAXIdentifierAttribute as CFString)
+        let enabled: Bool = copyAttr(element, kAXEnabledAttribute as CFString) ?? true
+        let focused: Bool = copyAttr(element, kAXFocusedAttribute as CFString) ?? false
+        let valueStr = clampText(extractValue(element))
+        let actions = extractActions(element)
+
+        let isTextInput = role == "AXTextField"
+            || role == "AXTextArea"
+            || role == "AXComboBox"
+            || role == "AXSearchField"
+        let hasDescriptor = title != nil || label != nil || valueStr != nil || (identifier != nil && !(identifier?.isEmpty ?? true))
+
+        let isRelevant = focused
+            || isTextInput
+            || (enabled && (
+                actions.contains("AXPress")
+                || role == "AXButton"
+                || role == "AXMenuItem"
+                || role == "AXCheckBox"
+                || role == "AXRadioButton"
+                || role == "AXPopUpButton"
+                || role == "AXLink"
+                || role == "AXTab"
+            ) && (hasDescriptor || role == "AXButton"))
+
+        if isRelevant {
+            let id = StableId.make(
+                pid: pid,
+                role: role,
+                identifier: identifier,
+                title: title,
+                path: path
+            )
+            let dto = UiElementDTO(
+                id: id,
+                role: role,
+                subrole: subrole,
+                title: title,
+                label: label,
+                value: valueStr,
+                identifier: identifier,
+                bounds: elBounds,
+                enabled: enabled,
+                focused: focused,
+                actions: actions
+            )
+            collected.append(dto)
+            map[id] = element
+        }
+
+        if let children: [AXUIElement] = copyAttr(element, kAXChildrenAttribute as CFString) {
+            for (idx, child) in children.enumerated() {
+                if collected.count >= maxCollect { break }
+                traverse(
+                    element: child,
+                    pid: pid,
+                    path: "\(path).\(idx)",
+                    depth: depth + 1,
+                    maxTraverseDepth: maxTraverseDepth,
+                    maxCollect: maxCollect,
+                    winBounds: winBounds,
+                    skipWebAreas: skipWebAreas,
+                    collected: &collected,
+                    map: &map
+                )
+            }
+        }
+    }
+
+
+    public func listMenuItems() -> [MenuItemDTO] {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return [] }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        guard let menuBar: AXUIElement = copyAttr(appEl, kAXMenuBarAttribute as CFString),
+              let menus: [AXUIElement] = copyAttr(menuBar, kAXChildrenAttribute as CFString) else {
+            return []
+        }
+        var items: [MenuItemDTO] = []
+        for menu in menus {
+            guard let menuTitle: String = copyAttr(menu, kAXTitleAttribute as CFString),
+                  menuTitle != "Apple",
+                  let subMenus: [AXUIElement] = copyAttr(menu, kAXChildrenAttribute as CFString) else { continue }
+            for sub in subMenus {
+                guard let children: [AXUIElement] = copyAttr(sub, kAXChildrenAttribute as CFString) else { continue }
+                for child in children {
+                    if items.count >= 120 { return items }
+                    guard let title: String = copyAttr(child, kAXTitleAttribute as CFString),
+                          !title.isEmpty else { continue }
+                    let enabled: Bool = copyAttr(child, kAXEnabledAttribute as CFString) ?? true
+                    items.append(MenuItemDTO(title: title, path: [menuTitle, title], enabled: enabled))
+                }
+            }
+        }
+        return items
+    }
+
+    public func findMenuItem(path: [String]) -> AXUIElement? {
+        guard path.count >= 2,
+              let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        guard let menuBar: AXUIElement = copyAttr(appEl, kAXMenuBarAttribute as CFString),
+              let menus: [AXUIElement] = copyAttr(menuBar, kAXChildrenAttribute as CFString) else {
+            return nil
+        }
+        for menu in menus {
+            guard let menuTitle: String = copyAttr(menu, kAXTitleAttribute as CFString),
+                  menuTitle.caseInsensitiveCompare(path[0]) == .orderedSame,
+                  let subMenus: [AXUIElement] = copyAttr(menu, kAXChildrenAttribute as CFString) else { continue }
+            for sub in subMenus {
+                guard let children: [AXUIElement] = copyAttr(sub, kAXChildrenAttribute as CFString) else { continue }
+                for child in children {
+                    if let title: String = copyAttr(child, kAXTitleAttribute as CFString),
+                       title.caseInsensitiveCompare(path[1]) == .orderedSame {
+                        return child
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func copyAttr<T>(_ el: AXUIElement, _ attr: CFString) -> T? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(el, attr, &value) == .success else { return nil }
+        return value as? T
+    }
+
+    private func extractValue(_ el: AXUIElement) -> String? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &value) == .success else {
+            return nil
+        }
+        if let s = value as? String { return String(s.prefix(120)) }
+        if let n = value as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private func extractActions(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, let list = names as? [String] else {
+            return []
+        }
+        return list
+    }
+
+    private func extractBounds(_ el: AXUIElement) -> RectDTO? {
+        var posVal: AnyObject?
+        var sizeVal: AnyObject?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let posAX = posVal,
+              let sizeAX = sizeVal else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posAX as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeAX as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return RectDTO(x: pt.x, y: pt.y, width: sz.width, height: sz.height)
+    }
+}

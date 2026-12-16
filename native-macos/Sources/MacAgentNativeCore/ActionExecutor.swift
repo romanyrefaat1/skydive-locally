@@ -1,0 +1,490 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import Foundation
+
+public enum NativeActionError: Error, LocalizedError {
+    case targetNotFound(String)
+    case unsupportedAction(String)
+    case axFailed(AXError)
+    case invalidParams(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .targetNotFound(let id): return "Target '\(id)' not found"
+        case .unsupportedAction(let msg): return "Unsupported action: \(msg)"
+        case .axFailed(let err): return "AXUIElement call failed with code \(err.rawValue)"
+        case .invalidParams(let msg): return "Invalid action parameters: \(msg)"
+        }
+    }
+}
+
+/// Executes actions via native macOS APIs (AXUIElement, NSWorkspace) first,
+/// falling back to tagged CGEvents only when needed.
+public final class NativeActionExecutor {
+    /// Magic userData tag ("SKYD") so InputMonitor can distinguish synthetic agent events
+    /// from physical user keyboard/mouse input.
+    public static let agentEventUserData: Int64 = 0x534B_5944
+
+    private let observer: AccessibilityObserver
+    private let appIndex: AppIndex
+
+    public init(observer: AccessibilityObserver, appIndex: AppIndex) {
+        self.observer = observer
+        self.appIndex = appIndex
+    }
+
+    public func execute(_ action: ActionDTO) throws -> String? {
+        switch action.action {
+        case "open_app":
+            let query = action.target.bundle_id
+                ?? action.params?["bundle_id"]?.stringValue
+                ?? action.params?["name"]?.stringValue
+                ?? action.params?["text"]?.stringValue
+                ?? ""
+            guard !query.isEmpty else {
+                throw NativeActionError.invalidParams("Missing bundle_id or app name for open_app")
+            }
+
+            let resolved = appIndex.resolve(query)
+            let targetBundleId = resolved?.bundle_id ?? query
+            let appUrl = resolved.map { URL(fileURLWithPath: $0.path) }
+                ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: targetBundleId)
+
+            guard let url = appUrl else {
+                throw NativeActionError.targetNotFound(query)
+            }
+
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            var launchErr: Error?
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, err in
+                launchErr = err
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 5.0)
+            if let launchErr { throw launchErr }
+            return targetBundleId
+
+        case "open_url":
+            let raw = action.params?["url"]?.stringValue
+                ?? action.params?["text"]?.stringValue
+                ?? ""
+            let normalized = raw.contains("://") ? raw : "https://\(raw)"
+            guard let url = URL(string: normalized), url.host != nil else {
+                throw NativeActionError.invalidParams("Invalid URL '\(raw)'")
+            }
+            guard NSWorkspace.shared.open(url) else {
+                throw NativeActionError.unsupportedAction("Failed to open URL \(normalized)")
+            }
+            return normalized
+
+        case "open_folder":
+            let folder = (action.params?["folder"]?.stringValue ?? "downloads").lowercased()
+            let dir: FileManager.SearchPathDirectory? = switch folder {
+            case "downloads": .downloadsDirectory
+            case "desktop": .desktopDirectory
+            case "documents": .documentDirectory
+            case "pictures": .picturesDirectory
+            case "music": .musicDirectory
+            case "movies": .moviesDirectory
+            case "applications": .applicationDirectory
+            default: nil
+            }
+            let url: URL
+            if let dir, let found = FileManager.default.urls(for: dir, in: .userDomainMask).first {
+                url = found
+            } else {
+                url = URL(fileURLWithPath: NSHomeDirectory())
+            }
+            guard NSWorkspace.shared.open(url) else {
+                throw NativeActionError.unsupportedAction("Failed to open folder \(url.path)")
+            }
+            return url.path
+
+        case "select_menu_item":
+            guard let path = action.target.path, path.count >= 2 else {
+                throw NativeActionError.invalidParams("Missing menu path [Menu, Item]")
+            }
+            guard let item = observer.findMenuItem(path: path) else {
+                throw NativeActionError.targetNotFound(path.joined(separator: " > "))
+            }
+            let err = AXUIElementPerformAction(item, kAXPressAction as CFString)
+            guard err == .success else { throw NativeActionError.axFailed(err) }
+            return path.joined(separator: " > ")
+
+        case "window_control":
+            let op = (action.params?["op"]?.stringValue ?? "maximize").lowercased()
+            try performWindowControl(op: op)
+            return op
+
+        case "media_control":
+            let op = (action.params?["op"]?.stringValue ?? "play_pause").lowercased()
+            try postMediaKey(op: op)
+            return op
+
+        case "focus_window":
+            if let bundleId = action.target.bundle_id {
+                if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
+                    running.activate(options: [.activateAllWindows])
+                } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+                }
+            } else if let app = NSWorkspace.shared.frontmostApplication {
+                app.activate(options: [.activateAllWindows])
+            }
+            if let id = action.target.id, let el = observer.element(for: id) {
+                _ = AXUIElementPerformAction(el, kAXRaiseAction as CFString)
+            }
+            return nil
+
+        case "press_element":
+            guard let id = action.target.id, let el = observer.element(for: id) else {
+                throw NativeActionError.targetNotFound(action.target.id ?? "")
+            }
+            let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
+            guard err == .success else { throw NativeActionError.axFailed(err) }
+            return nil
+
+        case "type_text":
+            let text = action.params?["text"]?.stringValue ?? ""
+            if let id = action.target.id, !id.isEmpty, let el = observer.element(for: id) {
+                _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                var settable: DarwinBoolean = false
+                let isSettable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+                let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                if isSettable && bundleId.hasPrefix("com.apple.") {
+                    if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                        return text
+                    }
+                }
+                if let center = elementCenter(el) {
+                    try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
+                    usleep(40_000)
+                }
+                try postTypeString(text)
+                return text
+            } else {
+                // Auto-discover focused input or best visible text input in frontmost app
+                if let focusedEl = findFocusedOrBestInputElement() {
+                    _ = AXUIElementSetAttributeValue(focusedEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    if let center = elementCenter(focusedEl) {
+                        try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
+                        usleep(40_000)
+                    }
+                }
+                try postTypeString(text)
+                return text
+            }
+
+        case "press_shortcut":
+            let combo = action.params?["text"]?.stringValue
+                ?? action.target.keys?.joined(separator: "+")
+                ?? ""
+            try postShortcut(combo)
+            return combo
+
+        case "mouse_click":
+            guard let x = action.target.x, let y = action.target.y else {
+                throw NativeActionError.invalidParams("Missing coordinates (x, y) for mouse_click")
+            }
+            let button = action.params?["button"]?.stringValue ?? "left"
+            let clickCount = Int(action.params?["clicks"]?.numberValue ?? 1)
+            try postMouseClick(x: x, y: y, rightButton: button == "right", clicks: clickCount)
+            return nil
+
+        case "mouse_drag":
+            guard let x1 = action.target.x, let y1 = action.target.y,
+                  let x2 = action.params?["end_x"]?.numberValue,
+                  let y2 = action.params?["end_y"]?.numberValue else {
+                throw NativeActionError.invalidParams("Missing start (x,y) or params (end_x, end_y) for mouse_drag")
+            }
+            try postMouseDrag(x1: x1, y1: y1, x2: x2, y2: y2)
+            return nil
+
+        case "scroll":
+            let dy = Int32(action.params?["dy"]?.stringValue.flatMap(Int32.init) ?? -5)
+            guard let event = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: .line,
+                wheelCount: 1,
+                wheel1: dy,
+                wheel2: 0,
+                wheel3: 0
+            ) else {
+                throw NativeActionError.unsupportedAction("Failed to create CGEvent scroll")
+            }
+            event.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+            event.post(tap: .cghidEventTap)
+            return nil
+
+        default:
+            throw NativeActionError.unsupportedAction(action.action)
+        }
+    }
+
+    private func performWindowControl(op: String) throws {
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            throw NativeActionError.targetNotFound("frontmostApplication")
+        }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        var winObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winObj else {
+            throw NativeActionError.targetNotFound("AXFocusedWindow")
+        }
+        let win = winObj as! AXUIElement
+
+        switch op {
+        case "minimize":
+            if let btn = copyAXElement(win, kAXMinimizeButtonAttribute as CFString) {
+                let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                guard err == .success else { throw NativeActionError.axFailed(err) }
+            }
+        case "fullscreen":
+            if let btn = copyAXElement(win, kAXFullScreenButtonAttribute as CFString) {
+                let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                guard err == .success else { throw NativeActionError.axFailed(err) }
+            }
+        case "close":
+            if let btn = copyAXElement(win, kAXCloseButtonAttribute as CFString) {
+                let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                guard err == .success else { throw NativeActionError.axFailed(err) }
+            }
+        case "maximize", "tile_left", "tile_right":
+            var fsVal: AnyObject?
+            if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsVal) == .success,
+               let isFs = fsVal as? Bool, isFs {
+                _ = AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
+                Thread.sleep(forTimeInterval: 0.45)
+            }
+            guard let screen = NSScreen.main else {
+                throw NativeActionError.unsupportedAction("No main screen")
+            }
+            let frame = screen.visibleFrame
+            let fullH = screen.frame.height
+            let topY = fullH - (frame.origin.y + frame.height)
+            let targetRect: CGRect = switch op {
+            case "tile_left": CGRect(x: frame.origin.x, y: topY, width: frame.width / 2.0, height: frame.height)
+            case "tile_right": CGRect(x: frame.origin.x + frame.width / 2.0, y: topY, width: frame.width / 2.0, height: frame.height)
+            default: CGRect(x: frame.origin.x, y: topY, width: frame.width, height: frame.height)
+            }
+            var pt = targetRect.origin
+            var sz = targetRect.size
+            if let posVal = AXValueCreate(.cgPoint, &pt),
+               let sizeVal = AXValueCreate(.cgSize, &sz) {
+                _ = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+                _ = AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeVal)
+            }
+        default:
+            throw NativeActionError.invalidParams("Unknown window_control op '\(op)'")
+        }
+    }
+
+
+    private func elementCenter(_ el: AXUIElement) -> CGPoint? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef, let sizeVal = sizeRef else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+              sz.width > 2, sz.height > 2 else {
+            return nil
+        }
+        return CGPoint(x: pt.x + sz.width / 2.0, y: pt.y + sz.height / 2.0)
+    }
+
+    private func findFocusedOrBestInputElement() -> AXUIElement? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focused = focusedRef {
+            return (focused as! AXUIElement)
+        }
+        let snap = observer.getSnapshot(forceRefresh: true)
+        if let candidate = snap.elements.first(where: {
+            $0.focused && ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains($0.role)
+        }) ?? snap.elements.first(where: {
+            ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains($0.role)
+        }) {
+            return observer.element(for: candidate.id)
+        }
+        return nil
+    }
+
+    private func postTypeString(_ text: String) throws {
+        guard let src = CGEventSource(stateID: .hidSystemState) else {
+            throw NativeActionError.unsupportedAction("Failed to create CGEventSource")
+        }
+        let utf16 = Array(text.utf16)
+        // Post in small chunks so macOS/Electron apps process every character reliably
+        var idx = 0
+        while idx < utf16.count {
+            let end = min(idx + 16, utf16.count)
+            var slice = Array(utf16[idx..<end])
+            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+                throw NativeActionError.unsupportedAction("Failed to allocate keyboard CGEvent")
+            }
+            down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+            up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+            slice.withUnsafeMutableBufferPointer { buf in
+                down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+            }
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            usleep(6_000)
+            idx = end
+        }
+    }
+
+    private func postMouseClick(x: Double, y: Double, rightButton: Bool, clicks: Int) throws {
+        let pt = CGPoint(x: x, y: y)
+        let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
+        let btn: CGMouseButton = rightButton ? .right : .left
+        let src = CGEventSource(stateID: .hidSystemState)
+        for c in 1...max(1, clicks) {
+            guard let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn),
+                  let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) else {
+                throw NativeActionError.unsupportedAction("Failed to create mouse CGEvent")
+            }
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+            down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+            up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
+    private func postMouseDrag(x1: Double, y1: Double, x2: Double, y2: Double) throws {
+        let src = CGEventSource(stateID: .hidSystemState)
+        let start = CGPoint(x: x1, y: y1)
+        let end = CGPoint(x: x2, y: y2)
+        guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
+            throw NativeActionError.unsupportedAction("Failed to create mouse_drag down event")
+        }
+        down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+        down.post(tap: .cghidEventTap)
+
+        let steps = 12
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            let cur = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
+            if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: cur, mouseButton: .left) {
+                drag.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+                drag.post(tap: .cghidEventTap)
+            }
+            Thread.sleep(forTimeInterval: 0.012)
+        }
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
+            up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func copyAXElement(_ el: AXUIElement, _ attr: CFString) -> AXUIElement? {
+        var val: AnyObject?
+        guard AXUIElementCopyAttributeValue(el, attr, &val) == .success, let val else { return nil }
+        return (val as! AXUIElement)
+    }
+
+    private func postMediaKey(op: String) throws {
+        // NX_KEYTYPE constants from IOKit/hidsystem/ev_keymap.h
+        let keyType: Int32 = switch op {
+        case "volume_up": 0   // NX_KEYTYPE_SOUND_UP
+        case "volume_down": 1 // NX_KEYTYPE_SOUND_DOWN
+        case "mute": 7        // NX_KEYTYPE_MUTE
+        case "play_pause": 16 // NX_KEYTYPE_PLAY
+        case "next": 17       // NX_KEYTYPE_NEXT
+        case "previous": 18   // NX_KEYTYPE_PREVIOUS
+        default: throw NativeActionError.invalidParams("Unknown media_control op '\(op)'")
+        }
+
+        for flags in [0xa00, 0xb00] {
+            let data1 = (Int(keyType) << 16) | flags
+            if let ev = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(flags)),
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: data1,
+                data2: -1
+            )?.cgEvent {
+                ev.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private func postShortcut(_ combo: String) throws {
+        let parts = combo.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        var flags: CGEventFlags = []
+        var keyStr: String?
+        for p in parts {
+            switch p {
+            case "cmd", "command": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "opt", "option", "alt": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            default: keyStr = p
+            }
+        }
+        guard let key = keyStr, let code = keyCodeFor(key) else {
+            throw NativeActionError.invalidParams("Unsupported shortcut '\(combo)'")
+        }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+            throw NativeActionError.unsupportedAction("Failed to build CGEvent shortcut")
+        }
+        down.flags = flags
+        up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    private func keyCodeFor(_ key: String) -> CGKeyCode? {
+        switch key {
+        case "a": return CGKeyCode(kVK_ANSI_A)
+        case "c": return CGKeyCode(kVK_ANSI_C)
+        case "f": return CGKeyCode(kVK_ANSI_F)
+        case "l": return CGKeyCode(kVK_ANSI_L)
+        case "n": return CGKeyCode(kVK_ANSI_N)
+        case "q": return CGKeyCode(kVK_ANSI_Q)
+        case "r": return CGKeyCode(kVK_ANSI_R)
+        case "s": return CGKeyCode(kVK_ANSI_S)
+        case "t": return CGKeyCode(kVK_ANSI_T)
+        case "v": return CGKeyCode(kVK_ANSI_V)
+        case "w": return CGKeyCode(kVK_ANSI_W)
+        case "x": return CGKeyCode(kVK_ANSI_X)
+        case "z": return CGKeyCode(kVK_ANSI_Z)
+        case "tab": return CGKeyCode(kVK_Tab)
+        case "space": return CGKeyCode(kVK_Space)
+        case "return", "enter": return CGKeyCode(kVK_Return)
+        case "esc", "escape": return CGKeyCode(kVK_Escape)
+        case "left": return CGKeyCode(kVK_LeftArrow)
+        case "right": return CGKeyCode(kVK_RightArrow)
+        case "up": return CGKeyCode(kVK_UpArrow)
+        case "down": return CGKeyCode(kVK_DownArrow)
+        default: return nil
+        }
+    }
+}

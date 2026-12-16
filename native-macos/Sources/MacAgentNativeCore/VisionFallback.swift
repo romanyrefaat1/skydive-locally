@@ -1,0 +1,398 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import ScreenCaptureKit
+import Vision
+
+public struct OcrElementDTO: Codable {
+    public let text: String
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+}
+
+public struct VisionCaptureResult: Codable {
+    public let ocr_elements: [OcrElementDTO]
+    public let image_base64: String?
+    public let window_x: Double
+    public let window_y: Double
+    public let window_width: Double
+    public let window_height: Double
+    public let image_pixel_width: Double
+    public let image_pixel_height: Double
+}
+
+/// Phase 4 Vision + Set-of-Mark grounding:
+/// Captures the frontmost window via ScreenCaptureKit, runs Apple Vision OCR + Rectangle detection
+/// on the Neural Engine, and optionally renders numbered [N] Set-of-Mark badges onto JPEG base64
+/// for VLM escalation.
+public final class VisionFallback {
+    private let timingLock = NSLock()
+    private var requestTimings: [String: [TimingLogger.TimingMeasurement]] = [:]
+
+    public init() {}
+
+    public func captureFrontmostWindow(
+        requestID: String,
+        includeImage: Bool = false
+    ) async throws -> VisionCaptureResult {
+        let timing = startTiming(
+            "vision.capture_frontmost_window",
+            requestID: requestID,
+            details: ["request_id": requestID, "include_image": includeImage]
+        )
+        var succeeded = false
+        defer {
+            timing.finish(phase: succeeded ? "success" : (Task.isCancelled ? "timeout" : "error"))
+            removeTimings(requestID: requestID)
+        }
+        if !CGPreflightScreenCaptureAccess() {
+            throw NSError(domain: "VisionFallback", code: 3, userInfo: [NSLocalizedDescriptionKey: "Screen Recording permission not granted"])
+        }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            throw NSError(domain: "VisionFallback", code: 1, userInfo: [NSLocalizedDescriptionKey: "No frontmost application"])
+        }
+        let pid = frontApp.processIdentifier
+        let content: SCShareableContent
+        do {
+            let stageTiming = startTiming(
+                "vision.enumerate_shareable_content",
+                requestID: requestID,
+                details: ["request_id": requestID]
+            )
+            defer {
+                stageTiming.finish(
+                    phase: Task.isCancelled ? "timeout" : "success",
+                    details: ["request_id": requestID]
+                )
+            }
+            do {
+                content = try await withTaskCancellationHandler {
+                    try await SCShareableContent.excludingDesktopWindows(
+                        false,
+                        onScreenWindowsOnly: true
+                    )
+                } onCancel: {
+                    stageTiming.finish(
+                        phase: "timeout",
+                        details: ["request_id": requestID]
+                    )
+                }
+                try Task.checkCancellation()
+            } catch {
+                stageTiming.finish(
+                    phase: Task.isCancelled ? "timeout" : "error",
+                    details: ["error": error.localizedDescription]
+                )
+                throw error
+            }
+        }
+
+        let appWindows = content.windows.filter {
+            $0.owningApplication?.processID == pid && $0.frame.width > 50 && $0.frame.height > 50
+        }
+        guard let targetWin = appWindows.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) else {
+            throw NSError(domain: "VisionFallback", code: 2, userInfo: [NSLocalizedDescriptionKey: "No visible window found for \(frontApp.localizedName ?? "app")"])
+        }
+
+        let filter = SCContentFilter(desktopIndependentWindow: targetWin)
+
+        let cgImage: CGImage
+        if #available(macOS 26.0, *) {
+            let stageTiming = startTiming(
+                "vision.capture_screenshot",
+                requestID: requestID,
+                details: [
+                    "request_id": requestID,
+                    "window_id": targetWin.windowID,
+                    "window_width": targetWin.frame.width,
+                    "window_height": targetWin.frame.height,
+                ]
+            )
+            defer {
+                stageTiming.finish(
+                    phase: Task.isCancelled ? "timeout" : "success",
+                    details: ["request_id": requestID]
+                )
+            }
+            do {
+                let configuration = SCScreenshotConfiguration()
+                configuration.showsCursor = false
+                configuration.ignoreShadows = true
+                configuration.displayIntent = .local
+                configuration.dynamicRange = .sdr
+                let output = try await withTaskCancellationHandler {
+                    try await SCScreenshotManager.captureScreenshot(
+                        contentFilter: filter,
+                        configuration: configuration
+                    )
+                } onCancel: {
+                    stageTiming.finish(
+                        phase: "timeout",
+                        details: ["request_id": requestID]
+                    )
+                }
+                try Task.checkCancellation()
+                guard let image = output.sdrImage else {
+                    throw NSError(
+                        domain: "VisionFallback",
+                        code: 4,
+                        userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit returned no SDR screenshot"]
+                    )
+                }
+                cgImage = image
+            } catch {
+                stageTiming.finish(
+                    phase: Task.isCancelled ? "timeout" : "error",
+                    details: ["error": error.localizedDescription]
+                )
+                throw error
+            }
+        } else {
+            let stageTiming = TimingLogger.start(
+                "vision.capture_image_legacy",
+                details: [
+                    "request_id": requestID,
+                    "window_id": targetWin.windowID,
+                    "window_width": targetWin.frame.width,
+                    "window_height": targetWin.frame.height,
+                ]
+            )
+            defer { stageTiming.finish(phase: "success") }
+            do {
+                let configuration = SCStreamConfiguration()
+                configuration.width = Int(targetWin.frame.width)
+                configuration.height = Int(targetWin.frame.height)
+                configuration.showsCursor = false
+                cgImage = try await withTaskCancellationHandler {
+                    try await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: configuration
+                    )
+                } onCancel: {
+                    stageTiming.finish(
+                        phase: "timeout",
+                        details: ["request_id": requestID]
+                    )
+                }
+                try Task.checkCancellation()
+            } catch {
+                stageTiming.finish(
+                    phase: Task.isCancelled ? "timeout" : "error",
+                    details: ["error": error.localizedDescription]
+                )
+                throw error
+            }
+        }
+        let elements = try detectTextAndBoxes(
+            in: cgImage,
+            windowFrame: targetWin.frame,
+            requestID: requestID
+        )
+
+        var b64: String? = nil
+        if includeImage {
+            let overlayTiming = startTiming(
+                "vision.render_set_of_marks",
+                requestID: requestID,
+                details: ["request_id": requestID, "element_count": elements.count]
+            )
+            let annotated = drawSetOfMarkOverlay(cgImage: cgImage, elements: elements, windowFrame: targetWin.frame) ?? cgImage
+            overlayTiming.finish(phase: "success")
+            let encodeTiming = startTiming(
+                "vision.encode_jpeg",
+                requestID: requestID,
+                details: ["request_id": requestID, "max_width": 1024]
+            )
+            b64 = encodeJpegBase64(annotated, maxWidth: 1024, quality: 0.65)
+            encodeTiming.finish(
+                phase: b64 == nil ? "error" : "success",
+                details: ["encoded": b64 != nil]
+            )
+        }
+
+        succeeded = true
+        return VisionCaptureResult(
+            ocr_elements: elements,
+            image_base64: b64,
+            window_x: Double(targetWin.frame.origin.x),
+            window_y: Double(targetWin.frame.origin.y),
+            window_width: Double(targetWin.frame.width),
+            window_height: Double(targetWin.frame.height),
+            image_pixel_width: Double(cgImage.width),
+            image_pixel_height: Double(cgImage.height)
+        )
+    }
+
+    public func cancelCapture(requestID: String) {
+        timingLock.lock()
+        let timings = requestTimings[requestID] ?? []
+        timingLock.unlock()
+        for timing in timings {
+            timing.finish(phase: "timeout", details: ["request_id": requestID])
+        }
+    }
+
+    private func startTiming(
+        _ operation: String,
+        requestID: String,
+        details: [String: Any]
+    ) -> TimingLogger.TimingMeasurement {
+        let timing = TimingLogger.start(operation, details: details)
+        timingLock.lock()
+        requestTimings[requestID, default: []].append(timing)
+        timingLock.unlock()
+        return timing
+    }
+
+    private func removeTimings(requestID: String) {
+        timingLock.lock()
+        requestTimings.removeValue(forKey: requestID)
+        timingLock.unlock()
+    }
+
+    private func detectTextAndBoxes(
+        in image: CGImage,
+        windowFrame: CGRect,
+        requestID: String
+    ) throws -> [OcrElementDTO] {
+        let textReq = VNRecognizeTextRequest()
+        textReq.recognitionLevel = .accurate
+        textReq.usesLanguageCorrection = false
+
+        let rectReq = VNDetectRectanglesRequest()
+        rectReq.maximumObservations = 25
+        rectReq.minimumConfidence = 0.65
+        rectReq.minimumAspectRatio = 0.2
+        rectReq.maximumAspectRatio = 1.0
+        rectReq.minimumSize = 0.015
+
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            let timing = startTiming(
+                "vision.ocr_and_rectangle_detection",
+                requestID: requestID,
+                details: [
+                    "request_id": requestID,
+                    "image_width": image.width,
+                    "image_height": image.height,
+                ]
+            )
+            do {
+                try handler.perform([textReq, rectReq])
+                timing.finish(phase: "success")
+            } catch {
+                timing.finish(
+                    phase: Task.isCancelled ? "timeout" : "error",
+                    details: ["error": error.localizedDescription]
+                )
+                throw error
+            }
+        }
+
+        var out: [OcrElementDTO] = []
+        out.reserveCapacity(70)
+
+        if let textObs = textReq.results {
+            for obs in textObs.prefix(55) {
+                guard let top = obs.topCandidates(1).first else { continue }
+                let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty { continue }
+                let box = obs.boundingBox
+                let x = Double(windowFrame.origin.x) + Double(box.origin.x) * Double(windowFrame.width)
+                let y = Double(windowFrame.origin.y) + (1.0 - Double(box.origin.y) - Double(box.height)) * Double(windowFrame.height)
+                let w = Double(box.width) * Double(windowFrame.width)
+                let h = Double(box.height) * Double(windowFrame.height)
+                out.append(OcrElementDTO(text: text, x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded()))
+            }
+        }
+
+        // Add detected UI boxes/icons that don't overlap heavily with already-captured OCR text
+        if let rectObs = rectReq.results {
+            for obs in rectObs {
+                if out.count >= 70 { break }
+                let box = obs.boundingBox
+                let x = Double(windowFrame.origin.x) + Double(box.origin.x) * Double(windowFrame.width)
+                let y = Double(windowFrame.origin.y) + (1.0 - Double(box.origin.y) - Double(box.height)) * Double(windowFrame.height)
+                let w = Double(box.width) * Double(windowFrame.width)
+                let h = Double(box.height) * Double(windowFrame.height)
+                // Skip huge outer containers (> 60% of window)
+                if w > Double(windowFrame.width) * 0.6 && h > Double(windowFrame.height) * 0.6 { continue }
+                let cx = x + w / 2.0
+                let cy = y + h / 2.0
+                let overlapsOcr = out.contains { el in
+                    cx >= el.x && cx <= (el.x + el.width) && cy >= el.y && cy <= (el.y + el.height)
+                }
+                if !overlapsOcr {
+                    out.append(OcrElementDTO(text: "[box]", x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded()))
+                }
+            }
+        }
+        return out
+    }
+
+    private func drawSetOfMarkOverlay(cgImage: CGImage, elements: [OcrElementDTO], windowFrame: CGRect) -> CGImage? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard let colorSpace = cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let scaleX = CGFloat(width) / max(windowFrame.width, 1)
+        let scaleY = CGFloat(height) / max(windowFrame.height, 1)
+
+        let font = NSFont.boldSystemFont(ofSize: 12 * scaleX)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white,
+        ]
+
+        NSGraphicsContext.saveGraphicsState()
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.current = nsCtx
+
+        for (idx, el) in elements.prefix(60).enumerated() {
+            let num = idx + 1
+            let rx = CGFloat(el.x - Double(windowFrame.origin.x)) * scaleX
+            let rw = CGFloat(el.width) * scaleX
+            let rh = CGFloat(el.height) * scaleY
+            // CoreGraphics origin is bottom-left
+            let ry = CGFloat(height) - (CGFloat(el.y - Double(windowFrame.origin.y)) * scaleY) - rh
+
+            ctx.setStrokeColor(NSColor.systemRed.cgColor)
+            ctx.setLineWidth(1.5 * scaleX)
+            ctx.stroke(CGRect(x: rx, y: ry, width: rw, height: rh))
+
+            let badge = "[\(num)]" as NSString
+            let size = badge.size(withAttributes: attrs)
+            let bx = max(0, rx)
+            let by = min(CGFloat(height) - size.height - 2, ry + rh)
+            ctx.setFillColor(NSColor.systemRed.withAlphaComponent(0.88).cgColor)
+            ctx.fill(CGRect(x: bx, y: by, width: size.width + 4, height: size.height + 2))
+            badge.draw(at: CGPoint(x: bx + 2, y: by + 1), withAttributes: attrs)
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    private func encodeJpegBase64(_ image: CGImage, maxWidth: Int, quality: CGFloat) -> String? {
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else {
+            return nil
+        }
+        return data.base64EncodedString()
+    }
+}
