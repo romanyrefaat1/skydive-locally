@@ -11,4 +11,5 @@ pub mod router;
 pub mod schema;
 pub mod state;
 pub mod trace;
+pub mod ui_tars;
 pub mod voice;

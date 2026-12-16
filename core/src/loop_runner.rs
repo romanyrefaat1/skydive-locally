@@ -4,11 +4,12 @@ use crate::llm::{LlmClient, VlmClient};
 use crate::macro_cache::MacroCache;
 use crate::planner::{
     has_actionable_ax_elements, navigation_precedes_interaction, needs_visual_vlm,
-    resolve_normalized_point_to_screen, PlanOutput, Planner, StatePayload,
+    resolve_normalized_point_to_screen, PlanOutput, Planner, PlannerPlan, StatePayload,
 };
 use crate::schema::{Action, ActionTarget, ActionType, VisionCapture};
 use crate::trace::{append_trace, redact_action, StepLatency, TimingScope, TimingSpan, TraceEntry};
 use std::path::PathBuf;
+use std::time::Duration;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,12 @@ pub struct TaskOutcome {
     pub summary: String,
     pub steps_taken: usize,
     pub replans: usize,
+}
+
+enum PlannedTurn {
+    Ready(PlanOutput, String),
+    Wait(Duration),
+    Finished(String),
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +168,35 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             };
         }
 
+        if visual_needed_before_capture {
+            if vlm_client.is_none() {
+                return TaskOutcome {
+                    completed: false,
+                    summary: "Visual interaction requires the configured UI-TARS model.".into(),
+                    steps_taken,
+                    replans,
+                };
+            }
+            let Some(capture) = ocr_capture.as_ref() else {
+                return TaskOutcome {
+                    completed: false,
+                    summary: "Visual interaction requires a fresh screenshot; capture failed."
+                        .into(),
+                    steps_taken,
+                    replans,
+                };
+            };
+            if capture.image_base64.is_none() {
+                return TaskOutcome {
+                    completed: false,
+                    summary: "Visual interaction requires a screenshot; no image was returned."
+                        .into(),
+                    steps_taken,
+                    replans,
+                };
+            }
+        }
+
         if instruction_requests_ui_action(instruction)
             && !has_grounding_observation(exec.cache().current(), ocr_capture.as_ref())
             && !instruction_has_navigation_step(instruction)
@@ -188,33 +224,85 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         let interrupts = exec.interrupts().clone();
 
         let plan_fut = async {
-            let mut plan_out = planner
-                .plan_with_ocr(
-                    instruction,
-                    state_payload,
-                    exec.cache(),
-                    ocr_capture.as_ref(),
-                    last_error.as_deref(),
+            if visual_needed_before_capture {
+                let vlm = vlm_client.as_ref().ok_or_else(|| {
+                    crate::llm::LlmError::Provider("UI-TARS visual model is unavailable".into())
+                })?;
+                let capture = ocr_capture.as_ref().ok_or_else(|| {
+                    crate::llm::LlmError::Provider(
+                        "UI-TARS screenshot capture is unavailable".into(),
+                    )
+                })?;
+                let image = capture.image_base64.as_deref().ok_or_else(|| {
+                    crate::llm::LlmError::Provider("UI-TARS screenshot image is unavailable".into())
+                })?;
+                let targets =
+                    crate::ui_tars::select_visual_targets(capture, &state_snapshot, instruction);
+                if targets.is_empty() {
+                    return Err(crate::llm::LlmError::InvalidJson(
+                        "UI-TARS found no numbered visual targets to act on".into(),
+                    ));
+                }
+                let prompt = crate::ui_tars::build_action_prompt(instruction, &targets);
+                let response = vlm
+                    .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
+                    .await?;
+                match crate::ui_tars::parse_ui_tars_response(&response.raw_text, capture, &targets)
+                    .map_err(crate::llm::LlmError::InvalidJson)?
+                {
+                    crate::ui_tars::UiTarsDecision::Finished(summary) => {
+                        Ok(PlannedTurn::Finished(summary))
+                    }
+                    crate::ui_tars::UiTarsDecision::Wait(duration) => {
+                        Ok(PlannedTurn::Wait(duration))
+                    }
+                    crate::ui_tars::UiTarsDecision::Execute(action) => Ok(PlannedTurn::Ready(
+                        PlanOutput {
+                            plan: PlannerPlan {
+                                done: false,
+                                summary: "UI-TARS selected one visual action".into(),
+                                actions: vec![action],
+                            },
+                            prompt_text: prompt,
+                            raw_response: response.raw_text,
+                            serialization_ms: 0,
+                            inference_ms: response.inference_ms,
+                        },
+                        vlm.model_name().to_string(),
+                    )),
+                }
+            } else {
+                let mut plan_out = planner
+                    .plan_with_ocr(
+                        instruction,
+                        state_payload,
+                        exec.cache(),
+                        ocr_capture.as_ref(),
+                        last_error.as_deref(),
+                    )
+                    .await?;
+                ground_visual_targets_if_needed(
+                    &mut plan_out,
+                    vlm_client.as_ref(),
+                    &mut ocr_capture,
+                    exec.bridge(),
+                    &state_snapshot,
+                    task_id,
+                    turn,
                 )
                 .await?;
-            ground_visual_targets_if_needed(
-                &mut plan_out,
-                vlm_client.as_ref(),
-                &mut ocr_capture,
-                exec.bridge(),
-                &state_snapshot,
-                task_id,
-                turn,
-            )
-            .await?;
-            Ok::<PlanOutput, crate::llm::LlmError>(plan_out)
+                Ok(PlannedTurn::Ready(
+                    plan_out,
+                    planner.model_name().to_string(),
+                ))
+            }
         };
 
         let plan_res = {
             let _timing = TimingSpan::start(
                 Some(task_id),
                 "planning_turn",
-                serde_json::json!({"turn": turn, "use_vlm": vlm_client.is_some()}),
+                serde_json::json!({"turn": turn, "use_vlm": visual_needed_before_capture}),
             );
             tokio::select! {
                 res = plan_fut => res,
@@ -228,10 +316,34 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 }
             }
         };
-        let plan_out = match plan_res {
-            Ok(out) => out,
+        let (plan_out, plan_model) = match plan_res {
+            Ok(PlannedTurn::Ready(out, model)) => (out, model),
+            Ok(PlannedTurn::Wait(duration)) => {
+                tokio::time::sleep(duration).await;
+                continue;
+            }
+            Ok(PlannedTurn::Finished(summary)) => {
+                return TaskOutcome {
+                    completed: true,
+                    summary: if summary.is_empty() {
+                        "UI-TARS reported the task complete".into()
+                    } else {
+                        summary
+                    },
+                    steps_taken,
+                    replans,
+                };
+            }
             Err(e) => {
                 let planner_error = format!("Planner error: {e}");
+                if visual_needed_before_capture {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!("UI-TARS visual action failed: {e}"),
+                        steps_taken,
+                        replans,
+                    };
+                }
                 let unsupported_som = matches!(
                     &e,
                     crate::llm::LlmError::InvalidJson(message)
@@ -346,7 +458,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             if let Some(path) = &cfg.trace_path {
                 let entry = TraceEntry {
                     step: steps_taken,
-                    model: planner.model_name().to_string(),
+                    model: plan_model.clone(),
                     user_instruction: instruction.to_string(),
                     active_bundle_id: prev_snap
                         .as_ref()
@@ -474,7 +586,9 @@ async fn ground_visual_targets_if_needed<B: NativeBridge>(
                 .filter(|s| !s.is_empty())
             {
                 let query = format!("click {desc}");
-                if let Some(ax_route) = crate::router::try_ax_dom_click_route(&query, state_snapshot) {
+                if let Some(ax_route) =
+                    crate::router::try_ax_dom_click_route(&query, state_snapshot)
+                {
                     *action = ax_route.action;
                 }
             }
@@ -680,7 +794,7 @@ mod tests {
             window_bounds: None,
             elements: vec![],
             from_notification: false,
-                visible_windows: vec![],
+            visible_windows: vec![],
         };
         assert!(!has_grounding_observation(Some(&snapshot), None));
 

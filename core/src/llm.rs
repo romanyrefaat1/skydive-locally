@@ -34,6 +34,14 @@ pub struct LlmResponse {
     pub inference_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct VlmActionResponse {
+    pub raw_text: String,
+    pub inference_ms: u64,
+    pub prompt_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 fn format_llm_input(system_prompt: &str, messages: &[LlmMessage]) -> String {
@@ -180,6 +188,17 @@ pub fn resolve_omlx_api_key() -> Option<String> {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 for key_name in ["api_key", "apiKey", "auth_token"] {
                     if let Some(k) = val.get(key_name).and_then(|v| v.as_str()) {
+                        if !k.trim().is_empty() {
+                            return Some(k.to_string());
+                        }
+                    }
+                }
+                for key_name in ["api_key", "apiKey", "auth_token"] {
+                    if let Some(k) = val
+                        .get("auth")
+                        .and_then(|auth| auth.get(key_name))
+                        .and_then(|value| value.as_str())
+                    {
                         if !k.trim().is_empty() {
                             return Some(k.to_string());
                         }
@@ -504,8 +523,7 @@ impl AsrCorrector {
     }
 }
 
-/// Multimodal VLM client (e.g. VLM_MODEL=Qwen2.5-VL-7B or UI-TARS-2B) used only on
-/// weak-AX replans when a Set-of-Mark annotated screenshot is attached.
+/// Multimodal VLM client for direct screenshot-grounded actions and fallback grounding.
 pub const DEFAULT_VLM_MODEL: &str = "wi-fi2/ui_tars_2b_mlx_4bit";
 
 pub struct VlmClient {
@@ -694,6 +712,99 @@ impl VlmClient {
         })
     }
 
+    /// Performs one compact UI-TARS action call with a stable system prefix.
+    pub async fn complete_ui_tars_action(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        image_base64: &str,
+    ) -> Result<VlmActionResponse, LlmError> {
+        let _timing = TimingSpan::start(
+            None,
+            "llm.ui_tars_action",
+            serde_json::json!({"provider": "openai-compatible", "model": self.model}),
+        );
+        let body = serde_json::json!({
+            "model": self.model,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": user_prompt },
+                        {
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:image/jpeg;base64,{image_base64}") }
+                        }
+                    ]
+                }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "stream": false,
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+
+        log_llm_request(
+            "ui-tars",
+            &self.model,
+            &format!(
+                "system:\n{system_prompt}\nuser:\n{user_prompt}\n[annotated screenshot attached; {} bytes of base64 image omitted]",
+                image_base64.len()
+            ),
+        );
+        let start = Instant::now();
+        let mut req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .json(&body);
+        if let Some(key) = resolve_omlx_api_key() {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.map_err(|error| {
+            log_llm_error("ui-tars", &self.model, &error);
+            LlmError::Http(error)
+        })?;
+        let status = resp.status();
+        let val: serde_json::Value = resp.json().await?;
+        let inference_ms = start.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            log_llm_error("ui-tars", &self.model, format!("HTTP {status}: {val}"));
+            return Err(LlmError::Provider(format!("HTTP {status}: {val}")));
+        }
+        let raw_text = val
+            .get("choices")
+            .and_then(|choices| choices.get(0))
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                LlmError::InvalidJson("Missing choices[0].message.content in oMLX response".into())
+            })?
+            .trim()
+            .to_string();
+        let usage = val.get("usage");
+        let prompt_tokens = usage
+            .and_then(|value| value.get("prompt_tokens"))
+            .and_then(serde_json::Value::as_u64);
+        let cached_prompt_tokens = usage.and_then(cached_prompt_tokens);
+        log_llm_response("ui-tars", &self.model, &raw_text, inference_ms);
+        match (prompt_tokens, cached_prompt_tokens) {
+            (Some(total), Some(cached)) => println!(
+                "[VLM][prompt-cache] server reports {cached}/{total} prompt tokens reused"
+            ),
+            _ => println!(
+                "[VLM][prompt-cache] server did not report cached prompt-token usage; reuse is unverified"
+            ),
+        }
+        Ok(VlmActionResponse {
+            raw_text,
+            inference_ms,
+            prompt_tokens,
+            cached_prompt_tokens,
+        })
+    }
+
     /// Lightweight coordinate-only grounding for dedicated GUI models (e.g. UI-TARS / ShowUI).
     /// Sends a ~25-token prompt and requests up to 24 tokens so grounding completes in ~1-3s.
     pub async fn ground_target(
@@ -777,6 +888,40 @@ impl VlmClient {
             ))
         })?;
         Ok((x, y, inference_ms))
+    }
+}
+
+fn cached_prompt_tokens(usage: &serde_json::Value) -> Option<u64> {
+    [
+        usage.pointer("/prompt_tokens_details/cached_tokens"),
+        usage.pointer("/prompt_tokens_details/cache_read_input_tokens"),
+        usage.get("cached_tokens"),
+        usage.get("cache_read_input_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(serde_json::Value::as_u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_prompt_tokens;
+
+    #[test]
+    fn reads_omlx_cached_prompt_token_usage() {
+        let usage = serde_json::json!({
+            "prompt_tokens": 344,
+            "prompt_tokens_details": {"cached_tokens": 256}
+        });
+        assert_eq!(cached_prompt_tokens(&usage), Some(256));
+    }
+
+    #[test]
+    fn accepts_missing_cache_usage_without_faking_a_hit() {
+        assert_eq!(
+            cached_prompt_tokens(&serde_json::json!({"prompt_tokens": 100})),
+            None
+        );
     }
 }
 
