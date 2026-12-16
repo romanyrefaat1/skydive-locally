@@ -233,6 +233,26 @@ impl NativeBridge for TestBridge {
         action: Action,
     ) -> BoxFuture<'_, Result<Option<String>, BridgeError>> {
         Box::pin(async move {
+            if action.action == ActionType::OpenUrl {
+                if let ActionTarget::App { bundle_id } = &action.target {
+                    let mut snap = self.snapshot.lock().await;
+                    snap.bundle_id = bundle_id.clone();
+                    snap.app_name = bundle_id.rsplit('.').next().unwrap_or("App").to_string();
+                }
+                return Ok(action
+                    .params
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string));
+            }
+            if action.action == ActionType::OpenApp {
+                if let ActionTarget::App { bundle_id } = action.target {
+                    let mut snap = self.snapshot.lock().await;
+                    snap.bundle_id = bundle_id.clone();
+                    snap.app_name = bundle_id.rsplit('.').next().unwrap_or("App").to_string();
+                }
+                return Ok(None);
+            }
             if action.action == ActionType::TypeText {
                 let text = action
                     .params
@@ -262,6 +282,86 @@ impl NativeBridge for TestBridge {
     fn set_agent_status(&self, _status: String) -> BoxFuture<'_, Result<(), BridgeError>> {
         Box::pin(async { Ok(()) })
     }
+}
+
+#[tokio::test]
+async fn opening_a_url_does_not_fail_while_the_browser_title_is_stale() {
+    let snap = Arc::new(Mutex::new(sample_snapshot("com.microsoft.VSCode", vec![])));
+    let bridge = TestBridge {
+        snapshot: Arc::clone(&snap),
+        confirm_approved: Arc::new(AtomicBool::new(true)),
+    };
+    let mut exec = AgentExecutor::new(
+        bridge,
+        PolicyEngine::new(PolicyConfig {
+            min_action_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        }),
+        InterruptController::new(),
+    );
+    let mut params = BTreeMap::new();
+    params.insert("url".into(), serde_json::json!("https://gmail.com"));
+
+    let result = exec
+        .execute(Action {
+            id: "open_gmail".into(),
+            action: ActionType::OpenUrl,
+            target: ActionTarget::App {
+                bundle_id: "com.apple.Safari".into(),
+            },
+            params,
+            preconditions: Precondition {
+                required_bundle_id: Some("com.apple.Safari".into()),
+                ..Default::default()
+            },
+            expected_result: ExpectedResult {
+                active_bundle_id: Some("com.apple.Safari".into()),
+                window_title_contains: Some("Gmail".into()),
+                ..Default::default()
+            },
+        })
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert!(result.verified);
+    assert_eq!(snap.lock().await.window_title.as_deref(), Some("Main"));
+}
+
+#[tokio::test]
+async fn opening_an_app_does_not_require_it_to_be_active_before_launch() {
+    let snap = Arc::new(Mutex::new(sample_snapshot("com.microsoft.VSCode", vec![])));
+    let bridge = TestBridge {
+        snapshot: Arc::clone(&snap),
+        confirm_approved: Arc::new(AtomicBool::new(true)),
+    };
+    let mut exec = AgentExecutor::new(
+        bridge,
+        PolicyEngine::new(PolicyConfig {
+            min_action_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        }),
+        InterruptController::new(),
+    );
+
+    let result = exec
+        .execute(Action {
+            id: "open_safari".into(),
+            action: ActionType::OpenApp,
+            target: ActionTarget::App {
+                bundle_id: "com.apple.Safari".into(),
+            },
+            params: BTreeMap::new(),
+            preconditions: Precondition {
+                required_bundle_id: Some("com.apple.Safari".into()),
+                ..Default::default()
+            },
+            expected_result: ExpectedResult::default(),
+        })
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert!(result.verified);
+    assert_eq!(snap.lock().await.bundle_id, "com.apple.Safari");
 }
 
 #[tokio::test]

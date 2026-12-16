@@ -25,6 +25,18 @@ public final class NativeActionExecutor {
     /// Magic userData tag ("SKYD") so InputMonitor can distinguish synthetic agent events
     /// from physical user keyboard/mouse input.
     public static let agentEventUserData: Int64 = 0x534B_5944
+    private static let browserBundleIDs: Set<String> = [
+        "com.apple.Safari",
+        "com.google.Chrome",
+        "com.google.Chrome.beta",
+        "com.google.Chrome.canary",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+        "com.brave.Browser",
+        "com.vivaldi.Vivaldi",
+        "company.thebrowser.Browser",
+        "org.chromium.Chromium",
+    ]
 
     private let observer: AccessibilityObserver
     private let appIndex: AppIndex
@@ -75,7 +87,33 @@ public final class NativeActionExecutor {
             guard let url = URL(string: normalized), url.host != nil else {
                 throw NativeActionError.invalidParams("Invalid URL '\(raw)'")
             }
-            guard NSWorkspace.shared.open(url) else {
+
+            let browserBundleId = action.target.bundle_id ?? frontmostBrowserBundleId()
+            if let browserBundleId {
+                guard let browserURL = NSWorkspace.shared.urlForApplication(
+                    withBundleIdentifier: browserBundleId
+                ) else {
+                    throw NativeActionError.targetNotFound(browserBundleId)
+                }
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                let sem = DispatchSemaphore(value: 0)
+                var openErr: Error?
+                NSWorkspace.shared.open(
+                    [url],
+                    withApplicationAt: browserURL,
+                    configuration: config
+                ) { _, error in
+                    openErr = error
+                    sem.signal()
+                }
+                guard sem.wait(timeout: .now() + 5.0) == .success else {
+                    throw NativeActionError.unsupportedAction(
+                        "Timed out opening URL \(normalized) in \(browserBundleId)"
+                    )
+                }
+                if let openErr { throw openErr }
+            } else if !NSWorkspace.shared.open(url) {
                 throw NativeActionError.unsupportedAction("Failed to open URL \(normalized)")
             }
             return normalized
@@ -230,6 +268,7 @@ public final class NativeActionExecutor {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             throw NativeActionError.targetNotFound("frontmostApplication")
         }
+
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         var winObj: AnyObject?
         guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
@@ -282,6 +321,14 @@ public final class NativeActionExecutor {
         default:
             throw NativeActionError.invalidParams("Unknown window_control op '\(op)'")
         }
+    }
+
+    private func frontmostBrowserBundleId() -> String? {
+        guard let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+              Self.browserBundleIDs.contains(bundleId) else {
+            return nil
+        }
+        return bundleId
     }
 
 

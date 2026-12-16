@@ -894,9 +894,14 @@ pub fn detect_folder(instruction: &str) -> Option<&'static str> {
 
 /// Normalizes common Parakeet voice ASR homophones before routing/planning
 /// (e.g. leading "Right hello in notion" -> "Write hello in notion").
+static PHONETIC_LM: std::sync::OnceLock<crate::phonetic_lm::PhoneticLm> =
+    std::sync::OnceLock::new();
+
+pub fn prewarm_command_normalizer() {
+    PHONETIC_LM.get_or_init(crate::phonetic_lm::PhoneticLm::new);
+}
+
 pub fn normalize_asr_command_with_screen(instruction: &str, screen_words: &[String]) -> String {
-    static PHONETIC_LM: std::sync::OnceLock<crate::phonetic_lm::PhoneticLm> =
-        std::sync::OnceLock::new();
     let lm = PHONETIC_LM.get_or_init(crate::phonetic_lm::PhoneticLm::new);
     let disambiguated = lm.disambiguate(instruction, screen_words);
     let trimmed = disambiguated.trim();

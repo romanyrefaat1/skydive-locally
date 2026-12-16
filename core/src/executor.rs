@@ -1,7 +1,7 @@
 use crate::bridge::NativeBridge;
 use crate::interrupt::InterruptController;
 use crate::policy::{PolicyDecision, PolicyEngine};
-use crate::schema::{Action, ActionResult, ActionTarget, ExpectedResult, UiSnapshot};
+use crate::schema::{Action, ActionResult, ActionTarget, ActionType, ExpectedResult, UiSnapshot};
 use crate::state::StateCache;
 use crate::trace::TimingSpan;
 use std::time::Instant;
@@ -216,12 +216,14 @@ impl<B: NativeBridge> AgentExecutor<B> {
             .current()
             .ok_or_else(|| "No UI snapshot available".to_string())?;
 
-        if let Some(req_bundle) = &action.preconditions.required_bundle_id {
-            if &snap.bundle_id != req_bundle {
-                return Err(format!(
-                    "Expected active bundle '{req_bundle}', found '{}'",
-                    snap.bundle_id
-                ));
+        if !matches!(action.action, ActionType::OpenApp | ActionType::OpenUrl) {
+            if let Some(req_bundle) = &action.preconditions.required_bundle_id {
+                if &snap.bundle_id != req_bundle {
+                    return Err(format!(
+                        "Expected active bundle '{req_bundle}', found '{}'",
+                        snap.bundle_id
+                    ));
+                }
             }
         }
 
@@ -241,7 +243,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
     }
 
     async fn verify_postconditions(&mut self, action: &Action) -> (bool, Option<String>) {
-        if is_empty_expected(&action.expected_result) {
+        if action.action != ActionType::OpenApp && is_empty_expected(&action.expected_result) {
             return (true, None);
         }
 
@@ -284,6 +286,18 @@ fn is_empty_expected(exp: &ExpectedResult) -> bool {
 fn matches_expected(snap: &UiSnapshot, action: &Action) -> Result<(), String> {
     let exp = &action.expected_result;
 
+    if action.action == ActionType::OpenApp {
+        let ActionTarget::App { bundle_id } = &action.target else {
+            return Err("OpenApp action must target an app bundle".into());
+        };
+        if &snap.bundle_id != bundle_id {
+            return Err(format!(
+                "Expected launched app '{bundle_id}', observed '{}'",
+                snap.bundle_id
+            ));
+        }
+    }
+
     if let Some(expected_bundle) = &exp.active_bundle_id {
         if &snap.bundle_id != expected_bundle {
             return Err(format!(
@@ -293,12 +307,14 @@ fn matches_expected(snap: &UiSnapshot, action: &Action) -> Result<(), String> {
         }
     }
 
-    if let Some(sub) = &exp.window_title_contains {
-        let title = snap.window_title.as_deref().unwrap_or("");
-        if !title.contains(sub.as_str()) {
-            return Err(format!(
-                "Expected window title containing '{sub}', observed '{title}'"
-            ));
+    if !matches!(action.action, ActionType::OpenApp | ActionType::OpenUrl) {
+        if let Some(sub) = &exp.window_title_contains {
+            let title = snap.window_title.as_deref().unwrap_or("");
+            if !title.contains(sub.as_str()) {
+                return Err(format!(
+                    "Expected window title containing '{sub}', observed '{title}'"
+                ));
+            }
         }
     }
 

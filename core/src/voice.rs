@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 
 const SPECULATIVE_SCREENSHOT_AFTER_MS: u64 = 6_000;
+const SPECULATIVE_DRAFT_SETTLE_MS: u64 = 100;
 
 #[derive(Debug, Clone)]
 struct SpeculativeDraft {
@@ -290,20 +291,47 @@ impl SpeculativePlanner {
         }
     }
 
-    /// Cancels any pending speculative task and returns the precomputed plan only if
-    /// its normalized transcript exactly matches `final_text`.
+    /// Briefly lets an exact-match speculative draft finish, then returns it if available.
     pub async fn take_matching_or_cancel(&mut self, final_text: &str) -> Option<PlanOutput> {
-        if let Some(handle) = self.in_flight.take() {
-            handle.abort();
+        let norm = Self::normalize(final_text);
+        if let Some(mut handle) = self.in_flight.take() {
+            if self.last_partial == norm {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(SPECULATIVE_DRAFT_SETTLE_MS),
+                    &mut handle,
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        eprintln!("[Voice] Speculative planner task failed: {error}");
+                    }
+                    Err(_) => {
+                        handle.abort();
+                        println!(
+                            "[Voice] Matching speculative draft was not ready within {}ms; canceled it.",
+                            SPECULATIVE_DRAFT_SETTLE_MS
+                        );
+                    }
+                }
+            } else {
+                handle.abort();
+            }
         }
         self.last_partial.clear();
         self.speculation_started = false;
         self.prewarm_attempted = false;
-        let norm = Self::normalize(final_text);
-        let guard = self.draft.lock().await.take()?;
+        let Some(guard) = self.draft.lock().await.take() else {
+            println!(
+                "[Voice] No completed speculative draft was available for the final transcript."
+            );
+            return None;
+        };
         if guard.normalized_text == norm {
+            println!("[Voice] Final transcript matched speculative draft.");
             Some(guard.plan_out)
         } else {
+            println!("[Voice] Speculative draft transcript did not match the final transcript.");
             None
         }
     }
@@ -348,7 +376,14 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
             w
         })
         .unwrap_or_default();
-    let normalized_instr = normalize_asr_command_with_screen(instruction, &screen_words);
+    let normalized_instr = {
+        let _timing = TimingSpan::start(
+            Some(task_id),
+            "voice.command_normalization",
+            serde_json::json!({"screen_terms": screen_words.len()}),
+        );
+        normalize_asr_command_with_screen(instruction, &screen_words)
+    };
     let mut instruction_owned = normalized_instr.clone();
     let instruction = instruction_owned.as_str();
     // 1. Run zero-snapshot deterministic fast-path first (handles any OpenApp, OpenUrl,
@@ -546,7 +581,10 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
             prewarmed_ocr = None;
         } else {
             println!(
-                "[Voice] Discarded incomplete speculative plan; replanning the final command."
+                "[Voice] Speculative plan was not reusable (done={}, actions={}, summary={:?}); continuing with final-command planning.",
+                plan_out.plan.done,
+                plan_out.plan.actions.len(),
+                plan_out.plan.summary
             );
         }
     }
@@ -717,6 +755,18 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
     mut event_rx: mpsc::Receiver<NativeEvent>,
 ) {
     println!("[Phase 3] Starting Silero VAD + Parakeet TDT 0.6B v3 voice listener...");
+    let mut normalizer_timing = TimingSpan::start(
+        None,
+        "voice.command_normalizer_prewarm",
+        serde_json::json!({}),
+    );
+    match tokio::task::spawn_blocking(crate::router::prewarm_command_normalizer).await {
+        Ok(()) => normalizer_timing.finish("success"),
+        Err(error) => {
+            normalizer_timing.finish("error");
+            eprintln!("[Phase 3] Command normalizer prewarm failed: {error}");
+        }
+    }
     let start_result = {
         let _timing = TimingSpan::start(
             None,
@@ -774,12 +824,18 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                             let _ = speculative.take_matching_or_cancel(&text).await;
                             continue;
                         }
+                        let mut dispatch_timing = TimingSpan::start(
+                            None,
+                            "voice.final_event_dispatch_prepare",
+                            serde_json::json!({"transcript_chars": text.len()}),
+                        );
                         let hit = speculative.take_matching_or_cancel(&text).await;
                         let prewarmed_ocr = if let Some(snap) = exec.cache().current() {
                             speculative.take_cached_ocr(&snap.bundle_id, snap.window_title.as_deref()).await
                         } else {
                             None
                         };
+                        dispatch_timing.finish("ready");
                         let mut next_cmd: Option<(String, Option<PlanOutput>, Option<VisionCapture>)> = Some((text, hit, prewarmed_ocr));
                         let interrupts = exec.interrupts().clone();
                         while let Some((cmd, cmd_hit, cmd_ocr)) = next_cmd.take() {

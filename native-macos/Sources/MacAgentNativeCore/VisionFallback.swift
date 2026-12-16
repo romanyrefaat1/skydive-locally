@@ -54,32 +54,54 @@ public final class VisionFallback {
             throw NSError(domain: "VisionFallback", code: 1, userInfo: [NSLocalizedDescriptionKey: "No frontmost application"])
         }
         let pid = frontApp.processIdentifier
-        let content: SCShareableContent
+        var appWindows: [SCWindow] = []
+        var enumerationAttempts = 0
         do {
             let stageTiming = startTiming(
                 "vision.enumerate_shareable_content",
                 requestID: requestID,
                 details: ["request_id": requestID]
             )
-            defer {
-                stageTiming.finish(
-                    phase: Task.isCancelled ? "timeout" : "success",
-                    details: ["request_id": requestID]
-                )
-            }
             do {
-                content = try await withTaskCancellationHandler {
-                    try await SCShareableContent.excludingDesktopWindows(
-                        false,
-                        onScreenWindowsOnly: true
-                    )
-                } onCancel: {
-                    stageTiming.finish(
-                        phase: "timeout",
-                        details: ["request_id": requestID]
-                    )
+                for attempt in 0..<3 {
+                    enumerationAttempts = attempt + 1
+                    let content = try await withTaskCancellationHandler {
+                        try await SCShareableContent.excludingDesktopWindows(
+                            false,
+                            onScreenWindowsOnly: true
+                        )
+                    } onCancel: {
+                        stageTiming.finish(
+                            phase: "timeout",
+                            details: ["request_id": requestID]
+                        )
+                    }
+                    try Task.checkCancellation()
+                    appWindows = content.windows.filter {
+                        $0.owningApplication?.processID == pid
+                            && $0.frame.width > 50
+                            && $0.frame.height > 50
+                    }
+                    if !appWindows.isEmpty || attempt == 2 {
+                        break
+                    }
+                    try await Task.sleep(nanoseconds: 150_000_000)
                 }
-                try Task.checkCancellation()
+                let enumerationDetails: [String: Any] = [
+                    "request_id": requestID,
+                    "attempts": enumerationAttempts,
+                    "matching_windows": appWindows.count,
+                ]
+                if appWindows.isEmpty {
+                    stageTiming.finish(
+                        phase: "error",
+                        details: enumerationDetails.merging(
+                            ["error": "No visible window for frontmost app"]
+                        ) { _, new in new }
+                    )
+                } else {
+                    stageTiming.finish(phase: "success", details: enumerationDetails)
+                }
             } catch {
                 stageTiming.finish(
                     phase: Task.isCancelled ? "timeout" : "error",
@@ -89,9 +111,6 @@ public final class VisionFallback {
             }
         }
 
-        let appWindows = content.windows.filter {
-            $0.owningApplication?.processID == pid && $0.frame.width > 50 && $0.frame.height > 50
-        }
         guard let targetWin = appWindows.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) else {
             throw NSError(domain: "VisionFallback", code: 2, userInfo: [NSLocalizedDescriptionKey: "No visible window found for \(frontApp.localizedName ?? "app")"])
         }

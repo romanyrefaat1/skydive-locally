@@ -114,14 +114,17 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
 
         let defer_visual_until_navigation =
             !cfg.force_visual && steps_taken == 0 && navigation_precedes_interaction(instruction);
-        let visual_needed_before_capture = !defer_visual_until_navigation
-            && (cfg.force_visual
-                || replans >= 1
-                || exec
-                    .cache()
-                    .current()
-                    .map(|snap| needs_visual_vlm(instruction, snap, ocr_capture.as_ref()))
-                    .unwrap_or(false));
+        let target_needs_visual = exec
+            .cache()
+            .current()
+            .map(|snap| needs_visual_vlm(instruction, snap, ocr_capture.as_ref()))
+            .unwrap_or(false);
+        let visual_needed_before_capture = should_capture_visually(
+            cfg.force_visual,
+            defer_visual_until_navigation,
+            last_error.as_deref(),
+            target_needs_visual,
+        );
         let wants_vlm_image = vlm_client.is_some() && visual_needed_before_capture;
         let missing_ocr = visual_needed_before_capture && ocr_capture.is_none();
         let missing_image = wants_vlm_image
@@ -178,8 +181,8 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 .and_then(|capture| capture.image_base64.as_ref())
                 .is_some();
 
-        let state_payload = match exec.cache().current() {
-            Some(snap) => StatePayload::Full(snap),
+        let state_snapshot = match exec.cache().current().cloned() {
+            Some(snap) => snap,
             None => {
                 return TaskOutcome {
                     completed: false,
@@ -189,6 +192,8 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 };
             }
         };
+        let state_payload = StatePayload::Full(&state_snapshot);
+        let interrupts = exec.interrupts().clone();
 
         let plan_fut = async {
             if use_vlm {
@@ -206,7 +211,37 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         let resp = vlm
                             .complete_with_image(FIXED_SYSTEM_PROMPT, &prompt_text, img_b64)
                             .await?;
-                        let mut plan = parse_plan_json(&resp.raw_text)?;
+                        let mut plan = match parse_plan_json(&resp.raw_text) {
+                            Ok(plan) => plan,
+                            Err(error) => {
+                                eprintln!(
+                                    "[Vision] VLM response was not planner JSON; refreshing AX and falling back to the text planner: {error}"
+                                );
+                                exec.refresh_state(true).await.map_err(|refresh_error| {
+                                    crate::llm::LlmError::Provider(format!(
+                                        "Could not refresh UI after invalid visual response: {refresh_error}"
+                                    ))
+                                })?;
+                                let refreshed_snapshot =
+                                    exec.cache().current().cloned().ok_or_else(|| {
+                                        crate::llm::LlmError::Provider(
+                                            "UI snapshot missing after visual response refresh"
+                                                .into(),
+                                        )
+                                    })?;
+                                let refreshed_payload = StatePayload::Full(&refreshed_snapshot);
+                                let fallback_reason = "The visual model returned a non-JSON action format. Ignore that format and plan only from the refreshed accessibility tree and OCR; never infer or reuse its target.";
+                                return planner
+                                    .plan_with_ocr(
+                                        instruction,
+                                        refreshed_payload,
+                                        exec.cache(),
+                                        None,
+                                        Some(fallback_reason),
+                                    )
+                                    .await;
+                            }
+                        };
                         if plan.actions.is_empty() {
                             eprintln!(
                                 "[Vision] Visual grounding returned no actions; retrying with the text planner"
@@ -268,7 +303,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             );
             tokio::select! {
                 res = plan_fut => res,
-                reason = exec.interrupts().wait_for_think_interrupt() => {
+                reason = interrupts.wait_for_think_interrupt() => {
                     return TaskOutcome {
                         completed: false,
                         summary: format!("Stopped while thinking: {reason}"),
@@ -467,6 +502,22 @@ fn instruction_requests_ui_action(instruction: &str) -> bool {
         })
 }
 
+fn should_capture_visually(
+    force_visual: bool,
+    defer_until_navigation: bool,
+    last_error: Option<&str>,
+    target_needs_visual: bool,
+) -> bool {
+    !defer_until_navigation
+        && (force_visual || (!is_deterministic_action_failure(last_error) && target_needs_visual))
+}
+
+fn is_deterministic_action_failure(last_error: Option<&str>) -> bool {
+    last_error.is_some_and(|error| {
+        error.starts_with("Precondition failed:") || error.starts_with("Policy denied:")
+    })
+}
+
 fn instruction_has_navigation_step(instruction: &str) -> bool {
     instruction
         .split(|c: char| !c.is_alphanumeric())
@@ -502,7 +553,7 @@ fn capture_result_phase(
 mod tests {
     use super::{
         capture_result_phase, has_grounding_observation, instruction_has_navigation_step,
-        instruction_requests_ui_action,
+        instruction_requests_ui_action, should_capture_visually,
     };
     use crate::bridge::BridgeError;
     use crate::schema::{UiSnapshot, VisionCapture};
@@ -557,5 +608,35 @@ mod tests {
             capture_result_phase(&Err(BridgeError::Remote("failed".into()))),
             "error"
         );
+    }
+
+    #[test]
+    fn deterministic_action_failures_do_not_force_visual_recovery() {
+        assert!(!should_capture_visually(
+            false,
+            false,
+            Some("Precondition failed: Expected active bundle"),
+            true
+        ));
+        assert!(!should_capture_visually(
+            false,
+            false,
+            Some("Policy denied: unsupported operation"),
+            true
+        ));
+        assert!(should_capture_visually(
+            false,
+            false,
+            Some("Postcondition failed: expected control"),
+            true
+        ));
+        assert!(should_capture_visually(false, false, None, true));
+        assert!(!should_capture_visually(false, true, None, true));
+        assert!(!should_capture_visually(
+            false,
+            false,
+            Some("Postcondition failed: expected control"),
+            false
+        ));
     }
 }
