@@ -66,6 +66,7 @@ Rules:
 - After any UI action, <LAST_ACTION_EFFECT> reports what changed on screen (new elements, focus, or window title). Inspect it and the refreshed <ACTIONABLE_AX_ELEMENTS> to verify whether the goal is complete or another step (such as selecting from a newly opened menu or dialog) is needed.
 - If the requested UI target is not in the active app's <ACTIONABLE_AX_ELEMENTS> and <VISIBLE_WINDOWS> shows another window likely holding it (e.g. Safari or Notion), switch to that window via open_app with its exact bundle_id first instead of guessing nonexistent bundle IDs.
 - Never click a browser tab whose title already matches the active win= in <UNTRUSTED_SCREEN_STATE>. If the current page does not show the requested target and no other tab in <ACTIONABLE_AX_ELEMENTS> or <OCR_VISIBLE_TEXT> matches it, return done:false, actions:[], "Unable to observe target: requested page is not visible".
+- If an <OCR_VISIBLE_TEXT> entry contains the requested menu item (e.g. "Move to Trash" or "Delete" even if merged with nearby text), click it directly (som or visual_target) instead of re-opening the menu.
 - When the user's goal is complete, return "done": true and "actions": [].
 "#;
 

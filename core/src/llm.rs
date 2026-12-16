@@ -552,12 +552,13 @@ impl VlmClient {
                 if lower.contains("embed") {
                     continue;
                 }
-                if lower.contains("ui-tars")
+                if lower.contains("qwen3.5")
+                    || lower.contains("qwen3-vl")
+                    || lower.contains("qwen2.5-vl")
+                    || lower.contains("qwen-vl")
+                    || lower.contains("ui-tars")
                     || lower.contains("ui_tars")
                     || lower.contains("showui")
-                    || lower.contains("qwen2.5-vl")
-                    || lower.contains("qwen3-vl")
-                    || lower.contains("qwen-vl")
                     || lower.contains("vl-")
                     || lower.contains("-vl")
                     || lower.contains("vision")
@@ -565,11 +566,21 @@ impl VlmClient {
                     candidates.push(id.to_string());
                 }
             }
-            // Prefer dedicated GUI grounding models (UI-TARS / ShowUI) first.
+            let prefer_ui_tars = std::env::var("VISUAL_GROUNDER")
+                .map(|v| v.to_lowercase().contains("tars"))
+                .unwrap_or(false);
             candidates.sort_by_key(|id| {
                 let l = id.to_lowercase();
-                if l.contains("ui-tars") || l.contains("showui") {
+                if prefer_ui_tars {
+                    if l.contains("ui-tars") || l.contains("ui_tars") || l.contains("showui") {
+                        0
+                    } else {
+                        1
+                    }
+                } else if l.contains("qwen3.5") || l.contains("qwen3-vl") || l.contains("qwen2.5-vl") {
                     0
+                } else if l.contains("ui-tars") || l.contains("ui_tars") || l.contains("showui") {
+                    2
                 } else {
                     1
                 }

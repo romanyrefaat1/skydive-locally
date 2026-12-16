@@ -202,6 +202,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 vlm_client.as_ref(),
                 &mut ocr_capture,
                 exec.bridge(),
+                &state_snapshot,
                 task_id,
                 turn,
             )
@@ -313,6 +314,23 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         for (idx, action) in plan_out.plan.actions.into_iter().enumerate() {
             if idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(55)).await;
+            }
+            if action.action == ActionType::OpenApp {
+                if let ActionTarget::App { bundle_id } = &action.target {
+                    let already_active = exec
+                        .cache()
+                        .current()
+                        .map(|s| s.bundle_id == *bundle_id)
+                        .unwrap_or(false);
+                    if already_active {
+                        replans += 1;
+                        last_error = Some(format!(
+                            "App '{bundle_id}' is ALREADY active; do NOT emit open_app. Emit the next UI action on the current screen."
+                        ));
+                        batch_failed = true;
+                        break;
+                    }
+                }
             }
             steps_taken += 1;
             let prev_snap = exec.cache().current().cloned();
@@ -440,9 +458,28 @@ async fn ground_visual_targets_if_needed<B: NativeBridge>(
     vlm_client: Option<&VlmClient>,
     ocr_capture: &mut Option<VisionCapture>,
     bridge: &B,
+    state_snapshot: &crate::schema::UiSnapshot,
     task_id: &str,
     turn: usize,
 ) -> Result<(), crate::llm::LlmError> {
+    for action in plan_out.plan.actions.iter_mut() {
+        if matches!(action.action, ActionType::MouseClick)
+            && matches!(action.target, ActionTarget::None)
+        {
+            if let Some(desc) = action
+                .params
+                .get("visual_target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let query = format!("click {desc}");
+                if let Some(ax_route) = crate::router::try_ax_dom_click_route(&query, state_snapshot) {
+                    *action = ax_route.action;
+                }
+            }
+        }
+    }
     let needs_point_grounding = plan_out.plan.actions.iter().any(|action| {
         matches!(action.action, ActionType::MouseClick | ActionType::MouseDrag)
             && matches!(action.target, ActionTarget::None)

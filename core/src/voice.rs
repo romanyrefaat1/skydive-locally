@@ -9,7 +9,7 @@ use crate::planner::{
 };
 use crate::router::{
     cached_list_apps, match_installed_app, normalize_asr_command_with_screen,
-    try_deterministic_route, Embedder, SemanticRouter,
+    extract_safari_search_query, try_ax_dom_click_route, try_deterministic_route, Embedder, SemanticRouter,
 };
 use crate::schema::{
     Action, ActionTarget, ActionType, ExpectedResult, NativeEvent, Precondition, VisionCapture,
@@ -37,6 +37,7 @@ pub struct SpeculativePlanner {
     speculation_started: bool,
     prewarm_attempted: bool,
     early_nav_executed: bool,
+    executed_mid_speech: Vec<String>,
     in_flight: Option<JoinHandle<()>>,
     draft: Arc<Mutex<Option<SpeculativeDraft>>>,
     cached_ocr: Arc<Mutex<Option<(String, VisionCapture)>>>,
@@ -49,10 +50,15 @@ impl SpeculativePlanner {
             speculation_started: false,
             prewarm_attempted: false,
             early_nav_executed: false,
+            executed_mid_speech: Vec::new(),
             in_flight: None,
             draft: Arc::new(Mutex::new(None)),
             cached_ocr: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn take_executed_mid_speech(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.executed_mid_speech)
     }
 
     pub fn early_nav_executed(&self) -> bool {
@@ -153,16 +159,6 @@ impl SpeculativePlanner {
             return;
         };
 
-        let page_still_loading = self.early_nav_executed
-            && snap
-                .window_title
-                .as_deref()
-                .map(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("untitled"))
-                .unwrap_or(true);
-        let should_start_plan = should_start_plan && !page_still_loading;
-        if !should_start_plan && !should_prewarm {
-            return;
-        }
         let win_key = Self::window_key(&snap.bundle_id, snap.window_title.as_deref());
         let needs_ocr =
             duration_ms >= SPECULATIVE_SCREENSHOT_AFTER_MS && count_interactive_elements(&snap) < 5;
@@ -208,22 +204,90 @@ impl SpeculativePlanner {
         if duration_ms < 1500 || word_count < 3 {
             return;
         }
-        if let Some(route) = try_deterministic_route(partial_text, exec.bridge()).await {
-            if !self.early_nav_executed
-                && matches!(route.action.action, ActionType::OpenApp | ActionType::OpenUrl)
-            {
+        let active_clause = latest_partial_clause(partial_text);
+        let first_clause = first_clause_before_conjunction(partial_text);
+        let det_route = if let Some(r) = try_deterministic_route(partial_text, exec.bridge()).await {
+            Some(r)
+        } else if !self.early_nav_executed {
+            if let Some(fc) = first_clause {
+                try_deterministic_route(fc, exec.bridge()).await
+            } else if active_clause != partial_text {
+                try_deterministic_route(active_clause, exec.bridge()).await
+            } else {
+                None
+            }
+        } else if active_clause != partial_text {
+            try_deterministic_route(active_clause, exec.bridge()).await
+        } else {
+            None
+        };
+        if let Some(route) = det_route {
+            let is_nav = matches!(route.action.action, ActionType::OpenApp | ActionType::OpenUrl);
+            let is_safe_live = matches!(
+                route.action.action,
+                ActionType::WindowControl | ActionType::Scroll | ActionType::PressShortcut
+            );
+            if is_nav && !self.early_nav_executed {
                 self.early_nav_executed = true;
                 self.speculation_started = false;
                 self.prewarm_attempted = false;
                 *self.cached_ocr.lock().await = None;
+                self.executed_mid_speech.push(format!("nav:{:?}", route.intent));
                 println!(
-                    "[Voice][EarlyNav] Executing {:?} during speech ({:?})",
+                    "[Voice][LiveExec] Executing {:?} during speech ({:?})",
                     route.action.action, route.intent
                 );
                 exec.interrupts().reset_all();
                 let _ = exec.execute(route.action).await;
+                return;
+            } else if is_safe_live {
+                let key = format!("det:{:?}:{}", route.intent, Self::normalize(active_clause));
+                if !self.executed_mid_speech.contains(&key) {
+                    self.executed_mid_speech.push(key);
+                    self.speculation_started = false;
+                    println!(
+                        "[Voice][LiveExec] Executing {:?} during speech ({:?})",
+                        route.action.action, route.intent
+                    );
+                    exec.interrupts().reset_all();
+                    let _ = exec.execute(route.action).await;
+                }
+                return;
             }
-            return;
+        }
+
+        // Confident AX / Safari DOM click execution while user is still speaking
+        if duration_ms >= 1400 {
+            let force_live_refresh = self.early_nav_executed;
+            if let Ok(snap) = exec.refresh_state(force_live_refresh).await {
+                let title_ready = snap
+                    .window_title
+                    .as_deref()
+                    .map(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("untitled"))
+                    .unwrap_or(false);
+                if title_ready {
+                    if let Some(route) = try_ax_dom_click_route(active_clause, &snap) {
+                        if route.confidence >= 0.88 {
+                            let click_key = format!("click:{}", Self::normalize(active_clause));
+                            if !self.executed_mid_speech.contains(&click_key) {
+                                self.executed_mid_speech.push(click_key);
+                                if let Some(h) = self.in_flight.take() {
+                                    h.abort();
+                                }
+                                self.speculation_started = false;
+                                println!(
+                                    "[Voice][LiveClick] Clicking target during speech (conf={:.2}) -> {:?}",
+                                    route.confidence, route.action.action
+                                );
+                                exec.interrupts().reset_all();
+                                let res = exec.execute(route.action).await;
+                                println!("[Voice][LiveClick] Result: {:?}", res);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let is_new_partial = norm != self.last_partial;
@@ -253,6 +317,16 @@ impl SpeculativePlanner {
             return;
         };
 
+        let page_still_loading = self.early_nav_executed
+            && snap
+                .window_title
+                .as_deref()
+                .map(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("untitled"))
+                .unwrap_or(true);
+        let should_start_plan = should_start_plan && !page_still_loading;
+        if !should_start_plan && !should_prewarm {
+            return;
+        }
         let win_key = Self::window_key(&snap.bundle_id, snap.window_title.as_deref());
         let ocr_opt = {
             let existing = {
@@ -545,6 +619,160 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         return;
     }
 
+    if let Some(first_clause) = first_clause_before_conjunction(instruction) {
+        if let Some(nav_route) = try_deterministic_route(first_clause, exec.bridge()).await {
+            if matches!(
+                nav_route.action.action,
+                ActionType::OpenApp | ActionType::OpenUrl | ActionType::OpenFolder
+            ) {
+                let already_there = match &nav_route.action.target {
+                    ActionTarget::App { bundle_id } => exec
+                        .cache()
+                        .current()
+                        .is_some_and(|s| s.bundle_id.eq_ignore_ascii_case(bundle_id)),
+                    _ if nav_route.action.action == ActionType::OpenUrl => exec
+                        .cache()
+                        .current()
+                        .is_some_and(|s| snapshot_matches_action_url(s, &nav_route.action)),
+                    _ => false,
+                };
+                if !already_there {
+                    println!(
+                        "[FastPath] Leading Nav {:?} -> {:?}",
+                        nav_route.intent, nav_route.action.action
+                    );
+                    exec.interrupts().reset_all();
+                    let nav_res = exec.execute(nav_route.action).await;
+                    println!("[FastPath] Leading Nav Result: {:?}", nav_res);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let _ = exec.refresh_state(true).await;
+                }
+            }
+        }
+    }
+
+    if let Some(snap) = exec.cache().current().cloned() {
+        if let Some(route) = try_ax_dom_click_route(instruction, &snap) {
+            println!(
+                "[FastPath] AX/DOM Click (confidence={:.2}) -> {:?}",
+                route.confidence, route.action.action
+            );
+            exec.interrupts().reset_all();
+            let res = exec.execute(route.action).await;
+            println!("[FastPath] Result: {:?}", res);
+            return;
+        }
+        // Compound "<nav> and <click...>" where nav already landed on target app/site:
+        let tail = latest_partial_clause(instruction);
+        if tail != instruction {
+            // Brief wait if Safari is still finishing initial load after EarlyNav
+            let mut active_snap = snap;
+            for _ in 0..8 {
+                if let Some(route) = try_ax_dom_click_route(tail, &active_snap) {
+                    println!(
+                        "[FastPath] Tail AX/DOM Click (confidence={:.2}) -> {:?}",
+                        route.confidence, route.action.action
+                    );
+                    exec.interrupts().reset_all();
+                    let res = exec.execute(route.action).await;
+                    println!("[FastPath] Result: {:?}", res);
+                    return;
+                }
+                if !active_snap.bundle_id.eq_ignore_ascii_case("com.apple.Safari") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if let Ok(fresh) = exec.refresh_state(true).await {
+                    active_snap = fresh.clone();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !focused_target_app {
+        if let Some(search_query) = extract_safari_search_query(instruction) {
+            let encoded: String = search_query
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("+");
+            let search_url = format!("https://www.google.com/search?q={encoded}");
+            println!(
+                "[FastPath] Unknown target {:?} -> searching in Safari ({})",
+                search_query, search_url
+            );
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("url".into(), serde_json::json!(search_url));
+            exec.interrupts().reset_all();
+            let nav_res = exec
+                .execute(Action {
+                    id: "fast_safari_search".into(),
+                    action: ActionType::OpenUrl,
+                    target: ActionTarget::App {
+                        bundle_id: "com.apple.Safari".into(),
+                    },
+                    params,
+                    preconditions: Precondition::default(),
+                    expected_result: ExpectedResult::default(),
+                })
+                .await;
+            if nav_res.success && nav_res.verified {
+                for _ in 0..7 {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    if let Ok(snap) = exec.refresh_state(true).await {
+                        if let Some(first_res) = snap.elements.iter().find(|e| {
+                            e.role == "DOM:search_result" && e.bounds.is_some()
+                        }) {
+                            if let Some(b) = first_res.bounds {
+                                let (cx, cy) = b.center();
+                                println!(
+                                    "[FastPath] Clicking first search result {:?} at ({:.0}, {:.0})",
+                                    first_res.label.as_deref().unwrap_or(""),
+                                    cx,
+                                    cy
+                                );
+                                let _ = exec
+                                    .execute(Action {
+                                        id: "fast_click_first_result".into(),
+                                        action: ActionType::MouseClick,
+                                        target: ActionTarget::Coordinates { x: cx, y: cy },
+                                        params: std::collections::BTreeMap::new(),
+                                        preconditions: Precondition::default(),
+                                        expected_result: ExpectedResult::default(),
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                        let loaded = snap
+                            .window_title
+                            .as_deref()
+                            .map(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("untitled"))
+                            .unwrap_or(false);
+                        if loaded {
+                            break;
+                        }
+                    }
+                }
+                let fallback_instr = format!("Click the first search result for {search_query}");
+                let outcome = crate::loop_runner::run_task_loop_with_ocr(
+                    exec,
+                    planner,
+                    &fallback_instr,
+                    loop_cfg,
+                    None,
+                )
+                .await;
+                println!(
+                    "[Voice] Search-first outcome: completed={} steps={} summary={}",
+                    outcome.completed, outcome.steps_taken, outcome.summary
+                );
+                return;
+            }
+        }
+    }
+
     if let Some(router) = router {
         let semantic_route = {
             let _timing = TimingSpan::start(
@@ -755,6 +983,27 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                         prewarmed_ocr = None;
                         tokio::time::sleep(std::time::Duration::from_millis(220)).await;
                     } else {
+                        let _ = exec.refresh_state(true).await;
+                        if let Some(snap) = exec.cache().current().cloned() {
+                            if let Some(ax_route) = try_ax_dom_click_route(step_instruction, &snap) {
+                                println!(
+                                    "[Splitter Step {}/{}] AX/DOM Click (conf={:.2}) -> {:?}",
+                                    idx + 1,
+                                    steps.len(),
+                                    ax_route.confidence,
+                                    ax_route.action.action
+                                );
+                                exec.interrupts().reset_all();
+                                let res = exec.execute(ax_route.action).await;
+                                if !res.success || !res.verified {
+                                    eprintln!("[Splitter] AX/DOM click failed: {:?}", res.error);
+                                    return;
+                                }
+                                prewarm_usable = false;
+                                prewarmed_ocr = None;
+                                continue;
+                            }
+                        }
                         println!(
                             "[Splitter Step {}/{}] {:?} -> planner",
                             idx + 1,
@@ -935,6 +1184,94 @@ pub fn match_visible_window<'a>(
     best.map(|(_, w)| w)
 }
 
+fn snapshot_matches_action_url(snap: &crate::schema::UiSnapshot, action: &Action) -> bool {
+    let Some(url) = action.params.get("url").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let host = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let stem = host.split('.').next().unwrap_or("");
+    if stem.len() < 3 {
+        return false;
+    }
+    let bundle_ok = match &action.target {
+        ActionTarget::App { bundle_id } => snap.bundle_id == *bundle_id,
+        _ => snap.bundle_id.eq_ignore_ascii_case("com.apple.Safari"),
+    };
+    let title_ok = snap
+        .window_title
+        .as_deref()
+        .map(|t| t.to_lowercase().contains(&stem.to_lowercase()))
+        .unwrap_or(false);
+    bundle_ok && title_ok
+}
+
+fn first_clause_before_conjunction(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    let mut candidate: Option<&str> = None;
+    for suffix in [" and", " then"] {
+        if lower.ends_with(suffix) {
+            let cut = trimmed.len() - suffix.len();
+            let head = trimmed[..cut].trim();
+            if !head.is_empty() {
+                candidate = Some(head);
+                break;
+            }
+        }
+    }
+    if candidate.is_none() {
+        let mut earliest: Option<usize> = None;
+        for sep in [" and ", " then "] {
+            if let Some(pos) = lower.find(sep) {
+                if earliest.map(|e| pos < e).unwrap_or(true) {
+                    earliest = Some(pos);
+                }
+            }
+        }
+        candidate = earliest.and_then(|pos| {
+            let head = trimmed[..pos].trim();
+            if head.is_empty() { None } else { Some(head) }
+        });
+    }
+    let head = candidate?;
+    let words: Vec<&str> = head.split_whitespace().collect();
+    let starts_with_nav = words.first().is_some_and(|w| {
+        matches!(
+            w.to_lowercase().as_str(),
+            "open" | "launch" | "switch" | "go" | "visit"
+        )
+    });
+    if starts_with_nav && (2..=4).contains(&words.len()) {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn latest_partial_clause(partial: &str) -> &str {
+    let lower = partial.to_lowercase();
+    let mut best_end = 0usize;
+    for sep in [" and ", " then "] {
+        if let Some(pos) = lower.rfind(sep) {
+            let candidate_start = pos + sep.len();
+            if candidate_start > best_end && candidate_start < partial.len() {
+                best_end = candidate_start;
+            }
+        }
+    }
+    if best_end > 0 {
+        partial[best_end..].trim()
+    } else {
+        partial.trim()
+    }
+}
+
 fn likely_multi_step_command(instruction: &str) -> bool {
     let normalized = format!(" {} ", instruction.to_lowercase());
     [
@@ -1042,7 +1379,13 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                             serde_json::json!({"transcript_chars": text.len()}),
                         );
                         let had_early_nav = speculative.early_nav_executed();
+                        let mid_speech_done = speculative.take_executed_mid_speech();
                         let hit = speculative.take_matching_or_cancel(&text).await;
+                        let clicked_mid_speech = mid_speech_done.iter().any(|k| k.starts_with("click:"));
+                        if clicked_mid_speech && !text.to_lowercase().contains(" type ") && !text.to_lowercase().contains(" write ") {
+                            println!("[Voice] Command already completed during speech ({:?}); skipping redundant execution.", mid_speech_done);
+                            continue;
+                        }
                         if had_early_nav {
                             let is_untitled = exec
                                 .cache()

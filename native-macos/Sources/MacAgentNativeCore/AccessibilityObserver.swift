@@ -138,9 +138,10 @@ public final class AccessibilityObserver {
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         let focusedWin: AXUIElement? = copyAttr(appEl, kAXFocusedWindowAttribute as CFString)
-        let windowTitle: String? = focusedWin.flatMap { copyAttr($0, kAXTitleAttribute as CFString) }
+        var windowTitle: String? = focusedWin.flatMap { copyAttr($0, kAXTitleAttribute as CFString) }
 
         let winBounds = focusedWin.flatMap { extractBounds($0) }
+        var webAreaOrigin: CGPoint? = nil
         var collected: [UiElementDTO] = []
         var newMap: [String: AXUIElement] = [:]
 
@@ -149,6 +150,9 @@ public final class AccessibilityObserver {
             // while keeping window/tab/address-bar controls compact.
             if let webArea = findFocusedWebArea(in: win, depth: 0, winBounds: winBounds) {
                 let webBounds = extractBounds(webArea) ?? winBounds
+                if let wb = webBounds {
+                    webAreaOrigin = CGPoint(x: wb.x, y: wb.y)
+                }
                 // 1. Collect compact chrome controls (max 12) outside AXWebArea (tabs, address bar, toolbar)
                 traverse(
                     element: win,
@@ -188,6 +192,34 @@ public final class AccessibilityObserver {
                     collected: &collected,
                     map: &newMap
                 )
+            }
+        }
+
+        if (app.bundleIdentifier ?? "") == "com.apple.Safari" {
+            let origin = webAreaOrigin ?? CGPoint(
+                x: winBounds?.x ?? 0,
+                y: (winBounds?.y ?? 0) + 72
+            )
+            let safariDom = captureSafariDom(webOrigin: origin)
+            if let docTitle = safariDom.title,
+               !docTitle.isEmpty,
+               (windowTitle == nil || windowTitle?.isEmpty == true || windowTitle == "Untitled") {
+                windowTitle = docTitle
+            }
+            for domEl in safariDom.elements {
+                let duplicate = collected.contains { existing in
+                    let sameText = (existing.label ?? existing.title ?? "").lowercased()
+                        == (domEl.label ?? domEl.title ?? "").lowercased()
+                    guard sameText, let eb = existing.bounds, let db = domEl.bounds else { return false }
+                    let ecx = eb.x + eb.width / 2.0
+                    let ecy = eb.y + eb.height / 2.0
+                    let dcx = db.x + db.width / 2.0
+                    let dcy = db.y + db.height / 2.0
+                    return abs(ecx - dcx) < 12 && abs(ecy - dcy) < 12
+                }
+                if !duplicate {
+                    collected.append(domEl)
+                }
             }
         }
 
@@ -469,5 +501,102 @@ public final class AccessibilityObserver {
             return nil
         }
         return RectDTO(x: pt.x, y: pt.y, width: sz.width, height: sz.height)
+    }
+
+    private func captureSafariDom(webOrigin: CGPoint) -> (readyState: String, title: String?, elements: [UiElementDTO]) {
+        let js = #"""
+        (function(){
+          var out = [];
+          var vh = window.innerHeight || 900;
+          var vw = window.innerWidth || 1440;
+          if (window.location.hostname.indexOf('google.') !== -1 && window.location.pathname === '/search') {
+            var h3s = document.querySelectorAll('#search a h3, #rso a h3');
+            for (var j = 0; j < h3s.length && out.length < 5; j++) {
+              var a = h3s[j].closest('a');
+              if (!a) continue;
+              var rr = a.getBoundingClientRect();
+              if (rr.width < 6 || rr.height < 6 || rr.bottom <= 0 || rr.top >= vh) continue;
+              var title = (h3s[j].innerText || '').replace(/\s+/g, ' ').trim();
+              if (!title) continue;
+              out.push({ role: 'search_result', label: title.slice(0, 80), x: Math.round(rr.left), y: Math.round(rr.top), w: Math.round(rr.width), h: Math.round(rr.height), focused: false });
+            }
+          }
+          var sel = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="link"],[contenteditable="true"]';
+          var els = document.querySelectorAll(sel);
+          for (var i = 0; i < els.length && out.length < 40; i++) {
+            var el = els[i];
+            var r = el.getBoundingClientRect();
+            if (r.width < 6 || r.height < 6 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+            var style = window.getComputedStyle(el);
+            if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
+            var label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+            if (!label) continue;
+            if (label.length > 80) label = label.slice(0, 80);
+            var role = el.getAttribute('role') || el.tagName.toLowerCase();
+            out.push({
+              role: role,
+              label: label,
+              x: Math.round(r.left),
+              y: Math.round(r.top),
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+              focused: (document.activeElement === el)
+            });
+          }
+          return JSON.stringify({ readyState: document.readyState || '', title: document.title || '', elements: out });
+        })()
+        """#
+        let escapedJs = js
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        let appleScriptSource = """
+        tell application "Safari"
+            if (count of windows) > 0 then
+                do JavaScript "\(escapedJs)" in current tab of front window
+            end if
+        end tell
+        """
+        guard let script = NSAppleScript(source: appleScriptSource) else {
+            return ("", nil, [])
+        }
+        var errInfo: NSDictionary?
+        let descriptor = script.executeAndReturnError(&errInfo)
+        if errInfo != nil {
+            return ("", nil, [])
+        }
+        guard let jsonStr = descriptor.stringValue,
+              let data = jsonStr.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ("", nil, [])
+        }
+        let readyState = (obj["readyState"] as? String) ?? ""
+        let docTitle = obj["title"] as? String
+        let rawEls = (obj["elements"] as? [[String: Any]]) ?? []
+        var dtos: [UiElementDTO] = []
+        for (idx, item) in rawEls.enumerated() {
+            guard let label = item["label"] as? String,
+                  let x = item["x"] as? Double,
+                  let y = item["y"] as? Double,
+                  let w = item["w"] as? Double,
+                  let h = item["h"] as? Double else { continue }
+            let role = (item["role"] as? String) ?? "dom"
+            let focused = (item["focused"] as? Bool) ?? false
+            dtos.append(UiElementDTO(
+                id: "dom_\(idx)",
+                role: "DOM:\(role)",
+                subrole: nil,
+                title: label,
+                label: label,
+                value: nil,
+                identifier: nil,
+                bounds: RectDTO(x: webOrigin.x + x, y: webOrigin.y + y, width: w, height: h),
+                enabled: true,
+                focused: focused,
+                actions: ["AXPress"]
+            ))
+        }
+        return (readyState, docTitle, dtos)
     }
 }

@@ -7,7 +7,7 @@ ARG1="${1:-Open TextEdit and type Hello from Qwen3-8B}"
 ARG2="${2:-}"
 PROVIDER="${PROVIDER:-omlx}"
 export OMLX_API_KEY="${OMLX_API_KEY:-1234}"
-export VLM_MODEL="${VLM_MODEL:-wi-fi2/ui_tars_2b_mlx_4bit}"
+# VLM_MODEL auto-discovers Qwen3.5-4B-MLX-4bit by default (set VLM_MODEL or VISUAL_GROUNDER=ui_tars to override)
 export SPECULATIVE_LLM="${SPECULATIVE_LLM:-1}"
 if [[ "$PROVIDER" == "omlx" ]]; then
   MODEL="${PLANNER_MODEL:-${MODEL:-Qwen3.5-4B-MLX-4bit}}"

@@ -263,6 +263,7 @@ pub struct SemanticRouter<E: Embedder> {
     embedder: E,
     prototypes: Vec<(FastIntent, Vec<f32>)>,
     min_confidence: f32,
+    label_cache: std::sync::Mutex<std::collections::HashMap<String, Vec<f32>>>,
 }
 
 impl<E: Embedder> SemanticRouter<E> {
@@ -311,6 +312,7 @@ impl<E: Embedder> SemanticRouter<E> {
             embedder,
             prototypes,
             min_confidence: 0.52,
+            label_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -726,7 +728,9 @@ impl<E: Embedder> SemanticRouter<E> {
                     return None;
                 }
                 let snap = bridge.get_snapshot(false).await.ok()?;
-                let el = self.match_ax_element(query_vec, &snap.elements).await?;
+                let (el, sim) = self
+                    .match_ax_element(instruction, query_vec, &snap.elements)
+                    .await?;
                 let target_terms: Vec<&str> = words
                     .iter()
                     .copied()
@@ -737,6 +741,8 @@ impl<E: Embedder> SemanticRouter<E> {
                                 "click" | "press" | "tap" | "hit" | "select" | "choose" | "open"
                                     | "the" | "and" | "for" | "with" | "from" | "into" | "button"
                                     | "link" | "icon" | "tab" | "what" | "your" | "this" | "that"
+                                    | "facebook" | "safari" | "notion" | "youtube" | "google"
+                                    | "gmail" | "chrome" | "finder" | "page" | "site"
                             )
                     })
                     .collect();
@@ -748,21 +754,14 @@ impl<E: Embedder> SemanticRouter<E> {
                     )
                     .to_lowercase();
                     let shares_term = target_terms.iter().any(|t| el_text.contains(t));
-                    if !shares_term && confidence < 0.78 {
+                    if !shares_term && sim < 0.72 {
                         return None;
                     }
                 }
-                wrap(Action {
-                    id: "fast_click_el".into(),
-                    action: ActionType::PressElement,
-                    target: ActionTarget::ElementId { id: el.id },
-                    params: BTreeMap::new(),
-                    preconditions: Precondition {
-                        target_must_exist: Some(true),
-                        target_must_be_enabled: Some(true),
-                        ..Default::default()
-                    },
-                    expected_result: ExpectedResult::default(),
+                Some(RouteMatch {
+                    intent,
+                    action: element_click_action("fast_click_el", &el),
+                    confidence: sim,
                 })
             }
             FastIntent::WriteFocused => {
@@ -819,18 +818,39 @@ impl<E: Embedder> SemanticRouter<E> {
 
     async fn match_ax_element(
         &self,
-        query_vec: &[f32],
+        instruction: &str,
+        fallback_query_vec: &[f32],
         elements: &[UiElement],
-    ) -> Option<UiElement> {
-        let candidates: Vec<&UiElement> = elements
-            .iter()
-            .filter(|e| e.enabled && e.actions.iter().any(|a| a == "AXPress"))
-            .filter(|e| e.title.is_some() || e.label.is_some())
-            .take(40)
-            .collect();
+    ) -> Option<(UiElement, f32)> {
+        // Deduplicate by normalized label, preferring dom_* elements over ax_* twins.
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut candidates: Vec<&UiElement> = Vec::new();
+        for el in elements {
+            if !el.enabled || !el.actions.iter().any(|a| a == "AXPress") {
+                continue;
+            }
+            let raw = el.title.as_deref().or(el.label.as_deref()).unwrap_or("").trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let key = raw.to_lowercase();
+            if let Some(&existing_idx) = seen.get(&key) {
+                if el.id.starts_with("dom_") && !candidates[existing_idx].id.starts_with("dom_") {
+                    candidates[existing_idx] = el;
+                }
+            } else {
+                seen.insert(key, candidates.len());
+                candidates.push(el);
+                if candidates.len() >= 48 {
+                    break;
+                }
+            }
+        }
         if candidates.is_empty() {
             return None;
         }
+
+        let clean_query = clean_click_query(instruction);
         let labels: Vec<String> = candidates
             .iter()
             .map(|e| {
@@ -838,20 +858,59 @@ impl<E: Embedder> SemanticRouter<E> {
                     .as_deref()
                     .or(e.label.as_deref())
                     .unwrap_or("")
+                    .trim()
                     .to_string()
             })
             .collect();
-        let vecs = self.embedder.embed(&labels).await.ok()?;
+
+        // Collect uncached labels + cleaned query into a single batched embed() call
+        let mut to_embed: Vec<String> = Vec::new();
+        let need_clean_query = !clean_query.is_empty() && !clean_query.eq_ignore_ascii_case(instruction);
+        if need_clean_query {
+            to_embed.push(clean_query.clone());
+        }
+        let mut uncached_labels: Vec<String> = Vec::new();
+        {
+            let cache = self.label_cache.lock().unwrap();
+            for lbl in &labels {
+                if !cache.contains_key(lbl) && !uncached_labels.contains(lbl) {
+                    uncached_labels.push(lbl.clone());
+                }
+            }
+        }
+        to_embed.extend(uncached_labels.iter().cloned());
+
+        let mut clean_query_vec: Option<Vec<f32>> = None;
+        if !to_embed.is_empty() {
+            let vecs = self.embedder.embed(&to_embed).await.ok()?;
+            let mut idx_offset = 0;
+            if need_clean_query {
+                clean_query_vec = vecs.first().cloned();
+                idx_offset = 1;
+            }
+            let mut cache = self.label_cache.lock().unwrap();
+            if cache.len() > 512 {
+                cache.clear();
+            }
+            for (lbl, vec) in uncached_labels.into_iter().zip(vecs.into_iter().skip(idx_offset)) {
+                cache.insert(lbl, vec);
+            }
+        }
+
+        let qvec: &[f32] = clean_query_vec.as_deref().unwrap_or(fallback_query_vec);
+        let cache = self.label_cache.lock().unwrap();
         let mut best: Option<(usize, f32)> = None;
-        for (idx, v) in vecs.iter().enumerate() {
-            let sim = cosine_similarity(query_vec, v);
-            if best.map(|(_, b)| sim > b).unwrap_or(true) {
-                best = Some((idx, sim));
+        for (idx, lbl) in labels.iter().enumerate() {
+            if let Some(v) = cache.get(lbl) {
+                let sim = cosine_similarity(qvec, v);
+                if best.map(|(_, b)| sim > b).unwrap_or(true) {
+                    best = Some((idx, sim));
+                }
             }
         }
         let (idx, sim) = best?;
-        if sim >= 0.55 {
-            Some(candidates[idx].clone())
+        if sim >= 0.65 {
+            Some((candidates[idx].clone(), sim))
         } else {
             None
         }
@@ -882,6 +941,37 @@ impl<E: Embedder> SemanticRouter<E> {
             None
         }
     }
+}
+
+fn clean_click_query(instruction: &str) -> String {
+    let mut s = instruction.trim().to_lowercase();
+    for suffix in [
+        " on facebook", " in facebook", " on safari", " in safari",
+        " on notion", " in notion", " on youtube", " in youtube",
+        " on google", " in google", " on gmail", " in gmail",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.to_string();
+        } else if let Some(idx) = s.find(suffix) {
+            let after = &s[idx + suffix.len()..];
+            if after.trim().trim_matches(|c: char| !c.is_alphanumeric()).is_empty() {
+                s = s[..idx].to_string();
+            }
+        }
+    }
+    for prefix in [
+        "please ", "can you ", "let's ", "lets ", "i want you to ",
+        "click on the ", "click on ", "click the ", "click ",
+        "press on the ", "press on ", "press the ", "press ",
+        "tap on the ", "tap on ", "tap the ", "tap ",
+        "hit the ", "hit ", "select the ", "select ", "choose the ", "choose ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+        }
+    }
+    s.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .to_string()
 }
 
 fn simple_action<const N: usize>(id: &str, action: ActionType, kvs: [(&str, &str); N]) -> Action {
@@ -1108,6 +1198,35 @@ pub fn match_installed_app(instruction: &str, apps: &[AppEntry]) -> Option<AppEn
     None
 }
 
+fn famous_website_url(name: &str) -> Option<&'static str> {
+    match name.to_lowercase().as_str() {
+        "google" => Some("https://www.google.com"),
+        "youtube" => Some("https://www.youtube.com"),
+        "facebook" => Some("https://www.facebook.com"),
+        "instagram" => Some("https://www.instagram.com"),
+        "twitter" | "x" => Some("https://x.com"),
+        "reddit" => Some("https://www.reddit.com"),
+        "github" => Some("https://github.com"),
+        "gmail" => Some("https://mail.google.com"),
+        "outlook" => Some("https://outlook.live.com"),
+        "linkedin" => Some("https://www.linkedin.com"),
+        "netflix" => Some("https://www.netflix.com"),
+        "amazon" => Some("https://www.amazon.com"),
+        "wikipedia" => Some("https://en.wikipedia.org"),
+        "chatgpt" => Some("https://chatgpt.com"),
+        "claude" => Some("https://claude.ai"),
+        "gemini" => Some("https://gemini.google.com"),
+        "notion" => Some("https://www.notion.so"),
+        "figma" => Some("https://www.figma.com"),
+        "spotify" => Some("https://open.spotify.com"),
+        "discord" => Some("https://discord.com"),
+        "twitch" => Some("https://www.twitch.tv"),
+        "whatsapp" => Some("https://web.whatsapp.com"),
+        "apple" => Some("https://www.apple.com"),
+        _ => None,
+    }
+}
+
 pub fn extract_web_url(instruction: &str) -> Option<String> {
     let normalized = instruction.replace(" dot ", ".").replace(" Dot ", ".");
     for word in normalized.split_whitespace() {
@@ -1137,14 +1256,54 @@ pub fn extract_web_url(instruction: &str) -> Option<String> {
                     | "the"
                     | "app"
                     | "website"
+                    | "switch"
             )
         })
         .collect();
     if nouns.len() == 1 {
-        Some(format!("https://{}.com", nouns[0].to_lowercase()))
+        famous_website_url(nouns[0]).map(str::to_string)
     } else {
         None
     }
+}
+
+/// For unknown "open <name>" or "switch to <name>" commands that didn't match an installed
+/// macOS app, folder, explicit domain, or famous website, return the query to search in Safari.
+pub fn extract_safari_search_query(instruction: &str) -> Option<String> {
+    let lower = instruction.trim().to_lowercase();
+    let padded = format!(" {lower} ");
+    if [" and ", " then ", " after ", " before "]
+        .iter()
+        .any(|sep| padded.contains(sep))
+    {
+        return None;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let first = *words.first()?;
+    if !matches!(first, "open" | "launch" | "switch" | "go" | "visit" | "start") {
+        return None;
+    }
+    if extract_web_url(instruction).is_some() {
+        return None;
+    }
+    let query_words: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "open" | "launch" | "switch" | "go" | "to" | "visit" | "start" | "the" | "app"
+                    | "website" | "site" | "page" | "in" | "safari"
+            )
+        })
+        .collect();
+    if query_words.is_empty() || query_words.len() > 4 {
+        return None;
+    }
+    Some(query_words.join(" "))
 }
 
 fn strip_trailing_app_phrase(text: &str) -> String {
@@ -1177,6 +1336,204 @@ fn strip_trailing_app_phrase(text: &str) -> String {
 
 /// Zero-HTTP deterministic fast-path router for unambiguous 1-step commands.
 /// Runs even when the embedding/LLM server is offline.
+fn element_click_action(id: &str, el: &UiElement) -> Action {
+    if el.id.starts_with("dom_") {
+        if let Some(b) = el.bounds {
+            let (cx, cy) = b.center();
+            return Action {
+                id: id.into(),
+                action: ActionType::MouseClick,
+                target: ActionTarget::Coordinates { x: cx, y: cy },
+                params: BTreeMap::new(),
+                preconditions: Precondition::default(),
+                expected_result: ExpectedResult::default(),
+            };
+        }
+    }
+    if el.actions.iter().any(|a| a == "AXPress") {
+        Action {
+            id: id.into(),
+            action: ActionType::PressElement,
+            target: ActionTarget::ElementId { id: el.id.clone() },
+            params: BTreeMap::new(),
+            preconditions: Precondition {
+                target_must_exist: Some(true),
+                target_must_be_enabled: Some(true),
+                ..Default::default()
+            },
+            expected_result: ExpectedResult::default(),
+        }
+    } else if let Some(b) = el.bounds {
+        let (cx, cy) = b.center();
+        Action {
+            id: id.into(),
+            action: ActionType::MouseClick,
+            target: ActionTarget::Coordinates { x: cx, y: cy },
+            params: BTreeMap::new(),
+            preconditions: Precondition::default(),
+            expected_result: ExpectedResult::default(),
+        }
+    } else {
+        Action {
+            id: id.into(),
+            action: ActionType::PressElement,
+            target: ActionTarget::ElementId { id: el.id.clone() },
+            params: BTreeMap::new(),
+            preconditions: Precondition {
+                target_must_exist: Some(true),
+                target_must_be_enabled: Some(true),
+                ..Default::default()
+            },
+            expected_result: ExpectedResult::default(),
+        }
+    }
+}
+
+/// Fast, zero-VLM deterministic ranker over AX + Safari DOM elements for single-clause click requests.
+pub fn try_ax_dom_click_route(
+    instruction: &str,
+    snap: &crate::schema::UiSnapshot,
+) -> Option<RouteMatch> {
+    let lower = instruction.to_lowercase();
+    let padded = format!(" {lower} ");
+    if [" and ", " then ", " after ", " before "]
+        .iter()
+        .any(|sep| padded.contains(sep))
+    {
+        return None;
+    }
+
+    let mut cleaned_lower = lower.replace("'s", "").replace("’s", "");
+    for suffix in [
+        " on facebook", " in facebook", " on safari", " in safari",
+        " on notion", " in notion", " on youtube", " in youtube",
+        " on google", " in google", " on gmail", " in gmail",
+    ] {
+        if let Some(stripped) = cleaned_lower.strip_suffix(suffix) {
+            cleaned_lower = stripped.to_string();
+        } else if let Some(idx) = cleaned_lower.find(suffix) {
+            let after = &cleaned_lower[idx + suffix.len()..];
+            if after.trim().trim_matches(|c: char| !c.is_alphanumeric()).is_empty() {
+                cleaned_lower = cleaned_lower[..idx].to_string();
+            }
+        }
+    }
+    let words: Vec<String> = cleaned_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let has_click_verb = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "click" | "press" | "tap" | "hit" | "select" | "choose"
+        )
+    });
+    if !has_click_verb {
+        return None;
+    }
+
+    let target_words: Vec<String> = words
+        .iter()
+        .filter(|w| {
+            w.len() >= 2
+                && !matches!(
+                    w.as_str(),
+                    "click" | "press" | "tap" | "hit" | "select" | "choose" | "on" | "the"
+                        | "a" | "an" | "to" | "in" | "at" | "my" | "your" | "button" | "link"
+                        | "icon" | "field" | "box" | "bar" | "left" | "right" | "top" | "bottom"
+                        | "sidebar" | "toolbar" | "panel" | "window" | "screen" | "page"
+                )
+        })
+        .cloned()
+        .collect();
+    if target_words.is_empty() {
+        return None;
+    }
+    let target_phrase = target_words.join(" ");
+
+    let mut scored: Vec<(f32, &UiElement, String)> = Vec::new();
+    for el in &snap.elements {
+        if !el.enabled {
+            continue;
+        }
+        let raw_text = [
+            el.label.as_deref(),
+            el.title.as_deref(),
+            el.value.as_deref(),
+            el.identifier.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .replace("'s", "")
+        .replace("’s", "");
+        if raw_text.trim().is_empty() {
+            continue;
+        }
+        let el_words: Vec<String> = raw_text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect();
+        let el_phrase = el_words.join(" ");
+
+        let exact_phrase = target_phrase.len() >= 4
+            && (el_phrase.contains(&target_phrase) || target_phrase.contains(&el_phrase));
+        let matched = target_words
+            .iter()
+            .filter(|tw| el_words.iter().any(|ew| ew == *tw))
+            .count();
+
+        if !exact_phrase {
+            if target_words.len() == 1 && matched == 0 {
+                continue;
+            }
+            if target_words.len() >= 2 && (matched < 2 || (matched as f32 / target_words.len() as f32) < 0.65) {
+                continue;
+            }
+        }
+
+        let ratio = matched as f32 / target_words.len() as f32;
+        let role_bonus = if el.id.starts_with("dom_") {
+            0.08
+        } else if matches!(
+            el.role.as_str(),
+            "AXButton" | "AXLink" | "AXTextField" | "AXTextArea" | "AXRadioButton" | "AXMenuItem"
+        ) {
+            0.05
+        } else {
+            0.0
+        };
+        let score = if exact_phrase {
+            0.93 + role_bonus
+        } else {
+            0.60 + 0.30 * ratio + role_bonus
+        };
+        scored.push((score.min(0.99), el, el_phrase));
+    }
+
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let (best_score, best_el, best_phrase) = scored.first()?.clone();
+    if best_score < 0.85 {
+        return None;
+    }
+    // Only reject for ambiguity if a *different* element (not the AX/DOM twin) has a near-tie score
+    if let Some((second_score, _, _)) = scored.iter().find(|(_, _, p)| p != &best_phrase) {
+        if best_score < 0.92 && (best_score - second_score) < 0.08 {
+            return None;
+        }
+    }
+
+    Some(RouteMatch {
+        intent: FastIntent::ClickElement,
+        action: element_click_action("fast_ax_dom_click", best_el),
+        confidence: best_score,
+    })
+}
+
 pub async fn try_deterministic_route<B: NativeBridge>(
     instruction: &str,
     bridge: &B,
@@ -1426,18 +1783,26 @@ pub fn extract_write_with_field(instruction: &str) -> Option<(Option<String>, St
     for sep in [" to be ", " should be ", " to "] {
         if let Some(pos) = lower.find(sep) {
             let prefix = &lower[..pos];
-            let has_intent = prefix.contains("subject")
+            let has_field_kw = prefix.contains("subject")
                 || prefix.contains("title")
                 || prefix.contains("body")
                 || prefix.contains("message")
                 || prefix.contains("field")
-                || prefix.contains("search")
+                || prefix.contains("search");
+            let has_intent = has_field_kw
                 || prefix.starts_with("set ")
                 || prefix.starts_with("make ")
-                || prefix.contains("want ");
+                || (prefix.contains("want ") && (has_field_kw || sep != " to "));
             if has_intent {
                 let payload = trimmed[pos + sep.len()..].trim();
-                if !payload.is_empty() {
+                let payload_lower = payload.to_lowercase();
+                let starts_with_action_verb = [
+                    "create ", "open ", "click ", "press ", "delete ", "close ", "scroll ",
+                    "draw ", "make ", "send ", "move ", "switch ", "go ", "find ", "search ",
+                ]
+                .iter()
+                .any(|v| payload_lower.starts_with(v));
+                if !payload.is_empty() && !(sep == " to " && starts_with_action_verb) {
                     let hint = [
                         "subject",
                         "title",
