@@ -1338,6 +1338,26 @@ impl CommandSplitter {
         if !all_clauses_start_with_verb {
             return None;
         }
+        let mut parts: Vec<String> = parts.into_iter().map(str::to_string).collect();
+        // If clause 0 is a bare nav verb ("open", "visit", "go to") and a later clause ends with a URL,
+        // move that shared URL onto clause 0 so Step 1 opens it directly.
+        let bare_nav = matches!(
+            parts[0].to_lowercase().as_str(),
+            "open" | "launch" | "visit" | "go" | "go to"
+        );
+        if bare_nav {
+            for idx in 1..parts.len() {
+                if let Some((head, url)) = parts[idx].rsplit_once(' ') {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        let url_owned = url.to_string();
+                        let head_owned = head.trim().to_string();
+                        parts[0] = format!("{} {}", parts[0], url_owned);
+                        parts[idx] = head_owned;
+                        break;
+                    }
+                }
+            }
+        }
         let steps = parts
             .into_iter()
             .map(|part| {

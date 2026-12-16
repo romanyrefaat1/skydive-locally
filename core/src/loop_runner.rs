@@ -227,6 +227,9 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         let state_payload = StatePayload::Full(&state_snapshot);
         let interrupts = exec.interrupts().clone();
 
+        let _steps_before_turn = steps_taken;
+        let executed_actions_before_turn = executed_actions.len();
+        let steps_before_turn = steps_taken;
         let plan_fut = async {
             if visual_needed_before_capture {
                 let vlm = vlm_client.as_ref().ok_or_else(|| {
@@ -547,7 +550,57 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             };
         }
 
-        if plan_out.plan.done || plan_out.plan.actions.is_empty() {
+        let turn_had_nav_or_click = executed_actions.len() > executed_actions_before_turn
+            && executed_actions[executed_actions_before_turn..].iter().any(|a| {
+                matches!(
+                    a.action,
+                    ActionType::PressElement
+                        | ActionType::OpenUrl
+                        | ActionType::OpenApp
+                        | ActionType::PressShortcut
+                        | ActionType::SelectMenuItem
+                        | ActionType::MouseClick
+                        | ActionType::SubmitForm
+                )
+            });
+        if (!plan_out.plan.done || turn_had_nav_or_click)
+            && plan_out.plan.actions.is_empty()
+            && executed_actions.len() > executed_actions_before_turn
+        {
+            let done_summary: Vec<String> = executed_actions
+                .iter()
+                .skip(executed_actions_before_turn)
+                .map(|a| {
+                    let tgt = match &a.target {
+                        ActionTarget::ElementId { id } => format!("@{}", id),
+                        _ => String::new(),
+                    };
+                    if let Some(txt) = a.params.get("text").and_then(|v| v.as_str()) {
+                        format!("{:?}{}(\"{}\")", a.action, tgt, txt)
+                    } else {
+                        format!("{:?}{}", a.action, tgt)
+                    }
+                })
+                .collect();
+            let same_as_prev_noop = executed_actions.len() >= 2
+                && executed_actions[executed_actions.len() - 1].target
+                    == executed_actions[executed_actions.len() - 2].target
+                && matches!(executed_actions.last().map(|a| a.action), Some(ActionType::PressElement));
+            if same_as_prev_noop {
+                last_error = Some(format!(
+                    "You ALREADY pressed {} and the screen did not change. Do NOT press it again; pick a DIFFERENT element (e.g. a menu, AXPopUpButton, or sidebar button).",
+                    done_summary.join(", ")
+                ));
+            } else {
+                last_error = Some(format!(
+                    "Effect: executed {} action(s): {} — verify current screen before finishing (do not repeat)",
+                    done_summary.len(),
+                    done_summary.join(", ")
+                ));
+            }
+            continue;
+        }
+        if plan_out.plan.actions.is_empty() {
             if plan_out.plan.done && !executed_actions.is_empty() {
                 let bundle = if !initial_bundle_id.is_empty() {
                     initial_bundle_id.clone()
@@ -799,7 +852,26 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         | ActionType::PressShortcut
                 );
                 executed_actions.push(action);
-                last_error = effect;
+                let recent_hist: Vec<String> = executed_actions
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|a| {
+                        let tgt = match &a.target {
+                            ActionTarget::ElementId { id } => format!("@{}", id),
+                            _ => String::new(),
+                        };
+                        format!("{:?}{}", a.action, tgt)
+                    })
+                    .collect();
+                last_error = Some(match effect {
+                    Some(e) if e.starts_with("Effect: ") => format!("{} | History: [{}] (do not repeat)", e, recent_hist.join(", ")),
+                    Some(e) => format!("Effect: {} | History: [{}] (do not repeat)", e, recent_hist.join(", ")),
+                    None => format!("Effect: executed | History: [{}] (do not repeat)", recent_hist.join(", ")),
+                });
                 if should_settle {
                     let _ = exec.bridge().wait_for_screen_settle(220, 1200).await;
                 }

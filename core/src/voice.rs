@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 #[derive(Debug, Clone)]
 struct PendingClarification {
     paused_step: String,
+    paused_question: String,
     remaining_steps: Vec<String>,
 }
 
@@ -72,7 +73,7 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
     router: Option<&SemanticRouter<E>>,
     loop_cfg: LoopConfig,
 ) {
-    let resumed_instruction = format!("{} (User answered: {})", pending.paused_step, answer.trim());
+    let resumed_instruction = format!("{} (Agent asked: {} | User answered: {})", pending.paused_step, pending.paused_question, answer.trim());
     println!("[Voice] Resuming paused step: {resumed_instruction}");
     exec.interrupts().reset_all();
     let outcome = crate::loop_runner::run_task_loop_with_ocr(
@@ -93,6 +94,7 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
             println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
             *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
                 paused_step: resumed_instruction,
+                paused_question: q.to_string(),
                 remaining_steps: pending.remaining_steps,
             });
             return;
@@ -491,7 +493,8 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
     let instruction = instruction_owned.as_str();
     // 1. Run zero-snapshot deterministic fast-path first (handles any OpenApp, OpenUrl,
     //    Shortcut, or Scroll in <5ms without forcing an AX tree refresh).
-    let initial_route = {
+    let use_fastpath = std::env::var("ENABLE_FASTPATH").is_ok_and(|v| v == "1");
+    let initial_route = if !use_fastpath { None } else {
         let _timing = TimingSpan::start(
             Some(task_id),
             "routing.deterministic",
@@ -564,7 +567,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
     }
     let _ = exec.refresh_state(true).await;
     let _ = focused_target_app;
-    let refreshed_route = {
+    let refreshed_route = if !use_fastpath { None } else {
         let _timing = TimingSpan::start(
             Some(task_id),
             "routing.deterministic",
@@ -583,6 +586,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         return;
     }
 
+    if use_fastpath {
     if let Some(first_clause) = first_clause_before_conjunction(instruction) {
         if let Some(nav_route) = try_deterministic_route(first_clause, exec.bridge()).await {
             if matches!(
@@ -615,6 +619,9 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         }
     }
 
+    }
+
+    if use_fastpath {
     if let Some(snap) = exec.cache().current().cloned() {
         if let Some(route) = try_ax_dom_click_route(instruction, &snap) {
             println!(
@@ -655,7 +662,9 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         }
     }
 
-    if !focused_target_app {
+    }
+
+    if use_fastpath && !focused_target_app {
         if let Some(search_query) = extract_safari_search_query(instruction) {
             let encoded: String = search_query
                 .split_whitespace()
@@ -738,7 +747,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
     }
 
     if let Some(router) = router {
-        let semantic_route = {
+        let semantic_route = if !use_fastpath { None } else {
             let _timing = TimingSpan::start(
                 Some(task_id),
                 "routing.semantic_fast_path",
@@ -1033,6 +1042,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                                     .strip_prefix("Clarification needed:")
                                     .map(str::trim)
                                 {
+                                    let prev_bundle = exec.cache().current().map(|c| c.bundle_id.clone()).filter(|b| !b.is_empty());
                                     if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
                                         println!("\n[Agent Question] {q}");
                                         println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
@@ -1043,12 +1053,20 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                                         *PENDING_CLARIFICATION.lock().unwrap() =
                                             Some(PendingClarification {
                                                 paused_step: current_step,
+                                                paused_question: q.to_string(),
                                                 remaining_steps: remaining,
                                             });
                                         return;
                                     } else if let Some(answer) = prompt_text_clarification(q).await {
-                                        current_step =
-                                            format!("{current_step} (User answered: {answer})");
+                                        if let Some(bundle_id) = prev_bundle {
+                                            let script = format!("tell application id \"{bundle_id}\" to activate");
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                std::process::Command::new("osascript").args(["-e", &script]).status()
+                                            }).await;
+                                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                            let _ = exec.refresh_state(true).await;
+                                        }
+                                        current_step = format!("{current_step} (Agent asked: {q} | User answered: {answer})");
                                         exec.interrupts().reset_all();
                                         continue;
                                     }
@@ -1129,17 +1147,26 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                 .strip_prefix("Clarification needed:")
                 .map(str::trim)
             {
+                let prev_bundle = exec.cache().current().map(|c| c.bundle_id.clone()).filter(|b| !b.is_empty());
                 if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
                     println!("\n[Agent Question] {q}");
                     println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
                     *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
                         paused_step: current_instruction,
+                        paused_question: q.to_string(),
                         remaining_steps: Vec::new(),
                     });
                     return;
                 } else if let Some(answer) = prompt_text_clarification(q).await {
-                    current_instruction =
-                        format!("{current_instruction} (User answered: {answer})");
+                    if let Some(bundle_id) = prev_bundle {
+                        let script = format!("tell application id \"{bundle_id}\" to activate");
+                        let _ = tokio::task::spawn_blocking(move || {
+                            std::process::Command::new("osascript").args(["-e", &script]).status()
+                        }).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        let _ = exec.refresh_state(true).await;
+                    }
+                    current_instruction = format!("{current_instruction} (Agent asked: {q} | User answered: {answer})");
                     continue;
                 }
             }
