@@ -45,6 +45,12 @@ public final class AccessibilityObserver {
         return elementCache[id]
     }
 
+    public func elementDTO(for id: String) -> UiElementDTO? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastSnapshot?.elements.first(where: { $0.id == id })
+    }
+
     public func getSnapshot(forceRefresh: Bool) -> UiSnapshotDTO {
         lock.lock()
         let cached = lastSnapshot
@@ -515,18 +521,46 @@ public final class AccessibilityObserver {
               out.push({ role: 'search_result', label: title.slice(0, 80), x: Math.round(rr.left), y: Math.round(rr.top), w: Math.round(rr.width), h: Math.round(rr.height), focused: false });
             }
           }
-          var sel = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="link"],[contenteditable="true"]';
-          var els = document.querySelectorAll(sel);
-          for (var i = 0; i < els.length && out.length < 40; i++) {
+          var sel = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="searchbox"],[role="combobox"],[role="listbox"],[role="option"],[role="menuitem"],[role="tab"],[role="switch"],[role="checkbox"],[role="radio"],[role="link"],[aria-haspopup],[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
+          var dialogs = Array.prototype.slice.call(document.querySelectorAll('[role="menu"],[role="listbox"],[role="dialog"],[aria-modal="true"]')).filter(function(d){
+            var dr = d.getBoundingClientRect();
+            var ds = window.getComputedStyle(d);
+            return dr.width > 40 && dr.height > 40 && ds.display !== 'none' && ds.visibility !== 'hidden';
+          });
+          var rootEls = [];
+          if (dialogs.length > 0) {
+            var topDialog = dialogs[dialogs.length - 1];
+            rootEls = Array.prototype.slice.call(topDialog.querySelectorAll(sel));
+          }
+          var allEls = Array.prototype.slice.call(document.querySelectorAll(sel));
+          var els = rootEls.concat(allEls);
+          var seenEls = new Set();
+          for (var i = 0; i < els.length && out.length < 60; i++) {
             var el = els[i];
+            if (seenEls.has(el)) continue;
+            seenEls.add(el);
+            if (el.closest('[aria-hidden="true"]')) continue;
             var r = el.getBoundingClientRect();
             if (r.width < 6 || r.height < 6 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
             var style = window.getComputedStyle(el);
             if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
-            var label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+            var isFocused = (document.activeElement === el || (el.isContentEditable && document.activeElement && el.contains(document.activeElement)));
+            var lblBy = '';
+            var lblIds = el.getAttribute('aria-labelledby');
+            if (lblIds) {
+              lblBy = lblIds.split(/\s+/).map(function(id){ var n = document.getElementById(id); return n ? (n.innerText || n.textContent || '') : ''; }).join(' ');
+            }
+            var label = (el.getAttribute('aria-label') || el.getAttribute('aria-placeholder') || el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || lblBy || el.getAttribute('title') || el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+            if (!label && isFocused) label = 'focused input';
+            if (!label && (el.getAttribute('aria-haspopup') || el.hasAttribute('aria-expanded'))) label = 'menu button';
             if (!label) continue;
             if (label.length > 80) label = label.slice(0, 80);
-            var role = el.getAttribute('role') || el.tagName.toLowerCase();
+            var rawRole = (el.getAttribute('role') || '').toLowerCase();
+            var tag = el.tagName.toLowerCase();
+            var role = rawRole || (el.isContentEditable ? 'textbox' : tag);
+            if (tag === 'select' || el.getAttribute('aria-haspopup')) {
+              if (!rawRole) role = (tag === 'select') ? 'select' : 'combobox';
+            }
             out.push({
               role: role,
               label: label,
@@ -534,7 +568,7 @@ public final class AccessibilityObserver {
               y: Math.round(r.top),
               w: Math.round(r.width),
               h: Math.round(r.height),
-              focused: (document.activeElement === el)
+              focused: isFocused
             });
           }
           var ch = Math.max(0, (window.outerHeight || 0) - vh); return JSON.stringify({ readyState: document.readyState || '', title: document.title || '', vw: vw, chromeH: ch, elements: out });

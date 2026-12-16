@@ -127,9 +127,12 @@ pub enum ActionType {
     // Read-only
     ObserveUi,
     ReadElement,
+    Reply,
+    AskUser,
     // Reversible
     OpenApp,
     OpenUrl,
+    OpenSpotlight,
     OpenFolder,
     WindowControl,
     MediaControl,
@@ -254,6 +257,11 @@ pub enum IpcRequest {
         id: String,
         request_id: String,
     },
+    WaitForScreenSettle {
+        id: String,
+        quiet_ms: u64,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,4 +346,12 @@ pub struct VisionCapture {
     pub image_pixel_width: f64,
     #[serde(default)]
     pub image_pixel_height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ScreenSettleStatus {
+    pub settled: bool,
+    pub last_diff: f64,
+    pub quiet_for_ms: u64,
+    pub elapsed_ms: u64,
 }

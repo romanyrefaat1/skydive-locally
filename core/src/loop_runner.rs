@@ -24,6 +24,7 @@ enum PlannedTurn {
     Ready(PlanOutput, String),
     Wait(Duration),
     Finished(String),
+    Clarify(String),
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +60,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     exec: &mut AgentExecutor<B>,
     planner: &Planner<C>,
     instruction: &str,
-    cfg: LoopConfig,
+    mut cfg: LoopConfig,
     mut prewarmed_ocr: Option<VisionCapture>,
 ) -> TaskOutcome {
     let task_timing = TimingScope::new("agent_task", serde_json::json!({"source": "task_loop"}));
@@ -68,8 +69,11 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     exec.interrupts().reset_all();
     let mut last_error: Option<String> = None;
     let mut last_no_change_sig: Option<String> = None;
+    let mut recent_click_sigs: Vec<String> = Vec::new();
     let mut steps_taken = 0usize;
     let mut replans = 0usize;
+    let mut consecutive_waits = 0usize;
+    const MAX_CONSECUTIVE_WAITS: usize = 3;
     let mut executed_actions: Vec<Action> = Vec::new();
     let initial_bundle_id = exec
         .cache()
@@ -272,25 +276,143 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     )),
                 }
             } else {
-                let mut plan_out = planner
-                    .plan_with_ocr(
-                        instruction,
-                        state_payload,
-                        exec.cache(),
-                        ocr_capture.as_ref(),
-                        last_error.as_deref(),
+                let (action_tx, mut action_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<Action>();
+                let stream_fut = planner.plan_with_ocr_streaming(
+                    instruction,
+                    state_payload,
+                    ocr_capture.as_ref(),
+                    last_error.as_deref(),
+                    action_tx,
+                );
+                let base_steps = steps_taken;
+                let base_replans = replans;
+                let consume_fut = async {
+                    let mut early_results: Vec<(Action, crate::schema::ActionResult)> = Vec::new();
+                    let mut early_outcome: Option<(bool, String)> = None;
+                    let mut hit_ungrounded = false;
+                    while let Some(action) = action_rx.recv().await {
+                        if early_results.len() >= crate::planner::MAX_ACTIONS_PER_TURN {
+                            continue;
+                        }
+                        if action.action == ActionType::TypeText {
+                            if let Some(txt) = action.params.get("text").and_then(|v| v.as_str()) {
+                                let t_low = txt.trim().to_lowercase();
+                                let instr_low = instruction.to_lowercase();
+                                let is_placeholder = matches!(
+                                    t_low.as_str(),
+                                    "your_username"
+                                        | "your_username_here"
+                                        | "username"
+                                        | "your_email"
+                                        | "your_email_here"
+                                        | "you@example.com"
+                                        | "your_password"
+                                        | "your_password_here"
+                                        | "password"
+                                        | "first_name"
+                                        | "first_name_here"
+                                        | "last_name"
+                                        | "last_name_here"
+                                );
+                                if is_placeholder && !instr_low.contains(&t_low) {
+                                    early_outcome = Some((
+                                        false,
+                                        "Clarification needed: Do you want specific values for the inputs, or should I generate sample ones?".into(),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if action.action == ActionType::AskUser {
+                            let q = action
+                                .params
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Could you clarify what you want me to do?")
+                                .to_string();
+                            early_outcome = Some((false, format!("Clarification needed: {q}")));
+                            break;
+                        }
+                        if action.action == ActionType::Reply {
+                            let r = action
+                                .params
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Done")
+                                .to_string();
+                            early_outcome = Some((true, r));
+                            break;
+                        }
+                        // Defer actions that need VLM visual_target grounding or OpenApp check to post-stream.
+                        let needs_grounding = matches!(
+                            action.action,
+                            ActionType::MouseClick | ActionType::MouseDrag
+                        ) && matches!(action.target, ActionTarget::None);
+                        if hit_ungrounded || needs_grounding || action.action == ActionType::OpenApp {
+                            hit_ungrounded = true;
+                            continue;
+                        }
+                        exec.interrupts().resume_from_pause();
+                        let res = exec.execute(action.clone()).await;
+                        let ok = res.success && res.verified;
+                        early_results.push((action, res));
+                        if !ok {
+                            break;
+                        }
+                    }
+                    (early_results, early_outcome)
+                };
+
+                let (plan_res_inner, (early_results, early_outcome)) =
+                    tokio::join!(stream_fut, consume_fut);
+
+                if let Some((completed, msg)) = early_outcome {
+                    let _ = (base_steps, base_replans);
+                    return Ok::<_, crate::llm::LlmError>(if completed {
+                        PlannedTurn::Finished(msg)
+                    } else {
+                        PlannedTurn::Clarify(msg)
+                    });
+                }
+
+                let mut plan_out = plan_res_inner?;
+                let already_executed = early_results.len();
+                for (act, res) in early_results {
+                    steps_taken += 1;
+                    if !res.success || !res.verified {
+                        return Err(crate::llm::LlmError::Provider(
+                            res.error
+                                .unwrap_or_else(|| "Streamed action failed verification".into()),
+                        ));
+                    }
+                    executed_actions.push(act);
+                }
+                if already_executed > 0 {
+                    plan_out.plan.actions = plan_out
+                        .plan
+                        .actions
+                        .into_iter()
+                        .skip(already_executed)
+                        .collect();
+                }
+
+                if !plan_out.plan.actions.is_empty() {
+                    ground_visual_targets_if_needed(
+                        &mut plan_out,
+                        vlm_client.as_ref(),
+                        &mut ocr_capture,
+                        exec.bridge(),
+                        &state_snapshot,
+                        task_id,
+                        turn,
                     )
                     .await?;
-                ground_visual_targets_if_needed(
-                    &mut plan_out,
-                    vlm_client.as_ref(),
-                    &mut ocr_capture,
-                    exec.bridge(),
-                    &state_snapshot,
-                    task_id,
-                    turn,
-                )
-                .await?;
+                }
                 Ok(PlannedTurn::Ready(
                     plan_out,
                     planner.model_name().to_string(),
@@ -317,9 +439,25 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             }
         };
         let (plan_out, plan_model) = match plan_res {
-            Ok(PlannedTurn::Ready(out, model)) => (out, model),
+            Ok(PlannedTurn::Ready(out, model)) => {
+                consecutive_waits = 0;
+                (out, model)
+            }
             Ok(PlannedTurn::Wait(duration)) => {
-                tokio::time::sleep(duration).await;
+                consecutive_waits += 1;
+                let settle = exec.bridge().wait_for_screen_settle(200, 600).await.ok();
+                let already_settled = settle.as_ref().map(|s| s.settled).unwrap_or(true);
+                if consecutive_waits >= MAX_CONSECUTIVE_WAITS && already_settled {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: "Stopped: screen is settled and model repeatedly waited without acting".into(),
+                        steps_taken,
+                        replans,
+                    };
+                }
+                if !already_settled {
+                    tokio::time::sleep(duration).await;
+                }
                 continue;
             }
             Ok(PlannedTurn::Finished(summary)) => {
@@ -330,6 +468,14 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     } else {
                         summary
                     },
+                    steps_taken,
+                    replans,
+                };
+            }
+            Ok(PlannedTurn::Clarify(question)) => {
+                return TaskOutcome {
+                    completed: false,
+                    summary: question,
                     steps_taken,
                     replans,
                 };
@@ -423,9 +569,53 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
 
         exec.interrupts().resume_from_pause();
         let mut batch_failed = false;
+        let action_count = plan_out.plan.actions.len();
         for (idx, action) in plan_out.plan.actions.into_iter().enumerate() {
+            if action.action == ActionType::ObserveUi && action.params.contains_key("escalate") {
+                let reason = action
+                    .params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Tier 1 requested Tier 2");
+                println!("[Tier1 -> Tier2] Escalating: {reason}");
+                cfg.force_visual = true;
+                last_error = None;
+                break;
+            }
             if idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(55)).await;
+            }
+            if action.action == ActionType::AskUser {
+                let question = action
+                    .params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(plan_out.plan.summary.as_str())
+                    .to_string();
+                return TaskOutcome {
+                    completed: false,
+                    summary: format!("Clarification needed: {question}"),
+                    steps_taken,
+                    replans,
+                };
+            }
+            if action.action == ActionType::Reply {
+                let reply_text = action
+                    .params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(plan_out.plan.summary.as_str())
+                    .to_string();
+                return TaskOutcome {
+                    completed: true,
+                    summary: reply_text,
+                    steps_taken,
+                    replans,
+                };
             }
             if action.action == ActionType::OpenApp {
                 if let ActionTarget::App { bundle_id } = &action.target {
@@ -441,6 +631,42 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         ));
                         batch_failed = true;
                         break;
+                    }
+                }
+            }
+            if matches!(action.action, ActionType::PressElement | ActionType::MouseClick) {
+                if let ActionTarget::ElementId { id } = &action.target {
+                    let already_focused_input = exec
+                        .cache()
+                        .current()
+                        .and_then(|s| s.elements.iter().find(|e| e.id == *id))
+                        .map(|e| {
+                            e.focused
+                                && matches!(
+                                    e.role.as_str(),
+                                    "AXTextArea"
+                                        | "AXTextField"
+                                        | "AXComboBox"
+                                        | "AXSearchField"
+                                        | "DOM:input"
+                                        | "DOM:textarea"
+                                        | "DOM:textbox"
+                                        | "DOM:searchbox"
+                                        | "DOM:combobox"
+                                )
+                        })
+                        .unwrap_or(false);
+                    if already_focused_input {
+                        println!("[Loop] Skipping redundant click on already-focused input '{}'", id);
+                        if action_count == 1 {
+                            return TaskOutcome {
+                                completed: true,
+                                summary: format!("Input '{id}' is already focused"),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                        continue;
                     }
                 }
             }
@@ -538,9 +764,45 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         replans,
                     };
                 }
+                if matches!(action.action, ActionType::MouseClick | ActionType::PressElement) {
+                    let target_desc = match &action.target {
+                        ActionTarget::ElementId { id } => id.clone(),
+                        _ => action
+                            .params
+                            .get("visual_target")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    };
+                    let sig = format!("{:?}:{}", action.action, target_desc);
+                    recent_click_sigs.push(sig);
+                    let n = recent_click_sigs.len();
+                    if n >= 4
+                        && recent_click_sigs[n - 1] == recent_click_sigs[n - 3]
+                        && recent_click_sigs[n - 2] == recent_click_sigs[n - 4]
+                        && recent_click_sigs[n - 1] != recent_click_sigs[n - 2]
+                    {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: "Stopped after detecting alternating toggle loop".into(),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                }
                 last_no_change_sig = action_sig;
+                let should_settle = matches!(
+                    action.action,
+                    ActionType::MouseClick
+                        | ActionType::PressElement
+                        | ActionType::OpenUrl
+                        | ActionType::PressShortcut
+                );
                 executed_actions.push(action);
                 last_error = effect;
+                if should_settle {
+                    let _ = exec.bridge().wait_for_screen_settle(220, 1200).await;
+                }
             }
         }
 

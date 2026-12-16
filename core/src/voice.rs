@@ -9,7 +9,7 @@ use crate::planner::{
 };
 use crate::router::{
     cached_list_apps, match_installed_app, normalize_asr_command_with_screen,
-    extract_safari_search_query, try_ax_dom_click_route, try_deterministic_route, Embedder, SemanticRouter,
+    extract_safari_search_query, try_ax_dom_click_route, try_deterministic_route, Embedder, FastIntent, SemanticRouter,
 };
 use crate::schema::{
     Action, ActionTarget, ActionType, ExpectedResult, NativeEvent, Precondition, VisionCapture,
@@ -21,8 +21,102 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 
+#[derive(Debug, Clone)]
+struct PendingClarification {
+    paused_step: String,
+    remaining_steps: Vec<String>,
+}
+
+static IN_VOICE_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_CLARIFICATION: std::sync::Mutex<Option<PendingClarification>> =
+    std::sync::Mutex::new(None);
+
+struct VoiceLoopGuard;
+impl Drop for VoiceLoopGuard {
+    fn drop(&mut self) {
+        IN_VOICE_LOOP.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut g) = PENDING_CLARIFICATION.lock() {
+            *g = None;
+        }
+    }
+}
+
+async fn prompt_text_clarification(question: &str) -> Option<String> {
+    use std::io::{self, Write};
+    println!("\n[Agent Question] {question}");
+    print!("> ");
+    let _ = io::stdout().flush();
+    let line = tokio::task::spawn_blocking(|| {
+        let mut buf = String::new();
+        match io::stdin().read_line(&mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(buf),
+        }
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() || is_voice_stop_phrase(&trimmed) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>(
+    pending: PendingClarification,
+    answer: &str,
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    router: Option<&SemanticRouter<E>>,
+    loop_cfg: LoopConfig,
+) {
+    let resumed_instruction = format!("{} (User answered: {})", pending.paused_step, answer.trim());
+    println!("[Voice] Resuming paused step: {resumed_instruction}");
+    exec.interrupts().reset_all();
+    let outcome = crate::loop_runner::run_task_loop_with_ocr(
+        exec,
+        planner,
+        &resumed_instruction,
+        loop_cfg.clone(),
+        None,
+    )
+    .await;
+    if !outcome.completed {
+        if let Some(q) = outcome
+            .summary
+            .strip_prefix("Clarification needed:")
+            .map(str::trim)
+        {
+            println!("\n[Agent Question] {q}");
+            println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
+            *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
+                paused_step: resumed_instruction,
+                remaining_steps: pending.remaining_steps,
+            });
+            return;
+        }
+        println!(
+            "[Voice] Outcome: completed={} steps={} replans={} summary={}",
+            outcome.completed, outcome.steps_taken, outcome.replans, outcome.summary
+        );
+        return;
+    }
+    println!(
+        "[Voice] Resumed step completed (steps={} summary={})",
+        outcome.steps_taken, outcome.summary
+    );
+    for rem in pending.remaining_steps {
+        execute_instruction(&rem, exec, planner, router, loop_cfg.clone(), None, None).await;
+        if PENDING_CLARIFICATION.lock().unwrap().is_some() {
+            return;
+        }
+    }
+}
+
 const SPECULATIVE_SCREENSHOT_AFTER_MS: u64 = 1_200;
-const SPECULATIVE_DRAFT_SETTLE_MS: u64 = 1_500;
+const SPECULATIVE_DRAFT_SETTLE_MS: u64 = 2_500;
 
 #[derive(Debug, Clone)]
 struct SpeculativeDraft {
@@ -189,11 +283,18 @@ impl SpeculativePlanner {
     ) {
         let norm = Self::normalize(partial_text);
         let word_count = norm.split_whitespace().count();
-        if duration_ms < 1500 || word_count < 3 {
+        if duration_ms < 900 || word_count < 2 {
             return;
         }
         let is_new_partial = norm != self.last_partial;
-        let should_start_plan = run_llm_speculation && is_new_partial && !self.speculation_started;
+        let in_flight_done = self
+            .in_flight
+            .as_ref()
+            .map(|h| h.is_finished())
+            .unwrap_or(true);
+        let should_start_plan = run_llm_speculation
+            && is_new_partial
+            && (!self.speculation_started || in_flight_done);
         let target_needs_visual = exec
             .cache()
             .current()
@@ -322,7 +423,13 @@ impl SpeculativePlanner {
             );
             return None;
         };
-        if guard.normalized_text == norm {
+        let extra_words = norm
+            .strip_prefix(&guard.normalized_text)
+            .map(|rest| rest.split_whitespace().count())
+            .unwrap_or(usize::MAX);
+        if guard.normalized_text == norm
+            || (extra_words <= 2 && !guard.plan_out.plan.actions.is_empty())
+        {
             println!("[Voice] Final transcript matched speculative draft.");
             Some(guard.plan_out)
         } else {
@@ -409,7 +516,9 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
     //    activate it before running field-write fast-path or planning.
     let mut focused_target_app = false;
     if let Ok(apps) = cached_list_apps(exec.bridge()).await {
-        if let Some(target_app) = match_installed_app(instruction, &apps) {
+        if let Some(target_app) = match_installed_app(instruction, &apps)
+            .filter(|app| instruction.to_lowercase().contains(&app.name.to_lowercase()))
+        {
             focused_target_app = true;
             let current_bundle = exec
                 .refresh_state(false)
@@ -825,6 +934,10 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                             route.intent,
                             route.action.action
                         );
+                        let opened_target = matches!(
+                            route.action.action,
+                            ActionType::OpenApp | ActionType::OpenUrl
+                        );
                         exec.interrupts().reset_all();
                         let res = exec.execute(route.action).await;
                         if !res.success || !res.verified {
@@ -836,22 +949,54 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                         }
                         prewarm_usable = false;
                         prewarmed_ocr = None;
-                        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                        if opened_target && idx + 1 < steps.len() {
+                            for _ in 0..8 {
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                let _ = exec.refresh_state(true).await;
+                                let still_loading = exec
+                                    .cache()
+                                    .current()
+                                    .map(|s| {
+                                        s.elements.iter().any(|e| {
+                                            e.title.as_deref() == Some("Stop loading this page")
+                                                || e.label.as_deref() == Some("Stop loading this page")
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if !still_loading {
+                                    break;
+                                }
+                            }
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                        }
                     } else {
                         let _ = exec.refresh_state(true).await;
                         if let Some(snap) = exec.cache().current().cloned() {
-                            if let Some(ax_route) = try_ax_dom_click_route(step_instruction, &snap) {
+                            let matched_route = if let Some(ax_route) =
+                                try_ax_dom_click_route(step_instruction, &snap)
+                            {
+                                Some(("AX/DOM Click", ax_route))
+                            } else if let Some(r) = router {
+                                r.match_ax_element_for_step(step_instruction, &snap.elements)
+                                    .await
+                                    .map(|emb_route| ("Embedding 0.6B AX/DOM", emb_route))
+                            } else {
+                                None
+                            };
+                            if let Some((tag, ax_route)) = matched_route {
                                 println!(
-                                    "[Splitter Step {}/{}] AX/DOM Click (conf={:.2}) -> {:?}",
+                                    "[Splitter Step {}/{}] {} (conf={:.2}) -> {:?}",
                                     idx + 1,
                                     steps.len(),
+                                    tag,
                                     ax_route.confidence,
                                     ax_route.action.action
                                 );
                                 exec.interrupts().reset_all();
                                 let res = exec.execute(ax_route.action).await;
                                 if !res.success || !res.verified {
-                                    eprintln!("[Splitter] AX/DOM click failed: {:?}", res.error);
+                                    eprintln!("[Splitter] {} failed: {:?}", tag, res.error);
                                     return;
                                 }
                                 prewarm_usable = false;
@@ -867,27 +1012,56 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                         );
                         let mut step_cfg = loop_cfg.clone();
                         step_cfg.force_visual = step.strategy == CommandStepStrategy::Visual;
-                        let step_capture = if prewarm_usable {
+                        let mut current_step = step_instruction.to_string();
+                        let mut step_capture = if prewarm_usable {
                             prewarmed_ocr.take()
                         } else {
                             None
                         };
-                        let outcome = crate::loop_runner::run_task_loop_with_ocr(
-                            exec,
-                            planner,
-                            step_instruction,
-                            step_cfg,
-                            step_capture,
-                        )
-                        .await;
-                        if !outcome.completed {
-                            eprintln!(
-                                "[Splitter] Step {}/{} did not complete: {}",
-                                idx + 1,
-                                steps.len(),
-                                outcome.summary
-                            );
-                            return;
+                        loop {
+                            let outcome = crate::loop_runner::run_task_loop_with_ocr(
+                                exec,
+                                planner,
+                                &current_step,
+                                step_cfg.clone(),
+                                step_capture.take(),
+                            )
+                            .await;
+                            if !outcome.completed {
+                                if let Some(q) = outcome
+                                    .summary
+                                    .strip_prefix("Clarification needed:")
+                                    .map(str::trim)
+                                {
+                                    if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
+                                        println!("\n[Agent Question] {q}");
+                                        println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
+                                        let remaining = steps[idx + 1..]
+                                            .iter()
+                                            .map(|s| s.instruction.clone())
+                                            .collect();
+                                        *PENDING_CLARIFICATION.lock().unwrap() =
+                                            Some(PendingClarification {
+                                                paused_step: current_step,
+                                                remaining_steps: remaining,
+                                            });
+                                        return;
+                                    } else if let Some(answer) = prompt_text_clarification(q).await {
+                                        current_step =
+                                            format!("{current_step} (User answered: {answer})");
+                                        exec.interrupts().reset_all();
+                                        continue;
+                                    }
+                                }
+                                eprintln!(
+                                    "[Splitter] Step {}/{} did not complete: {}",
+                                    idx + 1,
+                                    steps.len(),
+                                    outcome.summary
+                                );
+                                return;
+                            }
+                            break;
                         }
                         prewarm_usable = false;
                         prewarmed_ocr = None;
@@ -937,19 +1111,45 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         }
     }
 
-    exec.interrupts().reset_all();
-    let outcome = crate::loop_runner::run_task_loop_with_ocr(
-        exec,
-        planner,
-        instruction,
-        loop_cfg,
-        prewarmed_ocr,
-    )
-    .await;
-    println!(
-        "[Voice] Outcome: completed={} steps={} replans={} summary={}",
-        outcome.completed, outcome.steps_taken, outcome.replans, outcome.summary
-    );
+    let mut current_instruction = instruction.to_string();
+    let mut current_ocr = prewarmed_ocr;
+    loop {
+        exec.interrupts().reset_all();
+        let outcome = crate::loop_runner::run_task_loop_with_ocr(
+            exec,
+            planner,
+            &current_instruction,
+            loop_cfg.clone(),
+            current_ocr.take(),
+        )
+        .await;
+        if !outcome.completed {
+            if let Some(q) = outcome
+                .summary
+                .strip_prefix("Clarification needed:")
+                .map(str::trim)
+            {
+                if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
+                    println!("\n[Agent Question] {q}");
+                    println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
+                    *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
+                        paused_step: current_instruction,
+                        remaining_steps: Vec::new(),
+                    });
+                    return;
+                } else if let Some(answer) = prompt_text_clarification(q).await {
+                    current_instruction =
+                        format!("{current_instruction} (User answered: {answer})");
+                    continue;
+                }
+            }
+        }
+        println!(
+            "[Voice] Outcome: completed={} steps={} replans={} summary={}",
+            outcome.completed, outcome.steps_taken, outcome.replans, outcome.summary
+        );
+        break;
+    }
 }
 
 fn levenshtein_distance(a: &str, b: &str) -> usize {
@@ -1176,6 +1376,8 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
     loop_cfg: LoopConfig,
     mut event_rx: mpsc::Receiver<NativeEvent>,
 ) {
+    IN_VOICE_LOOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _voice_guard = VoiceLoopGuard;
     println!("[Phase 3] Starting Silero VAD + Parakeet TDT 0.6B v3 voice listener...");
     let mut normalizer_timing = TimingSpan::start(
         None,
@@ -1203,6 +1405,8 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
     }
 
     let mut speculative = SpeculativePlanner::new();
+    let mut prev_partial_norm = String::new();
+    let mut early_executed: Option<String> = None;
     let speculative_llm_enabled =
         speculative_planning_enabled(std::env::var("SPECULATIVE_LLM").ok().as_deref());
     println!(
@@ -1235,6 +1439,26 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
 
                     NativeEvent::VoicePartial { text, duration_ms } => {
                         println!("[Partial {}ms] {}", duration_ms, text);
+                        if PENDING_CLARIFICATION.lock().unwrap().is_some() {
+                            continue;
+                        }
+                        let partial_norm = SpeculativePlanner::normalize(&text);
+                        let stabilized = !partial_norm.is_empty() && partial_norm == prev_partial_norm;
+                        prev_partial_norm = partial_norm.clone();
+                        if early_executed.is_none()
+                            && ((stabilized && duration_ms >= 900) || duration_ms >= 1_300)
+                        {
+                            if let Some(route) = try_deterministic_route(&text, exec.bridge()).await {
+                                if matches!(route.intent, FastIntent::OpenTarget | FastIntent::OpenFolder) {
+                                    println!("[Voice][Early] Executing safe route during speech: {:?}", route.intent);
+                                    let res = exec.execute(route.action).await;
+                                    if res.success {
+                                        early_executed = Some(partial_norm);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         speculative
                             .on_partial(
                                 &text,
@@ -1247,10 +1471,53 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                     }
                     NativeEvent::VoiceFinal { text, duration_ms } => {
                         println!("[Final {}ms] {}", duration_ms, text);
+                        prev_partial_norm.clear();
+                        if let Some(pending) = PENDING_CLARIFICATION.lock().unwrap().take() {
+                            if text.trim().is_empty() {
+                                *PENDING_CLARIFICATION.lock().unwrap() = Some(pending);
+                                continue;
+                            }
+                            early_executed = None;
+                            let _ = speculative.take_matching_or_cancel(&text).await;
+                            if is_voice_stop_phrase(&text) {
+                                println!("[Voice] Clarification cancelled.");
+                                continue;
+                            }
+                            resume_clarified_voice_task(
+                                pending,
+                                &text,
+                                exec,
+                                planner.as_ref(),
+                                router,
+                                loop_cfg.clone(),
+                            )
+                            .await;
+                            continue;
+                        }
                         if is_filler_utterance(&text) {
                             println!("[Voice] Ignoring short/filler transcript: {:?}", text);
+                            early_executed = None;
                             let _ = speculative.take_matching_or_cancel(&text).await;
                             continue;
+                        }
+                        let mut text = text;
+                        if let Some(early_norm) = early_executed.take() {
+                            let final_norm = SpeculativePlanner::normalize(&text);
+                            if final_norm == early_norm {
+                                println!("[Voice][Early] Final transcript already executed during speech.");
+                                let _ = speculative.take_matching_or_cancel(&text).await;
+                                continue;
+                            } else if let Some(rest) = final_norm.strip_prefix(&early_norm) {
+                                let tail = rest
+                                    .trim()
+                                    .trim_start_matches("and ")
+                                    .trim_start_matches("then ")
+                                    .trim();
+                                if !tail.is_empty() {
+                                    println!("[Voice][Early] Continuing with remaining tail: {:?}", tail);
+                                    text = tail.to_string();
+                                }
+                            }
                         }
                         let mut dispatch_timing = TimingSpan::start(
                             None,

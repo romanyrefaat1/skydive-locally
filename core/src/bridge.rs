@@ -1,6 +1,7 @@
 use crate::interrupt::InterruptController;
 use crate::schema::{
-    Action, AppEntry, IpcMessage, IpcRequest, MenuItemEntry, NativeEvent, UiSnapshot, VisionCapture,
+    Action, AppEntry, IpcMessage, IpcRequest, MenuItemEntry, NativeEvent, ScreenSettleStatus,
+    UiSnapshot, VisionCapture,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -93,6 +94,20 @@ pub trait NativeBridge: Send + Sync {
             tokio::time::timeout(timeout, self.capture_ocr_with_image(include_image))
                 .await
                 .map_err(|_| BridgeError::Timeout(timeout.as_millis() as u64))?
+        })
+    }
+    fn wait_for_screen_settle(
+        &self,
+        _quiet_ms: u64,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<ScreenSettleStatus, BridgeError>> {
+        Box::pin(async {
+            Ok(ScreenSettleStatus {
+                settled: true,
+                last_diff: 0.0,
+                quiet_for_ms: 0,
+                elapsed_ms: 0,
+            })
         })
     }
 }
@@ -401,6 +416,30 @@ impl NativeBridge for UdsNativeBridge {
                 )
                 .await?
                 .ok_or_else(|| BridgeError::Remote("Missing OCR payload".into()))?;
+            Ok(serde_json::from_value(val)?)
+        })
+    }
+
+    fn wait_for_screen_settle(
+        &self,
+        quiet_ms: u64,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<ScreenSettleStatus, BridgeError>> {
+        Box::pin(async move {
+            let id = self.alloc_id();
+            let timeout = Duration::from_millis(timeout_ms.saturating_add(500));
+            let val = self
+                .send_request_with_timeout(
+                    id.clone(),
+                    IpcRequest::WaitForScreenSettle {
+                        id,
+                        quiet_ms,
+                        timeout_ms,
+                    },
+                    timeout,
+                )
+                .await?
+                .ok_or_else(|| BridgeError::Remote("Missing screen settle payload".into()))?;
             Ok(serde_json::from_value(val)?)
         })
     }

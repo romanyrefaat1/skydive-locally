@@ -344,6 +344,17 @@ impl<E: Embedder> SemanticRouter<E> {
                         | "save"
                         | "delete"
                         | "find"
+                        | "fill"
+                        | "complete"
+                        | "submit"
+                        | "sign"
+                        | "summarize"
+                        | "rewrite"
+                        | "edit"
+                        | "remove"
+                        | "clear"
+                        | "reply"
+                        | "answer"
                 )
             });
             if has_second_verb {
@@ -816,6 +827,42 @@ impl<E: Embedder> SemanticRouter<E> {
         }
     }
 
+    pub async fn match_ax_element_for_step(
+        &self,
+        instruction: &str,
+        elements: &[UiElement],
+    ) -> Option<RouteMatch> {
+        let lower = instruction.trim().to_lowercase();
+        let first = lower.split_whitespace().next().unwrap_or("");
+        if matches!(
+            first,
+            "type" | "write" | "enter" | "open" | "launch" | "visit" | "scroll"
+                | "minimize" | "maximize" | "close" | "quit" | "draw" | "drag"
+        ) {
+            return None;
+        }
+        let q = clean_click_query(instruction);
+        let query_text = if q.is_empty() {
+            instruction.trim().to_string()
+        } else {
+            q
+        };
+        if query_text.is_empty() {
+            return None;
+        }
+        let vecs = self.embedder.embed(&[query_text]).await.ok()?;
+        let qvec = vecs.first()?;
+        let (el, sim) = self.match_ax_element(instruction, qvec, elements).await?;
+        if sim < 0.68 {
+            return None;
+        }
+        Some(RouteMatch {
+            intent: FastIntent::ClickElement,
+            action: element_click_action("fast_embed_ax_click", &el),
+            confidence: sim,
+        })
+    }
+
     async fn match_ax_element(
         &self,
         instruction: &str,
@@ -923,7 +970,7 @@ impl<E: Embedder> SemanticRouter<E> {
                 if wants_compose
                     && matches!(
                         el.role.as_str(),
-                        "AXButton" | "DOM:button" | "AXTextField" | "AXTextArea" | "DOM:input"
+                        "AXButton" | "DOM:button" | "DOM:menuitem" | "DOM:tab" | "DOM:select" | "DOM:combobox" | "DOM:option" | "AXTextField" | "AXTextArea" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox"
                     )
                 {
                     sim += 0.04;
@@ -1252,6 +1299,59 @@ fn famous_website_url(name: &str) -> Option<&'static str> {
     }
 }
 
+pub fn extract_explicit_url(instruction: &str) -> Option<String> {
+    let normalized = instruction.replace(" dot ", ".").replace(" Dot ", ".");
+    for word in normalized.split_whitespace() {
+        let clean =
+            word.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != ':' && c != '/');
+        if clean.starts_with("http://") || clean.starts_with("https://") {
+            return Some(clean.to_string());
+        }
+        if clean.contains('.') && !clean.starts_with('.') && !clean.ends_with('.') {
+            return Some(format!("https://{clean}"));
+        }
+    }
+    None
+}
+
+pub fn extract_spotlight_query(instruction: &str) -> Option<String> {
+    let lower = instruction.trim().to_lowercase();
+    let padded = format!(" {lower} ");
+    if [" and ", " then ", " after ", " before ", " in ", " on ", " for ", " from ", " inside ", " of ", " the "]
+        .iter()
+        .any(|sep| padded.contains(sep))
+    {
+        return None;
+    }
+    let nouns: Vec<String> = instruction
+        .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-')
+        .map(|t| t.trim_matches('.'))
+        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            !matches!(
+                t.to_lowercase().as_str(),
+                "open"
+                    | "launch"
+                    | "start"
+                    | "switch"
+                    | "to"
+                    | "the"
+                    | "app"
+                    | "application"
+                    | "website"
+                    | "site"
+                    | "please"
+            )
+        })
+        .map(|s| s.to_string())
+        .collect();
+    if nouns.is_empty() || nouns.len() > 3 {
+        None
+    } else {
+        Some(nouns.join(" "))
+    }
+}
+
 pub fn extract_web_url(instruction: &str) -> Option<String> {
     let normalized = instruction.replace(" dot ", ".").replace(" Dot ", ".");
     for word in normalized.split_whitespace() {
@@ -1455,7 +1555,16 @@ pub fn try_ax_dom_click_route(
         )
     });
     if !has_click_verb {
-        return None;
+        let first_word = words.first().map(|s| s.as_str()).unwrap_or("");
+        let is_non_click_verb = matches!(
+            first_word,
+            "open" | "launch" | "visit" | "go" | "type" | "write" | "enter" | "scroll"
+                | "search" | "find" | "close" | "quit" | "minimize" | "maximize"
+                | "draw" | "drag" | "copy" | "paste" | "undo" | "save" | "reply" | "ask"
+        );
+        if is_non_click_verb || words.len() > 6 {
+            return None;
+        }
     }
 
     let target_words: Vec<String> = words
@@ -1505,8 +1614,10 @@ pub fn try_ax_dom_click_route(
             .collect();
         let el_phrase = el_words.join(" ");
 
-        let exact_phrase = target_phrase.len() >= 4
-            && (el_phrase.contains(&target_phrase) || target_phrase.contains(&el_phrase));
+        let exact_eq = el_phrase == target_phrase;
+        let exact_phrase = exact_eq
+            || (target_phrase.len() >= 4
+                && (el_phrase.contains(&target_phrase) || target_phrase.contains(&el_phrase)));
         let matched = target_words
             .iter()
             .filter(|tw| el_words.iter().any(|ew| ew == *tw))
@@ -1523,26 +1634,30 @@ pub fn try_ax_dom_click_route(
 
         let ratio = matched as f32 / target_words.len() as f32;
         let role_bonus = if el.id.starts_with("dom_") {
-            0.08
+            0.04
         } else if matches!(
             el.role.as_str(),
             "AXButton" | "AXLink" | "AXTextField" | "AXTextArea" | "AXRadioButton" | "AXMenuItem"
         ) {
-            0.05
+            0.03
         } else {
             0.0
         };
-        let score = if exact_phrase {
-            0.93 + role_bonus
+        let score = if exact_eq {
+            0.96 + role_bonus
+        } else if exact_phrase {
+            let len_fit = (target_words.len() as f32 / el_words.len().max(1) as f32).min(1.0);
+            0.88 + 0.05 * len_fit + role_bonus
         } else {
-            0.60 + 0.30 * ratio + role_bonus
+            0.60 + 0.28 * ratio + role_bonus
         };
         scored.push((score.min(0.99), el, el_phrase));
     }
 
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let (best_score, best_el, best_phrase) = scored.first()?.clone();
-    if best_score < 0.85 {
+    let min_score = if has_click_verb { 0.85 } else { 0.90 };
+    if best_score < min_score {
         return None;
     }
     // Only reject for ambiguity if a *different* element (not the AX/DOM twin) has a near-tie score
@@ -1588,6 +1703,16 @@ pub async fn try_deterministic_route<B: NativeBridge>(
                     | "enter"
                     | "return"
                     | "submit"
+                    | "fill"
+                    | "complete"
+                    | "sign"
+                    | "summarize"
+                    | "rewrite"
+                    | "edit"
+                    | "remove"
+                    | "clear"
+                    | "reply"
+                    | "answer"
             )
         });
         if has_second_verb {
@@ -1618,28 +1743,26 @@ pub async fn try_deterministic_route<B: NativeBridge>(
         });
     }
 
-    // 0. Explicit URL / domain open (e.g. "open example.com", "visit github.com")
+    // 0. Explicit URL / domain open (only when instruction literally contains a domain or http(s)://)
     if words.len() <= 5
         && words
             .iter()
             .any(|w| matches!(*w, "open" | "visit" | "go" | "launch" | "pull"))
     {
-        if let Some(url) = extract_web_url(instruction) {
-            if url.contains('.') {
-                return Some(RouteMatch {
-                    intent: FastIntent::OpenTarget,
-                    action: simple_action(
-                        "fast_open_url",
-                        ActionType::OpenUrl,
-                        [("url", url.as_str())],
-                    ),
-                    confidence: 0.97,
-                });
-            }
+        if let Some(url) = extract_explicit_url(instruction) {
+            return Some(RouteMatch {
+                intent: FastIntent::OpenTarget,
+                action: simple_action(
+                    "fast_open_url",
+                    ActionType::OpenUrl,
+                    [("url", url.as_str())],
+                ),
+                confidence: 0.97,
+            });
         }
     }
 
-    // 1. Pure app open/launch/switch
+    // 1. App open/launch/switch: check installed apps first, otherwise use Spotlight
     if words.len() <= 5
         && words
             .iter()
@@ -1651,6 +1774,19 @@ pub async fn try_deterministic_route<B: NativeBridge>(
             )
         })
     {
+        if words.len() <= 4 {
+            if let Some(folder) = detect_folder(instruction) {
+                return Some(RouteMatch {
+                    intent: FastIntent::OpenFolder,
+                    action: simple_action(
+                        "fast_open_folder",
+                        ActionType::OpenFolder,
+                        [("folder", folder)],
+                    ),
+                    confidence: 0.96,
+                });
+            }
+        }
         if let Ok(apps) = bridge.list_apps().await {
             if let Some(app) = match_installed_app(instruction, &apps) {
                 return Some(RouteMatch {
@@ -1671,6 +1807,17 @@ pub async fn try_deterministic_route<B: NativeBridge>(
                     confidence: 0.96,
                 });
             }
+        }
+        if let Some(query) = extract_spotlight_query(instruction) {
+            return Some(RouteMatch {
+                intent: FastIntent::OpenTarget,
+                action: simple_action(
+                    "fast_open_spotlight",
+                    ActionType::OpenSpotlight,
+                    [("query", query.as_str())],
+                ),
+                confidence: 0.94,
+            });
         }
     }
 
@@ -1707,7 +1854,7 @@ pub async fn try_deterministic_route<B: NativeBridge>(
                 .iter()
                 .find(|e| {
                     e.focused
-                        && matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "DOM:input" | "DOM:textarea")
+                        && matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox")
                 })
         };
         if target.is_none() {
@@ -1753,7 +1900,7 @@ pub async fn try_deterministic_route<B: NativeBridge>(
     }
 
     // 3. Common shortcuts & scroll
-    if (lower.contains("new tab") || lower.contains("open tab") || lower.contains("create tab"))
+    if (lower.contains("new tab") || lower.contains("open a new tab") || lower.contains("open new tab") || lower.contains("create tab"))
         && !lower.contains("close")
     {
         return Some(RouteMatch {

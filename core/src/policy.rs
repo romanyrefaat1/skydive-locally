@@ -73,9 +73,10 @@ impl PolicyEngine {
 
     pub fn classify(action_type: ActionType) -> RiskTier {
         match action_type {
-            ActionType::ObserveUi | ActionType::ReadElement => RiskTier::ReadOnly,
+            ActionType::ObserveUi | ActionType::ReadElement | ActionType::Reply | ActionType::AskUser => RiskTier::ReadOnly,
             ActionType::OpenApp
             | ActionType::OpenUrl
+            | ActionType::OpenSpotlight
             | ActionType::OpenFolder
             | ActionType::WindowControl
             | ActionType::MediaControl

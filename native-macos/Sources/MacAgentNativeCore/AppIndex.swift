@@ -43,6 +43,33 @@ public final class AppIndex {
             }
         }
 
+        // Also query Spotlight (mdfind) to catch nested apps, PWAs, Setapp, and Homebrew Casks.
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+        proc.arguments = ["kMDItemContentType == 'com.apple.application-bundle'"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        if (try? proc.run()) != nil {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            if let output = String(data: data, encoding: .utf8) {
+                for rawPath in output.split(separator: "\n") {
+                    let fullPath = String(rawPath).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard fullPath.hasSuffix(".app"),
+                          !fullPath.contains("/Trash/"),
+                          !fullPath.contains("/.Trash/") else { continue }
+                    if let bundle = Bundle(path: fullPath),
+                       let bundleId = bundle.bundleIdentifier,
+                       !seenBundles.contains(bundleId) {
+                        seenBundles.insert(bundleId)
+                        let displayName = ((fullPath as NSString).lastPathComponent as NSString).deletingPathExtension
+                        found.append(AppEntry(name: displayName, bundle_id: bundleId, path: fullPath))
+                    }
+                }
+            }
+        }
+
         lock.lock()
         entries = found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         lock.unlock()

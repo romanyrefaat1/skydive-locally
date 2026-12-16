@@ -152,6 +152,8 @@ public struct IpcRequestDTO: Codable {
     public let audio_path: String?
     public let include_image: Bool?
     public let request_id: String?
+    public let quiet_ms: UInt64?
+    public let timeout_ms: UInt64?
 }
 
 public enum StableId {

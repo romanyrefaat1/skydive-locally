@@ -69,6 +69,144 @@ fn log_llm_error(task: &str, model: &str, error: impl std::fmt::Display) {
 pub trait LlmClient: Send + Sync {
     fn model_name(&self) -> &str;
     fn complete(&self, req: LlmRequest) -> BoxFuture<'_, Result<LlmResponse, LlmError>>;
+    fn complete_streaming(
+        &self,
+        req: LlmRequest,
+        action_tx: tokio::sync::mpsc::UnboundedSender<crate::schema::Action>,
+    ) -> BoxFuture<'_, Result<LlmResponse, LlmError>> {
+        Box::pin(async move {
+            let resp = self.complete(req).await?;
+            let mut extractor = StreamingActionExtractor::new();
+            for action in extractor.push(&resp.raw_text) {
+                let _ = action_tx.send(action);
+            }
+            Ok(resp)
+        })
+    }
+}
+
+/// Incrementally extracts completed JSON objects from `"actions":[{...}, ...]`
+/// as SSE tokens arrive so the runner can execute action[0] while action[1] is still decoding.
+pub struct StreamingActionExtractor {
+    buf: String,
+    in_actions_array: bool,
+    finished_array: bool,
+    scan_pos: usize,
+    in_string: bool,
+    escaped: bool,
+    depth: usize,
+    obj_start: Option<usize>,
+}
+
+impl StreamingActionExtractor {
+    pub fn new() -> Self {
+        Self {
+            buf: String::new(),
+            in_actions_array: false,
+            finished_array: false,
+            scan_pos: 0,
+            in_string: false,
+            escaped: false,
+            depth: 0,
+            obj_start: None,
+        }
+    }
+
+    pub fn push(&mut self, delta: &str) -> Vec<crate::schema::Action> {
+        let mut out = Vec::new();
+        if self.finished_array || delta.is_empty() {
+            return out;
+        }
+        self.buf.push_str(delta);
+
+        let trimmed_start = self.buf.trim_start();
+        if !self.in_actions_array && !trimmed_start.starts_with('{') && !trimmed_start.starts_with("```") {
+            while let Some(nl_rel) = self.buf[self.scan_pos..].find('\n') {
+                let abs_nl = self.scan_pos + nl_rel;
+                let line = self.buf[self.scan_pos..abs_nl].trim();
+                self.scan_pos = abs_nl + 1;
+                if line.is_empty() {
+                    continue;
+                }
+                if line.eq_ignore_ascii_case("done") || line.to_lowercase().starts_with("done ") {
+                    self.finished_array = true;
+                    break;
+                }
+                if let Some(plan) = crate::planner::parse_line_dsl_plan(line) {
+                    out.extend(plan.actions);
+                }
+            }
+            return out;
+        }
+
+        if !self.in_actions_array {
+            if let Some(key_idx) = self.buf.find("\"actions\"") {
+                let rest = &self.buf[key_idx + 9..];
+                if let Some(colon_rel) = rest.find(':') {
+                    let after_colon = &rest[colon_rel + 1..];
+                    for (rel_idx, ch) in after_colon.char_indices() {
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        if ch == '[' {
+                            self.in_actions_array = true;
+                            self.scan_pos = key_idx + 9 + colon_rel + 1 + rel_idx + 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !self.in_actions_array {
+                return out;
+            }
+        }
+
+        let mut next_pos = self.scan_pos;
+        let tail = &self.buf[self.scan_pos..];
+        for (rel_idx, ch) in tail.char_indices() {
+            let abs_idx = self.scan_pos + rel_idx;
+            next_pos = abs_idx + ch.len_utf8();
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == '"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => self.in_string = true,
+                '{' => {
+                    if self.depth == 0 {
+                        self.obj_start = Some(abs_idx);
+                    }
+                    self.depth += 1;
+                }
+                '}' => {
+                    if self.depth > 0 {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            if let Some(start) = self.obj_start.take() {
+                                let slice = &self.buf[start..=abs_idx];
+                                if let Ok(action) = serde_json::from_str::<crate::schema::Action>(slice) {
+                                    out.push(action);
+                                }
+                            }
+                        }
+                    }
+                }
+                ']' if self.depth == 0 => {
+                    self.finished_array = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        self.scan_pos = next_pos;
+        out
+    }
 }
 
 /// Ollama `/api/chat` client with `think: false` for fast, low-latency routine planning
@@ -232,6 +370,24 @@ impl LlmClient for OpenAiCompatClient {
     }
 
     fn complete(&self, req: LlmRequest) -> BoxFuture<'_, Result<LlmResponse, LlmError>> {
+        self.complete_inner(req, None)
+    }
+
+    fn complete_streaming(
+        &self,
+        req: LlmRequest,
+        action_tx: tokio::sync::mpsc::UnboundedSender<crate::schema::Action>,
+    ) -> BoxFuture<'_, Result<LlmResponse, LlmError>> {
+        self.complete_inner(req, Some(action_tx))
+    }
+}
+
+impl OpenAiCompatClient {
+    fn complete_inner(
+        &self,
+        req: LlmRequest,
+        action_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::schema::Action>>,
+    ) -> BoxFuture<'_, Result<LlmResponse, LlmError>> {
         Box::pin(async move {
             let _timing = TimingSpan::start(
                 None,
@@ -272,9 +428,9 @@ impl LlmClient for OpenAiCompatClient {
                 "messages": messages,
                 "temperature": req.temperature,
                 "max_tokens": max_tokens,
+                "repetition_penalty": 1.15,
                 "stream": true,
-                "chat_template_kwargs": { "enable_thinking": false },
-                "response_format": { "type": "json_object" }
+                "chat_template_kwargs": { "enable_thinking": false }
             });
 
             let url = format!("{}/v1/chat/completions", self.base_url);
@@ -295,6 +451,9 @@ impl LlmClient for OpenAiCompatClient {
             }
 
             let mut raw_text = String::new();
+            let mut raw_reasoning = String::new();
+            let mut raw_sse_log: Vec<String> = Vec::new();
+            let mut extractor = action_tx.as_ref().map(|_| StreamingActionExtractor::new());
             let mut line_buf: Vec<u8> = Vec::new();
             let mut done = false;
 
@@ -314,6 +473,9 @@ impl LlmClient for OpenAiCompatClient {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    if raw_sse_log.len() < 40 {
+                        raw_sse_log.push(trimmed.to_string());
+                    }
                     let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
                         continue;
                     };
@@ -327,6 +489,15 @@ impl LlmClient for OpenAiCompatClient {
                             log_llm_error("planner", &self.model, &msg);
                             return Err(LlmError::Provider(msg));
                         }
+                        if let Some(r_delta) = val
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("delta"))
+                            .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+                            .and_then(|c| c.as_str())
+                        {
+                            raw_reasoning.push_str(r_delta);
+                        }
                         if let Some(delta) = val
                             .get("choices")
                             .and_then(|c| c.get(0))
@@ -335,6 +506,11 @@ impl LlmClient for OpenAiCompatClient {
                             .and_then(|c| c.as_str())
                         {
                             raw_text.push_str(delta);
+                            if let (Some(ext), Some(tx)) = (extractor.as_mut(), action_tx.as_ref()) {
+                                for action in ext.push(delta) {
+                                    let _ = tx.send(action);
+                                }
+                            }
                         }
                     }
                 }
@@ -353,6 +529,11 @@ impl LlmClient for OpenAiCompatClient {
                                 .and_then(|c| c.as_str())
                             {
                                 raw_text.push_str(delta);
+                                if let (Some(ext), Some(tx)) = (extractor.as_mut(), action_tx.as_ref()) {
+                                    for action in ext.push(delta) {
+                                        let _ = tx.send(action);
+                                    }
+                                }
                             }
                         }
                     }
@@ -361,7 +542,15 @@ impl LlmClient for OpenAiCompatClient {
 
             let inference_ms = start.elapsed().as_millis() as u64;
             if raw_text.is_empty() {
-                return Err(LlmError::InvalidJson(
+                eprintln!(
+                    "[LLM][planner] Empty content after {}ms (model={}). reasoning={:?}\nRaw SSE chunks ({}):\n{}",
+                    inference_ms,
+                    self.model,
+                    raw_reasoning,
+                    raw_sse_log.len(),
+                    raw_sse_log.join("\n")
+                );
+                return Err(LlmError::Provider(
                     "Empty streaming response from model".into(),
                 ));
             }
@@ -1117,7 +1306,125 @@ impl CommandSplitter {
             .map(|steps| steps.into_iter().map(|step| step.instruction).collect())
     }
 
+    pub fn deterministic_split_clauses(instruction: &str) -> Option<Vec<CommandStep>> {
+        let lower = instruction.to_lowercase();
+        if lower.contains('"') || lower.contains('\'') {
+            return None;
+        }
+        let normalized = instruction
+            .replace(" and then ", " | ")
+            .replace(" then ", " | ")
+            .replace(" and ", " | ");
+        let parts: Vec<&str> = normalized
+            .split(" | ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() < 2 || parts.len() > 5 {
+            return None;
+        }
+        let action_verbs = [
+            "open", "launch", "go", "visit", "click", "press", "tap", "create",
+            "type", "write", "enter", "scroll", "select", "search", "close",
+            "minimize", "maximize", "draw", "drag", "fill", "complete", "submit",
+            "sign", "summarize", "rewrite", "edit", "delete", "remove", "clear",
+        ];
+        let all_clauses_start_with_verb = parts.iter().all(|part| {
+            part.split_whitespace()
+                .next()
+                .map(|w| action_verbs.contains(&w.to_lowercase().as_str()))
+                .unwrap_or(false)
+        });
+        if !all_clauses_start_with_verb {
+            return None;
+        }
+        let steps = parts
+            .into_iter()
+            .map(|part| {
+                let first = part
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_lowercase();
+                let strategy = if matches!(first.as_str(), "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize") {
+                    CommandStepStrategy::Function
+                } else {
+                    CommandStepStrategy::Planner
+                };
+                CommandStep {
+                    instruction: part.to_string(),
+                    strategy,
+                }
+            })
+            .collect();
+        Some(steps)
+    }
+
+    pub fn parse_split_plan_lines(raw: &str) -> Option<Vec<CommandStep>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("SINGLE") {
+            return None;
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with("```") {
+            return Self::parse_split_plan_json(trimmed);
+        }
+        let mut steps = Vec::new();
+        for line in trimmed.lines() {
+            let mut s = line.trim();
+            if s.is_empty() {
+                continue;
+            }
+            // Strip optional list prefixes like "1. ", "1) ", "- ", "* "
+            if let Some(rest) = s
+                .strip_prefix("- ")
+                .or_else(|| s.strip_prefix("* "))
+            {
+                s = rest.trim();
+            } else if s.len() >= 3
+                && s.as_bytes()[0].is_ascii_digit()
+                && (s.as_bytes()[1] == b'.' || s.as_bytes()[1] == b')')
+            {
+                s = s[2..].trim();
+            }
+            s = s.trim_matches('`').trim();
+            if s.is_empty() || s.eq_ignore_ascii_case("SINGLE") {
+                continue;
+            }
+            let first = s
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_lowercase();
+            let strategy = if matches!(
+                first.as_str(),
+                "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize"
+            ) {
+                CommandStepStrategy::Function
+            } else if matches!(first.as_str(), "draw" | "drag") {
+                CommandStepStrategy::Visual
+            } else {
+                CommandStepStrategy::Planner
+            };
+            steps.push(CommandStep {
+                instruction: s.to_string(),
+                strategy,
+            });
+            if steps.len() >= 5 {
+                break;
+            }
+        }
+        if steps.len() >= 2 {
+            Some(steps)
+        } else {
+            None
+        }
+    }
+
     pub async fn split_plan(&self, instruction: &str) -> Option<Vec<CommandStep>> {
+        if let Some(steps) = Self::deterministic_split_clauses(instruction) {
+            println!("[Splitter] Deterministic clause split into {} steps", steps.len());
+            return Some(steps);
+        }
         let _timing = TimingSpan::start(
             None,
             "llm.command_splitting",
@@ -1129,7 +1436,7 @@ impl CommandSplitter {
             "messages": [
                 {
                     "role": "system",
-                    "content": "Decompose a multi-step macOS task into 2-5 ordered, atomic steps. For each step choose strategy: function for an existing direct action (open app/URL, supported shortcut/scroll, focused typing, or exact-label AX action); planner for an ordinary UI action that needs AX/text planning; visual only when locating the target needs screenshot/spatial/icon reasoning. Preserve order and user intent. Do not invent coordinates, element IDs, or URLs. A navigation step must come before interacting with its destination. If the task is already one atomic step or cannot be safely decomposed, return {\"can_split\": false, \"steps\": []}. Output ONLY JSON: {\"can_split\":true,\"steps\":[{\"instruction\":\"...\",\"strategy\":\"function|planner|visual\"},...]}"
+                    "content": "Split a multi-step macOS command into 2 to 5 short atomic steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nKeep exact text to type verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE"
                 },
                 {
                     "role": "user",
@@ -1137,9 +1444,9 @@ impl CommandSplitter {
                 }
             ],
             "temperature": 0.0,
-            "max_tokens": 192,
-            "chat_template_kwargs": { "enable_thinking": false },
-            "response_format": { "type": "json_object" }
+            "max_tokens": 128,
+            "repetition_penalty": 1.15,
+            "chat_template_kwargs": { "enable_thinking": false }
         });
         let mut req = self
             .http
@@ -1183,6 +1490,6 @@ impl CommandSplitter {
             content,
             start.elapsed().as_millis() as u64,
         );
-        Self::parse_split_plan_json(content)
+        Self::parse_split_plan_lines(content)
     }
 }

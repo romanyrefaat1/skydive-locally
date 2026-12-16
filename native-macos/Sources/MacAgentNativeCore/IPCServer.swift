@@ -9,6 +9,7 @@ public final class IPCServer {
     private let appIndex: AppIndex
     private let voiceListener: VoiceListener?
     private let visionFallback = VisionFallback()
+    private let screenDiffMonitor = ScreenDiffMonitor()
     private let captureGate = CaptureSerialGate()
     private let captureTaskLock = NSLock()
     private var captureTasks: [String: Task<Void, Never>] = [:]
@@ -190,6 +191,17 @@ public final class IPCServer {
         case "stop_voice":
             voiceListener?.stopListening()
             sendResponse(fd: fd, id: req.id, ok: true, payload: ["listening": false], error: nil)
+
+        case "wait_for_screen_settle":
+            let quietMs = req.quiet_ms ?? 220
+            let timeoutMs = req.timeout_ms ?? 1200
+            Task {
+                let status = await self.screenDiffMonitor.waitForSettle(
+                    quietMs: quietMs,
+                    timeoutMs: timeoutMs
+                )
+                self.sendEncodableResponse(fd: fd, id: req.id, value: status)
+            }
 
         case "capture_ocr":
             let includeImage = req.include_image ?? false

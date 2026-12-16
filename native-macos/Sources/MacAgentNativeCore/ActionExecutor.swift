@@ -118,6 +118,43 @@ public final class NativeActionExecutor {
             }
             return normalized
 
+        case "open_spotlight":
+            let query = action.params?["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !query.isEmpty else {
+                throw NativeActionError.invalidParams("Missing params.query for open_spotlight")
+            }
+            var comps = URLComponents(string: "https://www.google.com/search")!
+            comps.queryItems = [URLQueryItem(name: "q", value: query)]
+            guard let searchUrl = comps.url else {
+                throw NativeActionError.invalidParams("Invalid search query '\(query)'")
+            }
+            let safariBundle = "com.apple.Safari"
+            if let safariUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: safariBundle) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                let sem = DispatchSemaphore(value: 0)
+                NSWorkspace.shared.open([searchUrl], withApplicationAt: safariUrl, configuration: config) { _, _ in
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 5.0)
+                let js = #"(function(){var h=document.querySelector('#search a h3, #rso a h3');var a=h?h.closest('a'):null;if(a&&a.href){window.location.href=a.href;return a.href;}return '';})()"#
+                let escapedJs = js.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                let appleScript = "tell application \"Safari\" to do JavaScript \"\(escapedJs)\" in current tab of front window"
+                for _ in 0..<18 {
+                    usleep(200_000)
+                    if let script = NSAppleScript(source: appleScript) {
+                        var err: NSDictionary?
+                        let res = script.executeAndReturnError(&err)
+                        if err == nil, let href = res.stringValue, !href.isEmpty {
+                            return href
+                        }
+                    }
+                }
+            } else {
+                NSWorkspace.shared.open(searchUrl)
+            }
+            return searchUrl.absoluteString
+
         case "open_folder":
             let folder = (action.params?["folder"]?.stringValue ?? "downloads").lowercased()
             let dir: FileManager.SearchPathDirectory? = switch folder {
@@ -180,40 +217,102 @@ public final class NativeActionExecutor {
             return nil
 
         case "press_element":
-            guard let id = action.target.id, let el = observer.element(for: id) else {
-                throw NativeActionError.targetNotFound(action.target.id ?? "")
+            guard let id = action.target.id else {
+                throw NativeActionError.targetNotFound("")
             }
-            let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
-            guard err == .success else { throw NativeActionError.axFailed(err) }
-            return nil
+            if let el = observer.element(for: id) {
+                let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
+                guard err == .success else { throw NativeActionError.axFailed(err) }
+                return nil
+            } else if let dto = observer.elementDTO(for: id), let b = dto.bounds, b.width > 1, b.height > 1 {
+                let cx = b.x + b.width / 2.0
+                let cy = b.y + b.height / 2.0
+                let speed = resolvedMouseSpeed(action.params?["speed"]?.numberValue)
+                try postMouseClick(x: cx, y: cy, rightButton: false, clicks: 1, speed: speed)
+                return nil
+            } else {
+                throw NativeActionError.targetNotFound(id)
+            }
 
         case "type_text":
             let text = action.params?["text"]?.stringValue ?? ""
-            if let id = action.target.id, !id.isEmpty, let el = observer.element(for: id) {
+            let mode = action.params?["mode"]?.stringValue ?? "append"
+            var resolvedEl: AXUIElement? = nil
+            if let id = action.target.id, !id.isEmpty, observer.element(for: id) == nil,
+               let dto = observer.elementDTO(for: id), let b = dto.bounds, b.width > 1, b.height > 1 {
+                let speed = resolvedMouseSpeed(action.params?["speed"]?.numberValue)
+                try postMouseClick(x: b.x + b.width / 2.0, y: b.y + b.height / 2.0, rightButton: false, clicks: 1, speed: speed)
+                usleep(40_000)
+            } else if let id = action.target.id, !id.isEmpty, let el = observer.element(for: id) {
+                resolvedEl = el
                 _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                var settable: DarwinBoolean = false
-                let isSettable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
-                let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-                if isSettable && bundleId.hasPrefix("com.apple.") {
-                    if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
-                        return text
+                if mode == "append" {
+                    var settable: DarwinBoolean = false
+                    let isSettable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+                    let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                    if isSettable && bundleId.hasPrefix("com.apple.") {
+                        if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                            return text
+                        }
                     }
                 }
                 if let center = elementCenter(el) {
                     try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
                     usleep(40_000)
                 }
+            } else if let focusedEl = findFocusedOrBestInputElement() {
+                resolvedEl = focusedEl
+                _ = AXUIElementSetAttributeValue(focusedEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if mode == "append", let center = elementCenter(focusedEl) {
+                    try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
+                    usleep(40_000)
+                }
+            }
+
+            if mode == "delete_word" {
+                let count = max(1, min(20, Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1))
+                for _ in 0..<count {
+                    try postShortcut("option+backspace")
+                    usleep(25_000)
+                }
+                return "deleted \(count) word(s)"
+            } else if mode == "replace_all" {
+                try postShortcut("command+a")
+                usleep(30_000)
+                try postShortcut("backspace")
+                usleep(30_000)
                 try postTypeString(text)
                 return text
-            } else {
-                // Auto-discover focused input or best visible text input in frontmost app
-                if let focusedEl = findFocusedOrBestInputElement() {
-                    _ = AXUIElementSetAttributeValue(focusedEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                    if let center = elementCenter(focusedEl) {
-                        try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
-                        usleep(40_000)
+            } else if mode == "replace_part" {
+                let parts = text.components(separatedBy: " -> ")
+                let oldSub = parts.first ?? text
+                let newSub = parts.count > 1 ? parts.dropFirst().joined(separator: " -> ") : ""
+                var currentVal: String? = nil
+                if let el = resolvedEl {
+                    var valRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success,
+                       let s = valRef as? String {
+                        currentVal = s
                     }
                 }
+                if currentVal == nil {
+                    try postShortcut("command+a")
+                    usleep(35_000)
+                    try postShortcut("command+c")
+                    usleep(60_000)
+                    currentVal = NSPasteboard.general.string(forType: .string)
+                }
+                if let cur = currentVal, let range = cur.range(of: oldSub, options: .backwards) {
+                    let updated = cur.replacingCharacters(in: range, with: newSub)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(updated, forType: .string)
+                    try postShortcut("command+a")
+                    usleep(30_000)
+                    try postShortcut("command+v")
+                    return updated
+                }
+                return "target substring not found"
+            } else {
                 try postTypeString(text)
                 return text
             }
@@ -231,16 +330,32 @@ public final class NativeActionExecutor {
             }
             let button = action.params?["button"]?.stringValue ?? "left"
             let clickCount = Int(action.params?["clicks"]?.numberValue ?? 1)
-            try postMouseClick(x: x, y: y, rightButton: button == "right", clicks: clickCount)
+            let speed = resolvedMouseSpeed(action.params?["speed"]?.numberValue)
+            try postMouseClick(x: x, y: y, rightButton: button == "right", clicks: clickCount, speed: speed)
             return nil
 
         case "mouse_drag":
+            let speed = resolvedMouseSpeed(action.params?["speed"]?.numberValue)
+            if let rawPoints = action.params?["points"]?.stringValue {
+                let pts = parsePointsString(rawPoints)
+                guard pts.count >= 2 else {
+                    throw NativeActionError.invalidParams("mouse_drag points requires at least 2 points")
+                }
+                try postMousePath(points: pts, speed: speed)
+                return nil
+            }
             guard let x1 = action.target.x, let y1 = action.target.y,
                   let x2 = action.params?["end_x"]?.numberValue,
                   let y2 = action.params?["end_y"]?.numberValue else {
                 throw NativeActionError.invalidParams("Missing start (x,y) or params (end_x, end_y) for mouse_drag")
             }
-            try postMouseDrag(x1: x1, y1: y1, x2: x2, y2: y2)
+            let shape = action.params?["shape"]?.stringValue?.lowercased()
+            if shape == "circle" || shape == "ellipse" {
+                let pts = circlePoints(from: CGPoint(x: x1, y: y1), to: CGPoint(x: x2, y: y2), segments: 24)
+                try postMousePath(points: pts, speed: speed)
+            } else {
+                try postMouseDrag(x1: x1, y1: y1, x2: x2, y2: y2, speed: speed)
+            }
             return nil
 
         case "scroll":
@@ -396,8 +511,57 @@ public final class NativeActionExecutor {
         }
     }
 
-    private func postMouseClick(x: Double, y: Double, rightButton: Bool, clicks: Int) throws {
+    private func resolvedMouseSpeed(_ overrideSpeed: Double?) -> Double {
+        if let overrideSpeed, overrideSpeed.isFinite, overrideSpeed >= 0 {
+            return overrideSpeed == 0 ? 0 : min(max(overrideSpeed, 0.25), 5.0)
+        }
+        if let raw = ProcessInfo.processInfo.environment["AGENT_MOUSE_SPEED"],
+           let parsed = Double(raw), parsed.isFinite, parsed >= 0 {
+            return parsed == 0 ? 0 : min(max(parsed, 0.25), 5.0)
+        }
+        return 1.0
+    }
+
+    private func currentQuartzCursorPosition() -> CGPoint? {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        guard primaryHeight > 0 else { return nil }
+        let loc = NSEvent.mouseLocation
+        return CGPoint(x: loc.x, y: primaryHeight - loc.y)
+    }
+
+    private func animateCursorMove(to target: CGPoint, speed: Double) {
+        guard speed > 0 else { return }
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let start = currentQuartzCursorPosition() else {
+            if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
+                move.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+                move.post(tap: .cghidEventTap)
+            }
+            return
+        }
+        let dist = hypot(target.x - start.x, target.y - start.y)
+        if dist < 4.0 { return }
+
+        let steps = min(24, max(6, Int((dist / 35.0).rounded())))
+        let stepDelay = max(0.002, min(0.012, 0.006 / speed))
+        for i in 1...steps {
+            let linear = Double(i) / Double(steps)
+            let eased = linear * linear * (3.0 - 2.0 * linear)
+            let pt = CGPoint(
+                x: start.x + (target.x - start.x) * eased,
+                y: start.y + (target.y - start.y) * eased
+            )
+            if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                move.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+                move.post(tap: .cghidEventTap)
+            }
+            Thread.sleep(forTimeInterval: stepDelay)
+        }
+    }
+
+    private func postMouseClick(x: Double, y: Double, rightButton: Bool, clicks: Int, speed: Double = 1.0) throws {
         let pt = CGPoint(x: x, y: y)
+        animateCursorMove(to: pt, speed: speed)
         let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
         let btn: CGMouseButton = rightButton ? .right : .left
@@ -417,29 +581,87 @@ public final class NativeActionExecutor {
         }
     }
 
-    private func postMouseDrag(x1: Double, y1: Double, x2: Double, y2: Double) throws {
-        let src = CGEventSource(stateID: .hidSystemState)
+    private func postMouseDrag(x1: Double, y1: Double, x2: Double, y2: Double, speed: Double = 1.0) throws {
         let start = CGPoint(x: x1, y: y1)
         let end = CGPoint(x: x2, y: y2)
+        animateCursorMove(to: start, speed: speed)
+
+        let src = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) else {
             throw NativeActionError.unsupportedAction("Failed to create mouse_drag down event")
         }
         down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
         down.post(tap: .cghidEventTap)
 
-        let steps = 12
+        let dist = hypot(x2 - x1, y2 - y1)
+        let steps = min(28, max(10, Int((dist / 24.0).rounded())))
+        let stepDelay = speed > 0 ? max(0.003, min(0.015, 0.008 / speed)) : 0.004
         for i in 1...steps {
-            let t = Double(i) / Double(steps)
-            let cur = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
+            let linear = Double(i) / Double(steps)
+            let eased = linear * linear * (3.0 - 2.0 * linear)
+            let cur = CGPoint(x: x1 + (x2 - x1) * eased, y: y1 + (y2 - y1) * eased)
             if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: cur, mouseButton: .left) {
                 drag.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
                 drag.post(tap: .cghidEventTap)
             }
-            Thread.sleep(forTimeInterval: 0.012)
+            Thread.sleep(forTimeInterval: stepDelay)
         }
         if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
             up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
             up.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postMousePath(points: [CGPoint], speed: Double = 1.0) throws {
+        guard let first = points.first, let last = points.last else { return }
+        animateCursorMove(to: first, speed: speed)
+
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left) else {
+            throw NativeActionError.unsupportedAction("Failed to create mouse_drag path down event")
+        }
+        down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+        down.post(tap: .cghidEventTap)
+
+        let stepDelay = speed > 0 ? max(0.003, min(0.014, 0.007 / speed)) : 0.003
+        for pt in points.dropFirst() {
+            if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                drag.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+                drag.post(tap: .cghidEventTap)
+            }
+            Thread.sleep(forTimeInterval: stepDelay)
+        }
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: last, mouseButton: .left) {
+            up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func circlePoints(from start: CGPoint, to end: CGPoint, segments: Int = 24) -> [CGPoint] {
+        let minX = min(start.x, end.x)
+        let maxX = max(start.x, end.x)
+        let minY = min(start.y, end.y)
+        let maxY = max(start.y, end.y)
+        let cx = (minX + maxX) / 2.0
+        let cy = (minY + maxY) / 2.0
+        let rx = max(12.0, (maxX - minX) / 2.0)
+        let ry = max(12.0, (maxY - minY) / 2.0)
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(segments + 1)
+        for i in 0...segments {
+            let theta = (2.0 * Double.pi * Double(i)) / Double(segments)
+            pts.append(CGPoint(x: cx + rx * cos(theta), y: cy + ry * sin(theta)))
+        }
+        return pts
+    }
+
+    private func parsePointsString(_ raw: String) -> [CGPoint] {
+        raw.split(separator: ";").compactMap { pair in
+            let coords = pair.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard coords.count == 2, let x = Double(coords[0]), let y = Double(coords[1]) else {
+                return nil
+            }
+            return CGPoint(x: x, y: y)
         }
     }
 
@@ -527,6 +749,7 @@ public final class NativeActionExecutor {
         case "space": return CGKeyCode(kVK_Space)
         case "return", "enter": return CGKeyCode(kVK_Return)
         case "esc", "escape": return CGKeyCode(kVK_Escape)
+        case "backspace", "delete": return CGKeyCode(kVK_Delete)
         case "left": return CGKeyCode(kVK_LeftArrow)
         case "right": return CGKeyCode(kVK_RightArrow)
         case "up": return CGKeyCode(kVK_UpArrow)

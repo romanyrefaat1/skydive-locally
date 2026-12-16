@@ -222,9 +222,9 @@ public final class VisionFallback {
             let encodeTiming = startTiming(
                 "vision.encode_jpeg",
                 requestID: requestID,
-                details: ["request_id": requestID, "max_width": 1024]
+                details: ["request_id": requestID, "max_width": 896]
             )
-            b64 = encodeJpegBase64(annotated, maxWidth: 1024, quality: 0.65)
+            b64 = encodeJpegBase64(annotated, maxWidth: 896, quality: 0.55)
             encodeTiming.finish(
                 phase: b64 == nil ? "error" : "success",
                 details: ["encoded": b64 != nil]
@@ -408,7 +408,30 @@ public final class VisionFallback {
     }
 
     private func encodeJpegBase64(_ image: CGImage, maxWidth: Int, quality: CGFloat) -> String? {
-        let rep = NSBitmapImageRep(cgImage: image)
+        let targetImage: CGImage
+        if image.width > maxWidth, maxWidth > 0, let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) {
+            let scale = CGFloat(maxWidth) / CGFloat(image.width)
+            let newWidth = maxWidth
+            let newHeight = max(1, Int((CGFloat(image.height) * scale).rounded()))
+            if let ctx = CGContext(
+                data: nil,
+                width: newWidth,
+                height: newHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.interpolationQuality = .medium
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: newWidth, height: newHeight))
+                targetImage = ctx.makeImage() ?? image
+            } else {
+                targetImage = image
+            }
+        } else {
+            targetImage = image
+        }
+        let rep = NSBitmapImageRep(cgImage: targetImage)
         guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else {
             return nil
         }
