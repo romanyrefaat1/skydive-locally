@@ -233,3 +233,34 @@ async fn speculative_planning_never_executes_actions_on_partials() {
         .await;
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn speculative_plan_is_discarded_when_final_transcript_changes() {
+    let bridge = CountingMockBridge::new();
+    let exec_calls = Arc::clone(&bridge.exec_calls);
+    let mut exec = AgentExecutor::new(
+        bridge,
+        PolicyEngine::new(PolicyConfig::default()),
+        InterruptController::new(),
+    );
+    let planner = Arc::new(Planner::new(MockLlm {
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    let mut spec = SpeculativePlanner::new();
+
+    spec.on_partial(
+        "open textedit and type hello",
+        2600,
+        &mut exec,
+        planner,
+        true,
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let hit = spec
+        .take_matching_or_cancel("send a message to Alice")
+        .await;
+    assert!(hit.is_none());
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+}

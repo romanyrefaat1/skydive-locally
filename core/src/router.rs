@@ -311,7 +311,7 @@ impl<E: Embedder> SemanticRouter<E> {
         Ok(Self {
             embedder,
             prototypes,
-            min_confidence: 0.52,
+            min_confidence: 0.62,
             label_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -897,12 +897,37 @@ impl<E: Embedder> SemanticRouter<E> {
             }
         }
 
+        let instr_lower = instruction.to_lowercase();
+        let wants_search = instr_lower.contains("search") || instr_lower.contains("find");
+        let wants_compose = [
+            "post", "create", "write", "compose", "comment", "message", "reply", "mind",
+        ]
+        .iter()
+        .any(|kw| instr_lower.contains(kw));
+
         let qvec: &[f32] = clean_query_vec.as_deref().unwrap_or(fallback_query_vec);
         let cache = self.label_cache.lock().unwrap();
         let mut best: Option<(usize, f32)> = None;
         for (idx, lbl) in labels.iter().enumerate() {
             if let Some(v) = cache.get(lbl) {
-                let sim = cosine_similarity(qvec, v);
+                let mut sim = cosine_similarity(qvec, v);
+                let el = candidates[idx];
+                let lbl_lower = lbl.to_lowercase();
+                if !wants_search
+                    && (el.role == "AXSearchField"
+                        || el.role == "AXComboBox"
+                        || lbl_lower.starts_with("search "))
+                {
+                    sim -= 0.12;
+                }
+                if wants_compose
+                    && matches!(
+                        el.role.as_str(),
+                        "AXButton" | "DOM:button" | "AXTextField" | "AXTextArea" | "DOM:input"
+                    )
+                {
+                    sim += 0.04;
+                }
                 if best.map(|(_, b)| sim > b).unwrap_or(true) {
                     best = Some((idx, sim));
                 }
@@ -1682,14 +1707,12 @@ pub async fn try_deterministic_route<B: NativeBridge>(
                 .iter()
                 .find(|e| {
                     e.focused
-                        && matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox")
-                })
-                .or_else(|| {
-                    snap.elements
-                        .iter()
-                        .find(|e| matches!(e.role.as_str(), "AXTextArea" | "AXTextField"))
+                        && matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "DOM:input" | "DOM:textarea")
                 })
         };
+        if target.is_none() {
+            return None;
+        }
         let mut params = BTreeMap::new();
         params.insert("text".into(), serde_json::json!(text));
         let (action_target, preconditions, expected_result) = match target {
@@ -1775,52 +1798,7 @@ pub async fn try_deterministic_route<B: NativeBridge>(
 /// Extracts `(optional_field_hint, payload_text)` from both imperative commands
 /// ("write hello") and natural phrasing ("I want the subject of the new message to be Hi").
 pub fn extract_write_with_field(instruction: &str) -> Option<(Option<String>, String)> {
-    if let Some(text) = extract_write_payload(instruction) {
-        return Some((None, text));
-    }
-    let trimmed = instruction.trim();
-    let lower = trimmed.to_lowercase();
-    for sep in [" to be ", " should be ", " to "] {
-        if let Some(pos) = lower.find(sep) {
-            let prefix = &lower[..pos];
-            let has_field_kw = prefix.contains("subject")
-                || prefix.contains("title")
-                || prefix.contains("body")
-                || prefix.contains("message")
-                || prefix.contains("field")
-                || prefix.contains("search");
-            let has_intent = has_field_kw
-                || prefix.starts_with("set ")
-                || prefix.starts_with("make ")
-                || (prefix.contains("want ") && (has_field_kw || sep != " to "));
-            if has_intent {
-                let payload = trimmed[pos + sep.len()..].trim();
-                let payload_lower = payload.to_lowercase();
-                let starts_with_action_verb = [
-                    "create ", "open ", "click ", "press ", "delete ", "close ", "scroll ",
-                    "draw ", "make ", "send ", "move ", "switch ", "go ", "find ", "search ",
-                ]
-                .iter()
-                .any(|v| payload_lower.starts_with(v));
-                if !payload.is_empty() && !(sep == " to " && starts_with_action_verb) {
-                    let hint = [
-                        "subject",
-                        "title",
-                        "body",
-                        "message",
-                        "search",
-                        "recipient",
-                        "to",
-                    ]
-                    .into_iter()
-                    .find(|kw| prefix.contains(kw))
-                    .map(str::to_string);
-                    return Some((hint, payload.to_string()));
-                }
-            }
-        }
-    }
-    None
+    extract_write_payload(instruction).map(|text| (None, text))
 }
 
 pub async fn cached_list_apps<B: NativeBridge>(

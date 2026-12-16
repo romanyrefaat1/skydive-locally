@@ -141,7 +141,7 @@ public final class AccessibilityObserver {
         var windowTitle: String? = focusedWin.flatMap { copyAttr($0, kAXTitleAttribute as CFString) }
 
         let winBounds = focusedWin.flatMap { extractBounds($0) }
-        var webAreaOrigin: CGPoint? = nil
+        var webAreaBounds: RectDTO? = nil
         var collected: [UiElementDTO] = []
         var newMap: [String: AXUIElement] = [:]
 
@@ -150,9 +150,7 @@ public final class AccessibilityObserver {
             // while keeping window/tab/address-bar controls compact.
             if let webArea = findFocusedWebArea(in: win, depth: 0, winBounds: winBounds) {
                 let webBounds = extractBounds(webArea) ?? winBounds
-                if let wb = webBounds {
-                    webAreaOrigin = CGPoint(x: wb.x, y: wb.y)
-                }
+                webAreaBounds = webBounds
                 // 1. Collect compact chrome controls (max 12) outside AXWebArea (tabs, address bar, toolbar)
                 traverse(
                     element: win,
@@ -196,11 +194,7 @@ public final class AccessibilityObserver {
         }
 
         if (app.bundleIdentifier ?? "") == "com.apple.Safari" {
-            let origin = webAreaOrigin ?? CGPoint(
-                x: winBounds?.x ?? 0,
-                y: (winBounds?.y ?? 0) + 72
-            )
-            let safariDom = captureSafariDom(webOrigin: origin)
+            let safariDom = captureSafariDom(webAreaBounds: webAreaBounds, winBounds: winBounds)
             if let docTitle = safariDom.title,
                !docTitle.isEmpty,
                (windowTitle == nil || windowTitle?.isEmpty == true || windowTitle == "Untitled") {
@@ -503,7 +497,7 @@ public final class AccessibilityObserver {
         return RectDTO(x: pt.x, y: pt.y, width: sz.width, height: sz.height)
     }
 
-    private func captureSafariDom(webOrigin: CGPoint) -> (readyState: String, title: String?, elements: [UiElementDTO]) {
+    private func captureSafariDom(webAreaBounds: RectDTO?, winBounds: RectDTO?) -> (readyState: String, title: String?, elements: [UiElementDTO]) {
         let js = #"""
         (function(){
           var out = [];
@@ -543,7 +537,7 @@ public final class AccessibilityObserver {
               focused: (document.activeElement === el)
             });
           }
-          return JSON.stringify({ readyState: document.readyState || '', title: document.title || '', elements: out });
+          var ch = Math.max(0, (window.outerHeight || 0) - vh); return JSON.stringify({ readyState: document.readyState || '', title: document.title || '', vw: vw, chromeH: ch, elements: out });
         })()
         """#
         let escapedJs = js
@@ -573,6 +567,14 @@ public final class AccessibilityObserver {
         }
         let readyState = (obj["readyState"] as? String) ?? ""
         let docTitle = obj["title"] as? String
+        let jsVw = (obj["vw"] as? Double) ?? 0
+        let jsChromeH = (obj["chromeH"] as? Double) ?? 72
+        let webOrigin = webAreaBounds.map { CGPoint(x: $0.x, y: $0.y) }
+            ?? CGPoint(x: winBounds?.x ?? 0, y: (winBounds?.y ?? 0) + jsChromeH)
+        let rawScale = (jsVw > 100 && (webAreaBounds?.width ?? 0) > 100)
+            ? ((webAreaBounds!.width) / jsVw)
+            : 1.0
+        let scale = min(max(rawScale, 0.4), 3.0)
         let rawEls = (obj["elements"] as? [[String: Any]]) ?? []
         var dtos: [UiElementDTO] = []
         for (idx, item) in rawEls.enumerated() {
@@ -591,7 +593,12 @@ public final class AccessibilityObserver {
                 label: label,
                 value: nil,
                 identifier: nil,
-                bounds: RectDTO(x: webOrigin.x + x, y: webOrigin.y + y, width: w, height: h),
+                bounds: RectDTO(
+                    x: webOrigin.x + x * scale,
+                    y: webOrigin.y + y * scale,
+                    width: w * scale,
+                    height: h * scale
+                ),
                 enabled: true,
                 focused: focused,
                 actions: ["AXPress"]

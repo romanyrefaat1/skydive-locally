@@ -36,8 +36,6 @@ pub struct SpeculativePlanner {
     last_partial: String,
     speculation_started: bool,
     prewarm_attempted: bool,
-    early_nav_executed: bool,
-    executed_mid_speech: Vec<String>,
     in_flight: Option<JoinHandle<()>>,
     draft: Arc<Mutex<Option<SpeculativeDraft>>>,
     cached_ocr: Arc<Mutex<Option<(String, VisionCapture)>>>,
@@ -49,20 +47,10 @@ impl SpeculativePlanner {
             last_partial: String::new(),
             speculation_started: false,
             prewarm_attempted: false,
-            early_nav_executed: false,
-            executed_mid_speech: Vec::new(),
             in_flight: None,
             draft: Arc::new(Mutex::new(None)),
             cached_ocr: Arc::new(Mutex::new(None)),
         }
-    }
-
-    pub fn take_executed_mid_speech(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.executed_mid_speech)
-    }
-
-    pub fn early_nav_executed(&self) -> bool {
-        self.early_nav_executed
     }
 
     fn window_key(bundle_id: &str, window_title: Option<&str>) -> String {
@@ -204,92 +192,6 @@ impl SpeculativePlanner {
         if duration_ms < 1500 || word_count < 3 {
             return;
         }
-        let active_clause = latest_partial_clause(partial_text);
-        let first_clause = first_clause_before_conjunction(partial_text);
-        let det_route = if let Some(r) = try_deterministic_route(partial_text, exec.bridge()).await {
-            Some(r)
-        } else if !self.early_nav_executed {
-            if let Some(fc) = first_clause {
-                try_deterministic_route(fc, exec.bridge()).await
-            } else if active_clause != partial_text {
-                try_deterministic_route(active_clause, exec.bridge()).await
-            } else {
-                None
-            }
-        } else if active_clause != partial_text {
-            try_deterministic_route(active_clause, exec.bridge()).await
-        } else {
-            None
-        };
-        if let Some(route) = det_route {
-            let is_nav = matches!(route.action.action, ActionType::OpenApp | ActionType::OpenUrl);
-            let is_safe_live = matches!(
-                route.action.action,
-                ActionType::WindowControl | ActionType::Scroll | ActionType::PressShortcut
-            );
-            if is_nav && !self.early_nav_executed {
-                self.early_nav_executed = true;
-                self.speculation_started = false;
-                self.prewarm_attempted = false;
-                *self.cached_ocr.lock().await = None;
-                self.executed_mid_speech.push(format!("nav:{:?}", route.intent));
-                println!(
-                    "[Voice][LiveExec] Executing {:?} during speech ({:?})",
-                    route.action.action, route.intent
-                );
-                exec.interrupts().reset_all();
-                let _ = exec.execute(route.action).await;
-                return;
-            } else if is_safe_live {
-                let key = format!("det:{:?}:{}", route.intent, Self::normalize(active_clause));
-                if !self.executed_mid_speech.contains(&key) {
-                    self.executed_mid_speech.push(key);
-                    self.speculation_started = false;
-                    println!(
-                        "[Voice][LiveExec] Executing {:?} during speech ({:?})",
-                        route.action.action, route.intent
-                    );
-                    exec.interrupts().reset_all();
-                    let _ = exec.execute(route.action).await;
-                }
-                return;
-            }
-        }
-
-        // Confident AX / Safari DOM click execution while user is still speaking
-        if duration_ms >= 1400 {
-            let force_live_refresh = self.early_nav_executed;
-            if let Ok(snap) = exec.refresh_state(force_live_refresh).await {
-                let title_ready = snap
-                    .window_title
-                    .as_deref()
-                    .map(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("untitled"))
-                    .unwrap_or(false);
-                if title_ready {
-                    if let Some(route) = try_ax_dom_click_route(active_clause, &snap) {
-                        if route.confidence >= 0.88 {
-                            let click_key = format!("click:{}", Self::normalize(active_clause));
-                            if !self.executed_mid_speech.contains(&click_key) {
-                                self.executed_mid_speech.push(click_key);
-                                if let Some(h) = self.in_flight.take() {
-                                    h.abort();
-                                }
-                                self.speculation_started = false;
-                                println!(
-                                    "[Voice][LiveClick] Clicking target during speech (conf={:.2}) -> {:?}",
-                                    route.confidence, route.action.action
-                                );
-                                exec.interrupts().reset_all();
-                                let res = exec.execute(route.action).await;
-                                println!("[Voice][LiveClick] Result: {:?}", res);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         let is_new_partial = norm != self.last_partial;
         let should_start_plan = run_llm_speculation && is_new_partial && !self.speculation_started;
         let target_needs_visual = exec
@@ -317,16 +219,6 @@ impl SpeculativePlanner {
             return;
         };
 
-        let page_still_loading = self.early_nav_executed
-            && snap
-                .window_title
-                .as_deref()
-                .map(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("untitled"))
-                .unwrap_or(true);
-        let should_start_plan = should_start_plan && !page_still_loading;
-        if !should_start_plan && !should_prewarm {
-            return;
-        }
         let win_key = Self::window_key(&snap.bundle_id, snap.window_title.as_deref());
         let ocr_opt = {
             let existing = {
@@ -424,7 +316,6 @@ impl SpeculativePlanner {
         self.last_partial.clear();
         self.speculation_started = false;
         self.prewarm_attempted = false;
-        self.early_nav_executed = false;
         let Some(guard) = self.draft.lock().await.take() else {
             println!(
                 "[Voice] No completed speculative draft was available for the final transcript."
@@ -488,6 +379,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         );
         normalize_asr_command_with_screen(instruction, &screen_words)
     };
+    exec.policy_mut().reset_task();
     let mut instruction_owned = normalized_instr.clone();
     let instruction = instruction_owned.as_str();
     // 1. Run zero-snapshot deterministic fast-path first (handles any OpenApp, OpenUrl,
@@ -562,44 +454,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         }
     }
     let _ = exec.refresh_state(true).await;
-    if !focused_target_app {
-    if let Some(target_win) = exec
-        .cache()
-        .current()
-        .and_then(|snap| {
-            match_visible_window(instruction, &snap.visible_windows)
-                .filter(|w| w.bundle_id != snap.bundle_id)
-                .cloned()
-        })
-    {
-        println!(
-            "[Voice] Focusing visible window '{}' ({}: {:?}) before planning...",
-            target_win.app_name, target_win.bundle_id, target_win.window_title
-        );
-        exec.interrupts().reset_all();
-        let focus_result = exec
-            .execute(Action {
-                id: "voice_focus_visible_window".into(),
-                action: ActionType::OpenApp,
-                target: ActionTarget::App {
-                    bundle_id: target_win.bundle_id.clone(),
-                },
-                params: std::collections::BTreeMap::new(),
-                preconditions: Precondition::default(),
-                expected_result: ExpectedResult {
-                    active_bundle_id: Some(target_win.bundle_id.clone()),
-                    ..Default::default()
-                },
-            })
-            .await;
-        if focus_result.success && focus_result.verified {
-            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-            speculative_hit = None;
-            prewarmed_ocr = None;
-            let _ = exec.refresh_state(true).await;
-        }
-    }
-    }
+    let _ = focused_target_app;
     let refreshed_route = {
         let _timing = TimingSpan::start(
             Some(task_id),
@@ -1121,11 +976,31 @@ pub fn match_visible_window<'a>(
     instruction: &str,
     windows: &'a [VisibleWindow],
 ) -> Option<&'a VisibleWindow> {
+    let lower_instr = instruction.to_lowercase();
+    let has_nav_intent = lower_instr.split(|c: char| !c.is_alphanumeric()).any(|w| {
+        matches!(
+            w,
+            "open"
+                | "switch"
+                | "focus"
+                | "go"
+                | "visit"
+                | "close"
+                | "minimize"
+                | "maximize"
+                | "tile"
+                | "in"
+                | "on"
+        )
+    });
+    if !has_nav_intent {
+        return None;
+    }
     const STOP: &[&str] = &[
         "open", "switch", "focus", "draw", "click", "press", "tap", "type", "write", "the", "and",
         "in", "on", "to", "a", "an", "my", "this", "that", "circle", "square", "window", "app",
-        "new", "page", "create", "desktop", "make", "tab", "file", "edit", "view", "close",
-        "save", "send", "find", "move",
+        "new", "page", "create", "desktop", "make", "tab", "file", "edit", "view", "close", "save",
+        "send", "find", "move",
     ];
     let instr_words: Vec<String> = instruction
         .split(|c: char| !c.is_alphanumeric())
@@ -1236,7 +1111,11 @@ fn first_clause_before_conjunction(text: &str) -> Option<&str> {
         }
         candidate = earliest.and_then(|pos| {
             let head = trimmed[..pos].trim();
-            if head.is_empty() { None } else { Some(head) }
+            if head.is_empty() {
+                None
+            } else {
+                Some(head)
+            }
         });
     }
     let head = candidate?;
@@ -1378,26 +1257,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                             "voice.final_event_dispatch_prepare",
                             serde_json::json!({"transcript_chars": text.len()}),
                         );
-                        let had_early_nav = speculative.early_nav_executed();
-                        let mid_speech_done = speculative.take_executed_mid_speech();
                         let hit = speculative.take_matching_or_cancel(&text).await;
-                        let clicked_mid_speech = mid_speech_done.iter().any(|k| k.starts_with("click:"));
-                        if clicked_mid_speech && !text.to_lowercase().contains(" type ") && !text.to_lowercase().contains(" write ") {
-                            println!("[Voice] Command already completed during speech ({:?}); skipping redundant execution.", mid_speech_done);
-                            continue;
-                        }
-                        if had_early_nav {
-                            let is_untitled = exec
-                                .cache()
-                                .current()
-                                .and_then(|s| s.window_title.as_deref())
-                                .map(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("untitled"))
-                                .unwrap_or(true);
-                            if is_untitled {
-                                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-                                let _ = exec.refresh_state(true).await;
-                            }
-                        }
                         let prewarmed_ocr = if let Some(snap) = exec.cache().current() {
                             speculative.take_cached_ocr(&snap.bundle_id, snap.window_title.as_deref()).await
                         } else {
@@ -1417,6 +1277,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                 cmd_ocr,
                             );
                             tokio::pin!(fut);
+                            let mut partial_stop_sent = false;
                             loop {
                                 tokio::select! {
                                     _ = &mut fut => break,
@@ -1428,15 +1289,24 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                     maybe_ev = event_rx.recv() => {
                                         let Some(ev) = maybe_ev else { return; };
                                         match ev {
+                                            NativeEvent::VoicePartial { text: barge_text, .. } => {
+                                                if !partial_stop_sent && is_voice_stop_phrase(&barge_text) {
+                                                    partial_stop_sent = true;
+                                                    println!("[Voice] Interrupted mid-speech by voice ({barge_text:?}).");
+                                                    interrupts.trigger_cancel_think();
+                                                }
+                                            }
                                             NativeEvent::VoiceFinal { text: barge_text, duration_ms } => {
-                                                let norm = SpeculativePlanner::normalize(&barge_text);
-                                                if matches!(norm.as_str(), "stop" | "cancel" | "abort" | "never mind" | "nevermind") {
-                                                    println!("[Voice] Interrupted by voice ({barge_text:?}).");
+                                                if is_voice_stop_phrase(&barge_text) {
+                                                    if !partial_stop_sent {
+                                                        println!("[Voice] Interrupted by voice ({barge_text:?}).");
+                                                    }
                                                     interrupts.trigger_cancel_think();
                                                 } else if is_valid_barge_in_command(&barge_text, duration_ms) {
-                                                    println!("[Voice] Barge-in command: {barge_text:?}");
+                                                    let cleaned = crate::router::normalize_asr_command(&barge_text);
+                                                    println!("[Voice] Barge-in command: {cleaned:?}");
                                                     interrupts.trigger_cancel_think();
-                                                    next_cmd = Some((barge_text, None, None));
+                                                    next_cmd = Some((cleaned, None, None));
                                                 } else {
                                                     println!("[Voice] Ignoring non-command speech during execution: {barge_text:?}");
                                                 }
@@ -1465,11 +1335,33 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
     }
 }
 
+fn is_voice_stop_phrase(text: &str) -> bool {
+    let norm = SpeculativePlanner::normalize(text);
+    if matches!(
+        norm.as_str(),
+        "stop"
+            | "stop it"
+            | "stop now"
+            | "cancel"
+            | "abort"
+            | "never mind"
+            | "nevermind"
+            | "pause"
+            | "hold on"
+            | "wait"
+    ) {
+        return true;
+    }
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    words.len() <= 3 && matches!(words.first().copied(), Some("stop" | "cancel" | "abort"))
+}
+
 fn is_valid_barge_in_command(text: &str, duration_ms: u64) -> bool {
     if is_filler_utterance(text) || duration_ms < 800 {
         return false;
     }
-    let norm = SpeculativePlanner::normalize(text);
+    let normalized = crate::router::normalize_asr_command(text);
+    let norm = SpeculativePlanner::normalize(&normalized);
     let words: Vec<&str> = norm.split_whitespace().collect();
     if words.len() < 2 {
         return false;
@@ -1477,10 +1369,21 @@ fn is_valid_barge_in_command(text: &str, duration_ms: u64) -> bool {
     const ACTION_VERBS: &[&str] = &[
         "open", "launch", "go", "visit", "switch", "focus", "close", "click", "press", "tap",
         "type", "write", "enter", "hit", "scroll", "drag", "draw", "move", "tile", "snap",
-        "select", "choose", "create", "post", "delete", "search", "find", "read", "copy",
-        "paste", "undo", "redo", "save", "refresh", "reload",
+        "select", "choose", "create", "post", "delete", "search", "find", "read", "copy", "paste",
+        "undo", "redo", "save", "refresh", "reload",
     ];
-    words.len() >= 5 || words.iter().any(|w| ACTION_VERBS.contains(w))
+    words.len() >= 5
+        || words.iter().any(|w| {
+            ACTION_VERBS.contains(w)
+                || (w.len() >= 3 && {
+                    let pk = crate::phonetic_lm::phonetic_key(w);
+                    !pk.is_empty()
+                        && ACTION_VERBS.iter().any(|&v| {
+                            crate::phonetic_lm::phonetic_key(v) == pk
+                                && crate::phonetic_lm::levenshtein_ascii(w, v) <= 1
+                        })
+                })
+        })
 }
 
 fn speculative_planning_enabled(setting: Option<&str>) -> bool {
@@ -1523,6 +1426,13 @@ mod tests {
         assert!(!is_valid_barge_in_command("Open Safari", 400));
         assert!(is_valid_barge_in_command("Open Safari", 1100));
         assert!(is_valid_barge_in_command("Click create post", 1300));
+        assert!(is_valid_barge_in_command("Tybe, tybe, hello guys.", 1100));
+        assert!(super::is_voice_stop_phrase("stop"));
+        assert!(super::is_voice_stop_phrase("Stop it please"));
+        assert!(super::is_voice_stop_phrase("hold on"));
+        assert!(!super::is_voice_stop_phrase(
+            "stop typing hello guys and press enter"
+        ));
     }
 
     #[test]

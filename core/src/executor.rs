@@ -63,7 +63,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
     /// Executes a single action with independent policy checks, interruption guards,
     /// precondition validation, and deterministic postcondition verification.
-    pub async fn execute(&mut self, action: Action) -> ActionResult {
+    pub async fn execute(&mut self, mut action: Action) -> ActionResult {
         let _action_timing = TimingSpan::start(
             None,
             "action.total",
@@ -80,6 +80,74 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 observed_value: None,
                 error: Some(reason.to_string()),
             };
+        }
+
+        if let ActionTarget::ElementId { id } = &action.target {
+            if let Err(error) = self.refresh_state(true).await {
+                return ActionResult {
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
+                    error: Some(format!(
+                        "Failed to refresh UI before validating target '{id}': {error}"
+                    )),
+                };
+            }
+            let Some(element) = self.cache.find_element(id) else {
+                return ActionResult {
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
+                    error: Some(format!(
+                        "Target element '{id}' is not present in the latest UI snapshot"
+                    )),
+                };
+            };
+            if !element.enabled {
+                return ActionResult {
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
+                    error: Some(format!("Target element '{id}' is disabled")),
+                };
+            }
+            let supports_press = element.actions.iter().any(|name| name == "AXPress");
+            if action.action == ActionType::MouseClick {
+                if supports_press {
+                    action.action = ActionType::PressElement;
+                } else {
+                    return ActionResult {
+                        action_id: action.id,
+                        success: false,
+                        verified: false,
+                        execution_ms: 0,
+                        verification_ms: 0,
+                        observed_value: None,
+                        error: Some(format!(
+                            "Target element '{id}' does not support AXPress; mouse_click requires coordinates"
+                        )),
+                    };
+                }
+            } else if action.action == ActionType::PressElement && !supports_press {
+                return ActionResult {
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
+                    error: Some(format!("Target element '{id}' does not support AXPress")),
+                };
+            }
         }
 
         // 2. Ensure we have a current state snapshot for policy & preconditions.
@@ -235,14 +303,12 @@ impl<B: NativeBridge> AgentExecutor<B> {
         }
 
         if let ActionTarget::ElementId { id } = &action.target {
-            if action.preconditions.target_must_exist.unwrap_or(false) {
-                let el = self
-                    .cache
-                    .find_element(id)
-                    .ok_or_else(|| format!("Target element '{id}' not found in UI cache"))?;
-                if action.preconditions.target_must_be_enabled.unwrap_or(false) && !el.enabled {
-                    return Err(format!("Target element '{id}' is disabled"));
-                }
+            let el = self
+                .cache
+                .find_element(id)
+                .ok_or_else(|| format!("Target element '{id}' not found in UI cache"))?;
+            if action.preconditions.target_must_be_enabled.unwrap_or(false) && !el.enabled {
+                return Err(format!("Target element '{id}' is disabled"));
             }
         }
 

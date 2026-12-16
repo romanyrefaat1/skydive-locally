@@ -351,6 +351,14 @@ impl PhoneticLm {
     /// Disambiguates phonetic homophones (e.g. "right hello" -> "write hello", "write high" -> "write hi")
     /// and matches misheard tokens against live UI screen words with the same phonetic key.
     pub fn disambiguate(&self, text: &str, screen_words: &[String]) -> String {
+        const CORE_COMMAND_VERBS: &[&str] = &[
+            "open", "launch", "go", "visit", "switch", "focus", "close", "click", "press", "tap",
+            "type", "write", "enter", "hit", "scroll", "drag", "draw", "move", "tile", "snap",
+            "select", "choose", "create", "post", "delete", "search", "find", "read", "copy",
+            "paste", "undo", "redo", "save", "refresh", "reload", "stop", "cancel", "abort",
+            "pause", "wait", "send", "tab", "hello", "hi", "hey",
+        ];
+
         let orig_tokens: Vec<String> = text.split_whitespace().map(str::to_string).collect();
         if orig_tokens.is_empty() {
             return text.trim().to_string();
@@ -386,14 +394,40 @@ impl PhoneticLm {
                 .rev()
                 .collect();
 
-            // 1. Check live screen-word phonetic match first (e.g. "Romani" -> "Romany")
+            let is_known_verb_or_unigram =
+                CORE_COMMAND_VERBS.contains(&clean.as_str()) || self.unigrams.contains_key(&clean);
+
+            // 0. Snap near-phonetic ASR typos of leading command verbs (e.g. "Tybe" -> "Type")
             let pk = phonetic_key(&clean);
-            if let Some(matches) = screen_by_phonetic.get(&pk) {
-                for &m in matches {
-                    if m.to_lowercase() != clean {
-                        best_tokens[idx] = format!("{m}{trailing_punct}");
-                        best_score = self.score_tokens(&best_tokens);
-                        break;
+            if idx <= 1 && !is_known_verb_or_unigram && clean.len() >= 3 && !pk.is_empty() {
+                if let Some(&verb) = CORE_COMMAND_VERBS
+                    .iter()
+                    .find(|&&v| phonetic_key(v) == pk && levenshtein_ascii(&clean, v) <= 1)
+                {
+                    let formatted = preserve_leading_case(raw, verb);
+                    best_tokens[idx] = format!("{formatted}{trailing_punct}");
+                    best_score = self.score_tokens(&best_tokens);
+                    continue;
+                }
+            }
+
+            // 1. Check live screen-word phonetic match (e.g. "Romani" -> "Romany"),
+            // but never overwrite known command verbs/unigrams (e.g. "Type" -> "Tab")
+            // and require close edit distance so unrelated words don't collide.
+            if !is_known_verb_or_unigram && pk.len() >= 3 {
+                if let Some(matches) = screen_by_phonetic.get(&pk) {
+                    let max_dist = if clean.len() <= 4 {
+                        1
+                    } else {
+                        (clean.len() / 3).max(2)
+                    };
+                    for &m in matches {
+                        let m_lower = m.to_lowercase();
+                        if m_lower != clean && levenshtein_ascii(&clean, &m_lower) <= max_dist {
+                            best_tokens[idx] = format!("{m}{trailing_punct}");
+                            best_score = self.score_tokens(&best_tokens);
+                            break;
+                        }
                     }
                 }
             }
@@ -430,5 +464,74 @@ impl PhoneticLm {
         }
 
         best_tokens.join(" ")
+    }
+}
+
+fn preserve_leading_case(raw: &str, replacement: &str) -> String {
+    if raw
+        .chars()
+        .next()
+        .map(|c| c.is_uppercase())
+        .unwrap_or(false)
+    {
+        let mut ch = replacement.chars();
+        match ch.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+            None => replacement.to_string(),
+        }
+    } else {
+        replacement.to_string()
+    }
+}
+
+pub(crate) fn levenshtein_ascii(a: &str, b: &str) -> usize {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PhoneticLm;
+
+    #[test]
+    fn never_rewrites_type_to_tab_from_screen_words() {
+        let lm = PhoneticLm::new();
+        let screen = vec![
+            "New Tab".to_string(),
+            "Tab Overview".to_string(),
+            "Tab Group picker".to_string(),
+        ];
+        assert_eq!(
+            lm.disambiguate("Type hello guys, that's AI.", &screen),
+            "Type hello guys, that's AI."
+        );
+    }
+
+    #[test]
+    fn corrects_tybe_to_type_and_screen_proper_nouns() {
+        let lm = PhoneticLm::new();
+        assert_eq!(
+            lm.disambiguate("Tybe, tybe, hello guys.", &[]),
+            "Type, type, hello guys."
+        );
+        let screen = vec!["Romany".to_string()];
+        assert_eq!(lm.disambiguate("Click Romani", &screen), "Click Romany");
     }
 }

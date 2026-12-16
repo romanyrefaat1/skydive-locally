@@ -233,11 +233,26 @@ impl LlmClient for OpenAiCompatClient {
                 }));
             }
 
+            let user_lower = messages
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+                .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+                .unwrap_or("")
+                .to_lowercase();
+            let is_write_task = [
+                "write ", "type ", "draft ", "compose ", "reply ", "essay", "story", "email",
+                "message", "note", "post ", "text ",
+            ]
+            .iter()
+            .any(|kw| user_lower.contains(kw));
+            let max_tokens = if is_write_task { 512 } else { 120 };
+
             let body = serde_json::json!({
                 "model": self.model,
                 "messages": messages,
                 "temperature": req.temperature,
-                "max_tokens": 320,
+                "max_tokens": max_tokens,
                 "stream": true,
                 "chat_template_kwargs": { "enable_thinking": false },
                 "response_format": { "type": "json_object" }

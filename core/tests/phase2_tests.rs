@@ -53,6 +53,7 @@ impl LlmClient for MockLlm {
 
 struct MockBridge {
     snap: Arc<Mutex<UiSnapshot>>,
+    executed: Arc<Mutex<Vec<Action>>>,
 }
 
 impl NativeBridge for MockBridge {
@@ -83,6 +84,7 @@ impl NativeBridge for MockBridge {
         action: Action,
     ) -> BoxFuture<'_, Result<Option<String>, BridgeError>> {
         Box::pin(async move {
+            self.executed.lock().await.push(action.clone());
             let mut s = self.snap.lock().await;
             if action.action == ActionType::OpenUrl {
                 s.app_name = "Example Browser".into();
@@ -233,6 +235,7 @@ async fn task_loop_executes_verifies_and_completes() {
     };
     let bridge = MockBridge {
         snap: Arc::new(Mutex::new(snap)),
+        executed: Arc::new(Mutex::new(Vec::new())),
     };
     let mut exec = AgentExecutor::new(
         bridge,
@@ -278,6 +281,79 @@ async fn task_loop_executes_verifies_and_completes() {
 }
 
 #[tokio::test]
+async fn executor_normalizes_pressable_element_clicks_and_rejects_stale_ids() {
+    let pressable = UiElement {
+        id: "compose".into(),
+        role: "AXButton".into(),
+        subrole: None,
+        title: Some("Compose".into()),
+        label: None,
+        value: None,
+        identifier: None,
+        bounds: None,
+        enabled: true,
+        focused: false,
+        actions: vec!["AXPress".into()],
+    };
+    let snapshot = UiSnapshot {
+        timestamp_ms: 1,
+        app_name: "Mail".into(),
+        bundle_id: "com.apple.mail".into(),
+        pid: 7,
+        window_title: Some("Inbox".into()),
+        window_bounds: None,
+        elements: vec![pressable],
+        from_notification: false,
+        visible_windows: vec![],
+    };
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let bridge = MockBridge {
+        snap: Arc::new(Mutex::new(snapshot)),
+        executed: Arc::clone(&executed),
+    };
+    let mut exec = AgentExecutor::new(
+        bridge,
+        PolicyEngine::new(PolicyConfig {
+            min_action_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        }),
+        InterruptController::new(),
+    );
+    let action = Action {
+        id: "click_compose".into(),
+        action: ActionType::MouseClick,
+        target: ActionTarget::ElementId {
+            id: "compose".into(),
+        },
+        params: BTreeMap::new(),
+        preconditions: Default::default(),
+        expected_result: Default::default(),
+    };
+
+    let result = exec.execute(action).await;
+    assert!(result.success);
+    assert_eq!(executed.lock().await[0].action, ActionType::PressElement);
+
+    let stale_action = Action {
+        id: "click_stale".into(),
+        action: ActionType::PressElement,
+        target: ActionTarget::ElementId {
+            id: "removed".into(),
+        },
+        params: BTreeMap::new(),
+        preconditions: Default::default(),
+        expected_result: Default::default(),
+    };
+    let stale_result = exec.execute(stale_action).await;
+    assert!(!stale_result.success);
+    assert!(stale_result
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("latest UI snapshot")));
+    assert_eq!(executed.lock().await.len(), 1);
+}
+
+#[tokio::test]
 async fn task_loop_navigates_then_reobserves_before_interacting() {
     let snap = UiSnapshot {
         timestamp_ms: 1,
@@ -288,10 +364,11 @@ async fn task_loop_navigates_then_reobserves_before_interacting() {
         window_bounds: None,
         elements: vec![],
         from_notification: true,
-                visible_windows: vec![],
+            visible_windows: vec![],
     };
     let bridge = MockBridge {
         snap: Arc::new(Mutex::new(snap)),
+        executed: Arc::new(Mutex::new(Vec::new())),
     };
     let mut exec = AgentExecutor::new(
         bridge,
@@ -399,8 +476,9 @@ async fn semantic_router_routes_without_hardcoded_open_prefix() {
             window_bounds: None,
             elements: vec![],
             from_notification: true,
-                visible_windows: vec![],
+            visible_windows: vec![],
         })),
+        executed: Arc::new(Mutex::new(Vec::new())),
     };
     let route = router
         .try_route("pull up excalidraw", &bridge)
