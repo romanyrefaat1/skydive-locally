@@ -55,6 +55,7 @@ impl NativeBridge for CountingMockBridge {
                 window_bounds: None,
                 elements: vec![],
                 from_notification: false,
+                visible_windows: vec![],
             })
         })
     }
@@ -167,13 +168,14 @@ async fn speculative_planning_never_executes_actions_on_partials() {
     }));
     let mut spec = SpeculativePlanner::new();
 
-    spec.on_partial("open", 500, &mut exec, Arc::clone(&planner))
+    spec.on_partial("open", 500, &mut exec, Arc::clone(&planner), true)
         .await;
     spec.on_partial(
         "open textedit and type",
         1800,
         &mut exec,
         Arc::clone(&planner),
+        true,
     )
     .await;
     spec.on_partial(
@@ -181,6 +183,7 @@ async fn speculative_planning_never_executes_actions_on_partials() {
         2600,
         &mut exec,
         Arc::clone(&planner),
+        true,
     )
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -195,6 +198,7 @@ async fn speculative_planning_never_executes_actions_on_partials() {
         6100,
         &mut exec,
         Arc::clone(&planner),
+        true,
     )
     .await;
     spec.on_partial(
@@ -202,6 +206,7 @@ async fn speculative_planning_never_executes_actions_on_partials() {
         7000,
         &mut exec,
         Arc::clone(&planner),
+        true,
     )
     .await;
     assert_eq!(
@@ -219,12 +224,12 @@ async fn speculative_planning_never_executes_actions_on_partials() {
     assert_eq!(plan.plan.actions.len(), 1);
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 
-    spec.on_partial("click the visible button", 6100, &mut exec, planner.clone())
+    spec.on_partial("click the visible button", 6100, &mut exec, planner.clone(), true)
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     assert_eq!(llm_calls.load(Ordering::SeqCst), 2);
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
-    spec.on_partial("click the visible button", 7000, &mut exec, planner)
+    spec.on_partial("click the visible button", 7000, &mut exec, planner, true)
         .await;
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
 }

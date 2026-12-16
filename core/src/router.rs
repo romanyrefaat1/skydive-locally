@@ -727,6 +727,31 @@ impl<E: Embedder> SemanticRouter<E> {
                 }
                 let snap = bridge.get_snapshot(false).await.ok()?;
                 let el = self.match_ax_element(query_vec, &snap.elements).await?;
+                let target_terms: Vec<&str> = words
+                    .iter()
+                    .copied()
+                    .filter(|w| {
+                        w.len() >= 3
+                            && !matches!(
+                                *w,
+                                "click" | "press" | "tap" | "hit" | "select" | "choose" | "open"
+                                    | "the" | "and" | "for" | "with" | "from" | "into" | "button"
+                                    | "link" | "icon" | "tab" | "what" | "your" | "this" | "that"
+                            )
+                    })
+                    .collect();
+                if !target_terms.is_empty() {
+                    let el_text = format!(
+                        "{} {}",
+                        el.title.as_deref().unwrap_or(""),
+                        el.label.as_deref().unwrap_or("")
+                    )
+                    .to_lowercase();
+                    let shares_term = target_terms.iter().any(|t| el_text.contains(t));
+                    if !shares_term && confidence < 0.78 {
+                        return None;
+                    }
+                }
                 wrap(Action {
                     id: "fast_click_el".into(),
                     action: ActionType::PressElement,
@@ -937,6 +962,21 @@ pub fn extract_write_payload(instruction: &str) -> Option<String> {
     for verb in ["write ", "type ", "enter ", "dictate ", "insert "] {
         if lower.starts_with(verb) && trimmed.len() > verb.len() {
             let mut rest = trimmed[verb.len()..].trim();
+            for prefix in [
+                "in the search bar ",
+                "into the search bar ",
+                "in search bar ",
+                "in the address bar ",
+                "into the address bar ",
+                "in the url bar ",
+                "in the text box ",
+                "in the input ",
+            ] {
+                if rest.to_lowercase().starts_with(prefix) && rest.len() > prefix.len() {
+                    rest = rest[prefix.len()..].trim();
+                    break;
+                }
+            }
             if rest.to_lowercase().starts_with("in ") {
                 if let Some((_, tail)) = rest[3..].split_once(' ') {
                     let tail = tail.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
@@ -1162,6 +1202,10 @@ pub async fn try_deterministic_route<B: NativeBridge>(
                     | "save"
                     | "delete"
                     | "find"
+                    | "hit"
+                    | "enter"
+                    | "return"
+                    | "submit"
             )
         });
         if has_second_verb {
@@ -1173,6 +1217,24 @@ pub async fn try_deterministic_route<B: NativeBridge>(
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
+
+    // -1. Fast window tiling ("tile left", "tilt right", "snap window left", "tilt")
+    if words.len() <= 5
+        && words.iter().any(|w| matches!(*w, "tile" | "tilt" | "snap"))
+        && (words.iter().any(|w| matches!(*w, "left" | "right" | "window")) || words.len() == 1)
+    {
+        let is_right = words.iter().any(|w| *w == "right");
+        let (intent, id, op) = if is_right {
+            (FastIntent::WindowTileRight, "fast_win_right", "tile_right")
+        } else {
+            (FastIntent::WindowTileLeft, "fast_win_left", "tile_left")
+        };
+        return Some(RouteMatch {
+            intent,
+            action: simple_action(id, ActionType::WindowControl, [("op", op)]),
+            confidence: 0.96,
+        });
+    }
 
     // 0. Explicit URL / domain open (e.g. "open example.com", "visit github.com")
     if words.len() <= 5

@@ -13,6 +13,7 @@ use crate::router::{
 };
 use crate::schema::{
     Action, ActionTarget, ActionType, ExpectedResult, NativeEvent, Precondition, VisionCapture,
+    VisibleWindow,
 };
 use crate::state::StateCache;
 use crate::trace::{TimingScope, TimingSpan};
@@ -20,8 +21,8 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 
-const SPECULATIVE_SCREENSHOT_AFTER_MS: u64 = 6_000;
-const SPECULATIVE_DRAFT_SETTLE_MS: u64 = 100;
+const SPECULATIVE_SCREENSHOT_AFTER_MS: u64 = 1_200;
+const SPECULATIVE_DRAFT_SETTLE_MS: u64 = 1_500;
 
 #[derive(Debug, Clone)]
 struct SpeculativeDraft {
@@ -35,6 +36,7 @@ pub struct SpeculativePlanner {
     last_partial: String,
     speculation_started: bool,
     prewarm_attempted: bool,
+    early_nav_executed: bool,
     in_flight: Option<JoinHandle<()>>,
     draft: Arc<Mutex<Option<SpeculativeDraft>>>,
     cached_ocr: Arc<Mutex<Option<(String, VisionCapture)>>>,
@@ -46,10 +48,15 @@ impl SpeculativePlanner {
             last_partial: String::new(),
             speculation_started: false,
             prewarm_attempted: false,
+            early_nav_executed: false,
             in_flight: None,
             draft: Arc::new(Mutex::new(None)),
             cached_ocr: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn early_nav_executed(&self) -> bool {
+        self.early_nav_executed
     }
 
     fn window_key(bundle_id: &str, window_title: Option<&str>) -> String {
@@ -146,6 +153,16 @@ impl SpeculativePlanner {
             return;
         };
 
+        let page_still_loading = self.early_nav_executed
+            && snap
+                .window_title
+                .as_deref()
+                .map(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("untitled"))
+                .unwrap_or(true);
+        let should_start_plan = should_start_plan && !page_still_loading;
+        if !should_start_plan && !should_prewarm {
+            return;
+        }
         let win_key = Self::window_key(&snap.bundle_id, snap.window_title.as_deref());
         let needs_ocr =
             duration_ms >= SPECULATIVE_SCREENSHOT_AFTER_MS && count_interactive_elements(&snap) < 5;
@@ -184,21 +201,33 @@ impl SpeculativePlanner {
         duration_ms: u64,
         exec: &mut AgentExecutor<B>,
         planner: Arc<Planner<C>>,
+        run_llm_speculation: bool,
     ) {
         let norm = Self::normalize(partial_text);
         let word_count = norm.split_whitespace().count();
         if duration_ms < 1500 || word_count < 3 {
             return;
         }
-        if try_deterministic_route(partial_text, exec.bridge())
-            .await
-            .is_some()
-        {
+        if let Some(route) = try_deterministic_route(partial_text, exec.bridge()).await {
+            if !self.early_nav_executed
+                && matches!(route.action.action, ActionType::OpenApp | ActionType::OpenUrl)
+            {
+                self.early_nav_executed = true;
+                self.speculation_started = false;
+                self.prewarm_attempted = false;
+                *self.cached_ocr.lock().await = None;
+                println!(
+                    "[Voice][EarlyNav] Executing {:?} during speech ({:?})",
+                    route.action.action, route.intent
+                );
+                exec.interrupts().reset_all();
+                let _ = exec.execute(route.action).await;
+            }
             return;
         }
 
         let is_new_partial = norm != self.last_partial;
-        let should_start_plan = is_new_partial && !self.speculation_started;
+        let should_start_plan = run_llm_speculation && is_new_partial && !self.speculation_started;
         let target_needs_visual = exec
             .cache()
             .current()
@@ -321,6 +350,7 @@ impl SpeculativePlanner {
         self.last_partial.clear();
         self.speculation_started = false;
         self.prewarm_attempted = false;
+        self.early_nav_executed = false;
         let Some(guard) = self.draft.lock().await.take() else {
             println!(
                 "[Voice] No completed speculative draft was available for the final transcript."
@@ -411,8 +441,10 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
 
     // 2. Target-app awareness: if the user names an app (e.g. "in Notion, write ...") that isn't frontmost,
     //    activate it before running field-write fast-path or planning.
+    let mut focused_target_app = false;
     if let Ok(apps) = cached_list_apps(exec.bridge()).await {
         if let Some(target_app) = match_installed_app(instruction, &apps) {
+            focused_target_app = true;
             let current_bundle = exec
                 .refresh_state(false)
                 .await
@@ -456,6 +488,44 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         }
     }
     let _ = exec.refresh_state(true).await;
+    if !focused_target_app {
+    if let Some(target_win) = exec
+        .cache()
+        .current()
+        .and_then(|snap| {
+            match_visible_window(instruction, &snap.visible_windows)
+                .filter(|w| w.bundle_id != snap.bundle_id)
+                .cloned()
+        })
+    {
+        println!(
+            "[Voice] Focusing visible window '{}' ({}: {:?}) before planning...",
+            target_win.app_name, target_win.bundle_id, target_win.window_title
+        );
+        exec.interrupts().reset_all();
+        let focus_result = exec
+            .execute(Action {
+                id: "voice_focus_visible_window".into(),
+                action: ActionType::OpenApp,
+                target: ActionTarget::App {
+                    bundle_id: target_win.bundle_id.clone(),
+                },
+                params: std::collections::BTreeMap::new(),
+                preconditions: Precondition::default(),
+                expected_result: ExpectedResult {
+                    active_bundle_id: Some(target_win.bundle_id.clone()),
+                    ..Default::default()
+                },
+            })
+            .await;
+        if focus_result.success && focus_result.verified {
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            speculative_hit = None;
+            prewarmed_ocr = None;
+            let _ = exec.refresh_state(true).await;
+        }
+    }
+    }
     let refreshed_route = {
         let _timing = TimingSpan::start(
             Some(task_id),
@@ -556,7 +626,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
     let instruction = instruction_owned.as_str();
 
     if let Some(plan_out) = speculative_hit {
-        if plan_out.plan.done && !plan_out.plan.actions.is_empty() {
+        if !plan_out.plan.actions.is_empty() {
             println!(
                 "[Voice] Speculative plan hit ({} actions pre-computed, inference={}ms)",
                 plan_out.plan.actions.len(),
@@ -571,12 +641,18 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                     break;
                 }
             }
-            if all_ok {
+            if all_ok && plan_out.plan.done {
                 println!(
                     "[Voice] Completed via speculative plan: {}",
                     plan_out.plan.summary
                 );
                 return;
+            }
+            if all_ok {
+                println!(
+                    "[Voice] Executed speculative step ({}); continuing task loop.",
+                    plan_out.plan.summary
+                );
             }
             prewarmed_ocr = None;
         } else {
@@ -616,6 +692,49 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                         None
                     };
                     if let Some(route) = route {
+                        let already_on_target_url = idx == 0
+                            && route.action.action == ActionType::OpenUrl
+                            && route
+                                .action
+                                .params
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .and_then(|url| {
+                                    let host = url
+                                        .trim_start_matches("https://")
+                                        .trim_start_matches("http://")
+                                        .trim_start_matches("www.")
+                                        .split('/')
+                                        .next()
+                                        .unwrap_or("");
+                                    let stem = host.split('.').next().unwrap_or("");
+                                    if stem.len() < 3 {
+                                        return None;
+                                    }
+                                    exec.cache().current().map(|snap| {
+                                        let bundle_ok = match &route.action.target {
+                                            ActionTarget::App { bundle_id } => {
+                                                snap.bundle_id == *bundle_id
+                                            }
+                                            _ => true,
+                                        };
+                                        let title_ok = snap
+                                            .window_title
+                                            .as_deref()
+                                            .map(|t| t.to_lowercase().contains(&stem.to_lowercase()))
+                                            .unwrap_or(false);
+                                        bundle_ok && title_ok
+                                    })
+                                })
+                                .unwrap_or(false);
+                        if already_on_target_url {
+                            println!(
+                                "[Splitter Step {}/{}] Target URL already active; skipping redundant OpenUrl.",
+                                idx + 1,
+                                steps.len()
+                            );
+                            continue;
+                        }
                         println!(
                             "[Splitter Step {}/{}] Function {:?} -> {:?}",
                             idx + 1,
@@ -729,6 +848,93 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
     );
 }
 
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=b_bytes.len()).collect();
+    let mut curr = vec![0usize; b_bytes.len() + 1];
+    for (i, &ca) in a_bytes.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_bytes.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_bytes.len()]
+}
+
+/// Matches an instruction (including ASR homophones like "excaled draw") against
+/// other visible on-screen windows (e.g. Safari tiled beside VS Code).
+pub fn match_visible_window<'a>(
+    instruction: &str,
+    windows: &'a [VisibleWindow],
+) -> Option<&'a VisibleWindow> {
+    const STOP: &[&str] = &[
+        "open", "switch", "focus", "draw", "click", "press", "tap", "type", "write", "the", "and",
+        "in", "on", "to", "a", "an", "my", "this", "that", "circle", "square", "window", "app",
+        "new", "page", "create", "desktop", "make", "tab", "file", "edit", "view", "close",
+        "save", "send", "find", "move",
+    ];
+    let instr_words: Vec<String> = instruction
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.len() >= 4)
+        .collect();
+    let mut instr_candidates: Vec<String> = instr_words
+        .iter()
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    for pair in instr_words.windows(2) {
+        let joined = format!("{}{}", pair[0], pair[1]);
+        if joined.len() >= 6 {
+            instr_candidates.push(joined);
+        }
+    }
+    if instr_candidates.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(usize, &VisibleWindow)> = None;
+    for win in windows {
+        let title_lower = win.window_title.to_lowercase();
+        let app_lower = win.app_name.to_lowercase();
+        let mut title_words: Vec<String> = title_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .chain(app_lower.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| w.len() >= 4 && !STOP.contains(w))
+            .map(str::to_string)
+            .collect();
+        title_words.sort();
+        title_words.dedup();
+
+        for cand in &instr_candidates {
+            if title_lower.contains(cand.as_str()) || app_lower.contains(cand.as_str()) {
+                return Some(win);
+            }
+            let cand_pk = crate::phonetic_lm::phonetic_key(cand);
+            if cand_pk.len() < 4 {
+                continue;
+            }
+            for tw in &title_words {
+                let tw_pk = crate::phonetic_lm::phonetic_key(tw);
+                let dist = levenshtein_distance(&cand_pk, &tw_pk);
+                let max_dist = if cand_pk.len() < 6 { 1 } else { 2 };
+                if dist <= max_dist {
+                    let score = 100usize.saturating_sub(dist * 25) + tw.len();
+                    if best.map(|(s, _)| score > s).unwrap_or(true) {
+                        best = Some((score, win));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, w)| w)
+}
+
 fn likely_multi_step_command(instruction: &str) -> bool {
     let normalized = format!(" {} ", instruction.to_lowercase());
     [
@@ -813,9 +1019,15 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
 
                     NativeEvent::VoicePartial { text, duration_ms } => {
                         println!("[Partial {}ms] {}", duration_ms, text);
-                        if speculative_llm_enabled {
-                            speculative.on_partial(&text, duration_ms, exec, Arc::clone(&planner)).await;
-                        }
+                        speculative
+                            .on_partial(
+                                &text,
+                                duration_ms,
+                                exec,
+                                Arc::clone(&planner),
+                                speculative_llm_enabled,
+                            )
+                            .await;
                     }
                     NativeEvent::VoiceFinal { text, duration_ms } => {
                         println!("[Final {}ms] {}", duration_ms, text);
@@ -829,7 +1041,20 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                             "voice.final_event_dispatch_prepare",
                             serde_json::json!({"transcript_chars": text.len()}),
                         );
+                        let had_early_nav = speculative.early_nav_executed();
                         let hit = speculative.take_matching_or_cancel(&text).await;
+                        if had_early_nav {
+                            let is_untitled = exec
+                                .cache()
+                                .current()
+                                .and_then(|s| s.window_title.as_deref())
+                                .map(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("untitled"))
+                                .unwrap_or(true);
+                            if is_untitled {
+                                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                                let _ = exec.refresh_state(true).await;
+                            }
+                        }
                         let prewarmed_ocr = if let Some(snap) = exec.cache().current() {
                             speculative.take_cached_ocr(&snap.bundle_id, snap.window_title.as_deref()).await
                         } else {
@@ -860,16 +1085,17 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                     maybe_ev = event_rx.recv() => {
                                         let Some(ev) = maybe_ev else { return; };
                                         match ev {
-                                            NativeEvent::VoiceFinal { text: barge_text, .. } => {
+                                            NativeEvent::VoiceFinal { text: barge_text, duration_ms } => {
                                                 let norm = SpeculativePlanner::normalize(&barge_text);
-                                                let wc = norm.split_whitespace().count();
                                                 if matches!(norm.as_str(), "stop" | "cancel" | "abort" | "never mind" | "nevermind") {
                                                     println!("[Voice] Interrupted by voice ({barge_text:?}).");
                                                     interrupts.trigger_cancel_think();
-                                                } else if wc >= 2 {
+                                                } else if is_valid_barge_in_command(&barge_text, duration_ms) {
                                                     println!("[Voice] Barge-in command: {barge_text:?}");
                                                     interrupts.trigger_cancel_think();
                                                     next_cmd = Some((barge_text, None, None));
+                                                } else {
+                                                    println!("[Voice] Ignoring non-command speech during execution: {barge_text:?}");
                                                 }
                                             }
                                             NativeEvent::EmergencyStopPressed { .. } => {
@@ -896,10 +1122,28 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
     }
 }
 
+fn is_valid_barge_in_command(text: &str, duration_ms: u64) -> bool {
+    if is_filler_utterance(text) || duration_ms < 800 {
+        return false;
+    }
+    let norm = SpeculativePlanner::normalize(text);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.len() < 2 {
+        return false;
+    }
+    const ACTION_VERBS: &[&str] = &[
+        "open", "launch", "go", "visit", "switch", "focus", "close", "click", "press", "tap",
+        "type", "write", "enter", "hit", "scroll", "drag", "draw", "move", "tile", "snap",
+        "select", "choose", "create", "post", "delete", "search", "find", "read", "copy",
+        "paste", "undo", "redo", "save", "refresh", "reload",
+    ];
+    words.len() >= 5 || words.iter().any(|w| ACTION_VERBS.contains(w))
+}
+
 fn speculative_planning_enabled(setting: Option<&str>) -> bool {
     setting
-        .map(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-        .unwrap_or(false)
+        .map(|value| !matches!(value.to_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
 }
 
 fn capture_result_phase(
@@ -914,16 +1158,28 @@ fn capture_result_phase(
 
 #[cfg(test)]
 mod tests {
-    use super::{likely_multi_step_command, speculative_planning_enabled};
+    use super::{
+        is_valid_barge_in_command, likely_multi_step_command, match_visible_window,
+        speculative_planning_enabled,
+    };
+    use crate::schema::VisibleWindow;
 
     #[test]
-    fn speculative_planning_is_off_unless_explicitly_enabled() {
-        assert!(!speculative_planning_enabled(None));
+    fn speculative_planning_is_on_unless_explicitly_disabled() {
+        assert!(speculative_planning_enabled(None));
         assert!(!speculative_planning_enabled(Some("off")));
         assert!(!speculative_planning_enabled(Some("0")));
-        assert!(!speculative_planning_enabled(Some("unexpected")));
+        assert!(!speculative_planning_enabled(Some("false")));
         assert!(speculative_planning_enabled(Some("1")));
         assert!(speculative_planning_enabled(Some("true")));
+    }
+
+    #[test]
+    fn ignores_non_command_barge_in_noise() {
+        assert!(!is_valid_barge_in_command("Quick emotional mind.", 1200));
+        assert!(!is_valid_barge_in_command("Open Safari", 400));
+        assert!(is_valid_barge_in_command("Open Safari", 1100));
+        assert!(is_valid_barge_in_command("Click create post", 1300));
     }
 
     #[test]
@@ -938,5 +1194,19 @@ mod tests {
         assert!(likely_multi_step_command(
             "Open a browser followed by clicking the requested button"
         ));
+    }
+
+    #[test]
+    fn matches_tiled_safari_window_with_asr_typo() {
+        let windows = vec![VisibleWindow {
+            app_name: "Safari".into(),
+            bundle_id: "com.apple.Safari".into(),
+            window_title: "Excalidraw Whiteboard".into(),
+        }];
+        let matched = match_visible_window("Draw circle and excaled draw.", &windows);
+        assert_eq!(
+            matched.map(|w| w.bundle_id.as_str()),
+            Some("com.apple.Safari")
+        );
     }
 }

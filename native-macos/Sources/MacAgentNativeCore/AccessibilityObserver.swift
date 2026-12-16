@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// Continuous macOS Accessibility observer.
@@ -190,6 +191,7 @@ public final class AccessibilityObserver {
             }
         }
 
+        let visibleWindows = listVisibleWindows(excludingPid: pid)
         let snap = UiSnapshotDTO(
             timestamp_ms: nowMs,
             app_name: app.localizedName ?? "Unknown",
@@ -198,7 +200,8 @@ public final class AccessibilityObserver {
             window_title: windowTitle,
             window_bounds: winBounds,
             elements: collected,
-            from_notification: fromNotification
+            from_notification: fromNotification,
+            visible_windows: visibleWindows
         )
 
         lock.lock()
@@ -207,6 +210,40 @@ public final class AccessibilityObserver {
         lock.unlock()
 
         return snap
+    }
+
+    private func listVisibleWindows(excludingPid: Int32) -> [VisibleWindowDTO] {
+        guard let rawList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+        var seen = Set<String>()
+        var result: [VisibleWindowDTO] = []
+        for info in rawList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            if layer != 0 { continue }
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? Int32, pidNum != excludingPid else {
+                continue
+            }
+            let title = (info[kCGWindowName as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if title.isEmpty { continue }
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let bundleId = NSRunningApplication(processIdentifier: pidNum)?.bundleIdentifier ?? ""
+            if bundleId.isEmpty { continue }
+            let dedupKey = "\(bundleId)|\(title)"
+            if seen.contains(dedupKey) { continue }
+            seen.insert(dedupKey)
+            result.append(VisibleWindowDTO(
+                app_name: ownerName,
+                bundle_id: bundleId,
+                window_title: title
+            ))
+            if result.count >= 10 { break }
+        }
+        return result
     }
 
     private func isVisible(_ bounds: RectDTO?, within winBounds: RectDTO?) -> Bool {

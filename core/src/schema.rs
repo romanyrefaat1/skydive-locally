@@ -49,6 +49,14 @@ pub struct UiElement {
     pub actions: Vec<String>,
 }
 
+/// Summary of another visible on-screen window (e.g. tiled beside the focused app).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleWindow {
+    pub app_name: String,
+    pub bundle_id: String,
+    pub window_title: String,
+}
+
 /// Snapshot of the currently focused application and window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
@@ -65,6 +73,9 @@ pub struct UiSnapshot {
     /// True if the snapshot was obtained via AX notifications vs fallback poll.
     #[serde(default)]
     pub from_notification: bool,
+    /// Other visible on-screen windows (from CGWindowListCopyWindowInfo).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_windows: Vec<VisibleWindow>,
 }
 
 /// Incremental state difference between two snapshots.

@@ -28,6 +28,18 @@ public struct UiElementDTO: Codable, Equatable {
     public let actions: [String]
 }
 
+public struct VisibleWindowDTO: Codable, Equatable {
+    public let app_name: String
+    public let bundle_id: String
+    public let window_title: String
+
+    public init(app_name: String, bundle_id: String, window_title: String) {
+        self.app_name = app_name
+        self.bundle_id = bundle_id
+        self.window_title = window_title
+    }
+}
+
 public struct UiSnapshotDTO: Codable, Equatable {
     public let timestamp_ms: UInt64
     public let app_name: String
@@ -37,6 +49,29 @@ public struct UiSnapshotDTO: Codable, Equatable {
     public let window_bounds: RectDTO?
     public let elements: [UiElementDTO]
     public let from_notification: Bool
+    public let visible_windows: [VisibleWindowDTO]
+
+    public init(
+        timestamp_ms: UInt64,
+        app_name: String,
+        bundle_id: String,
+        pid: Int32,
+        window_title: String?,
+        window_bounds: RectDTO?,
+        elements: [UiElementDTO],
+        from_notification: Bool,
+        visible_windows: [VisibleWindowDTO] = []
+    ) {
+        self.timestamp_ms = timestamp_ms
+        self.app_name = app_name
+        self.bundle_id = bundle_id
+        self.pid = pid
+        self.window_title = window_title
+        self.window_bounds = window_bounds
+        self.elements = elements
+        self.from_notification = from_notification
+        self.visible_windows = visible_windows
+    }
 }
 
 public struct PermissionStatusDTO: Codable, Equatable {

@@ -90,7 +90,8 @@ if [[ ! -S "$SOCK_PATH" ]]; then
 fi
 
 # 3. Build Rust agent-core only if binary is missing or src/Cargo.toml changed
-RUST_BIN="$ROOT_DIR/core/target/debug/agent-core"
+BUILD_PROFILE="${BUILD_PROFILE:-release}"
+RUST_BIN="$ROOT_DIR/core/target/$BUILD_PROFILE/agent-core"
 NEEDS_RUST_BUILD=0
 if [[ "$REBUILD" == "1" || ! -x "$RUST_BIN" ]]; then
   NEEDS_RUST_BUILD=1
@@ -100,7 +101,11 @@ fi
 
 if [[ "$NEEDS_RUST_BUILD" == "1" ]]; then
   echo "==> Building agent-core..."
-  (cd "$ROOT_DIR/core" && cargo build)
+  if [[ "$BUILD_PROFILE" == "release" ]]; then
+    (cd "$ROOT_DIR/core" && cargo build --release)
+  else
+    (cd "$ROOT_DIR/core" && cargo build)
+  fi
 fi
 
 rm -f "$TRACE_FILE"

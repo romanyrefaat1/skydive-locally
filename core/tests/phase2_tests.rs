@@ -143,6 +143,7 @@ fn prompt_separates_instruction_from_untrusted_screen_state() {
         window_bounds: None,
         elements: vec![],
         from_notification: true,
+                visible_windows: vec![],
     };
     let prompt =
         Planner::<MockLlm>::build_user_prompt("Open TextEdit", StatePayload::Full(&snap), None)
@@ -175,6 +176,7 @@ fn trace_redacts_secure_fields_and_credentials() {
             actions: vec![],
         }],
         from_notification: true,
+                visible_windows: vec![],
     };
     let redacted = redact_snapshot(&snap);
     assert_eq!(redacted.elements[0].value.as_deref(), Some("[REDACTED]"));
@@ -227,6 +229,7 @@ async fn task_loop_executes_verifies_and_completes() {
             actions: vec!["AXConfirm".into()],
         }],
         from_notification: true,
+                visible_windows: vec![],
     };
     let bridge = MockBridge {
         snap: Arc::new(Mutex::new(snap)),
@@ -285,6 +288,7 @@ async fn task_loop_navigates_then_reobserves_before_interacting() {
         window_bounds: None,
         elements: vec![],
         from_notification: true,
+                visible_windows: vec![],
     };
     let bridge = MockBridge {
         snap: Arc::new(Mutex::new(snap)),
@@ -395,6 +399,7 @@ async fn semantic_router_routes_without_hardcoded_open_prefix() {
             window_bounds: None,
             elements: vec![],
             from_notification: true,
+                visible_windows: vec![],
         })),
     };
     let route = router

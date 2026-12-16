@@ -97,7 +97,8 @@ impl<B: NativeBridge> AgentExecutor<B> {
             }
         }
 
-        let active_bundle = self.cache.current().map(|s| s.bundle_id.as_str());
+        let before_snap = self.cache.current().cloned();
+        let active_bundle = before_snap.as_ref().map(|s| s.bundle_id.as_str());
 
         // 3. Independent policy engine check.
         match self.policy.evaluate(&action, active_bundle) {
@@ -187,17 +188,23 @@ impl<B: NativeBridge> AgentExecutor<B> {
             };
         }
 
-        // 7. Deterministic postcondition verification via refreshed AX snapshot.
+        // 7. Deterministic postcondition verification + general UI diff via refreshed AX snapshot.
         let verify_start = Instant::now();
-        let (verified, verify_err) = {
+        let (verified, verify_err, diff_summary) = {
             let _timing = TimingSpan::start(
                 None,
                 "action.verify_postconditions",
                 serde_json::json!({"action_id": action.id}),
             );
-            self.verify_postconditions(&action).await
+            self.verify_postconditions(&action, before_snap.as_ref()).await
         };
         let verification_ms = verify_start.elapsed().as_millis() as u64;
+        let final_observed = match (observed_value, diff_summary) {
+            (Some(obs), Some(diff)) => Some(format!("{obs} | {diff}")),
+            (Some(obs), None) => Some(obs),
+            (None, Some(diff)) => Some(diff),
+            (None, None) => None,
+        };
 
         ActionResult {
             action_id: action.id,
@@ -205,7 +212,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
             verified,
             execution_ms,
             verification_ms,
-            observed_value,
+            observed_value: final_observed,
             error: verify_err,
         }
     }
@@ -242,34 +249,53 @@ impl<B: NativeBridge> AgentExecutor<B> {
         Ok(())
     }
 
-    async fn verify_postconditions(&mut self, action: &Action) -> (bool, Option<String>) {
-        if action.action != ActionType::OpenApp && is_empty_expected(&action.expected_result) {
-            return (true, None);
-        }
+    async fn verify_postconditions(
+        &mut self,
+        action: &Action,
+        before_snap: Option<&UiSnapshot>,
+    ) -> (bool, Option<String>, Option<String>) {
+        let is_click_or_drag = matches!(
+            action.action,
+            ActionType::PressElement | ActionType::MouseClick | ActionType::MouseDrag
+        );
+        let needs_explicit = !is_click_or_drag
+            && (action.action == ActionType::OpenApp || !is_empty_expected(&action.expected_result));
+        let max_attempts = if needs_explicit { 2 } else { 1 };
 
         // Refresh up to 2 times to catch async UI updates without arbitrary long sleeps.
-        for attempt in 0..2 {
+        for attempt in 0..max_attempts {
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             if let Err(e) = self.refresh_state(true).await {
-                return (false, Some(format!("Verification refresh failed: {e}")));
+                return (false, Some(format!("Verification refresh failed: {e}")), None);
             }
-            if let Some(snap) = self.cache.current() {
-                if matches_expected(snap, action).is_ok() {
-                    return (true, None);
+            if needs_explicit {
+                if let Some(snap) = self.cache.current() {
+                    if matches_expected(snap, action).is_ok() {
+                        let diff = summarize_ui_diff(before_snap, Some(snap));
+                        return (true, None, diff);
+                    }
                 }
             }
         }
 
         match self.cache.current() {
-            Some(snap) => match matches_expected(snap, action) {
-                Ok(()) => (true, None),
-                Err(reason) => (false, Some(format!("Postcondition failed: {reason}"))),
-            },
+            Some(snap) => {
+                let diff = summarize_ui_diff(before_snap, Some(snap));
+                if !needs_explicit {
+                    (true, None, diff)
+                } else {
+                    match matches_expected(snap, action) {
+                        Ok(()) => (true, None, diff),
+                        Err(reason) => (false, Some(format!("Postcondition failed: {reason}")), diff),
+                    }
+                }
+            }
             None => (
                 false,
                 Some("No UI snapshot available for verification".into()),
+                None,
             ),
         }
     }
@@ -350,4 +376,58 @@ fn matches_expected(snap: &UiSnapshot, action: &Action) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn element_display_name(el: &crate::schema::UiElement) -> Option<String> {
+    el.title
+        .as_deref()
+        .or(el.label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(40).collect())
+}
+
+fn summarize_ui_diff(before: Option<&UiSnapshot>, after: Option<&UiSnapshot>) -> Option<String> {
+    let (Some(b), Some(a)) = (before, after) else {
+        return None;
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if b.bundle_id != a.bundle_id {
+        parts.push(format!("active app changed to {} ({})", a.app_name, a.bundle_id));
+    } else if b.window_title != a.window_title {
+        parts.push(format!(
+            "window title changed to {:?}",
+            a.window_title.as_deref().unwrap_or("")
+        ));
+    }
+
+    let b_focused = b.elements.iter().find(|e| e.focused);
+    let a_focused = a.elements.iter().find(|e| e.focused);
+    if b_focused.map(|e| e.id.as_str()) != a_focused.map(|e| e.id.as_str()) {
+        if let Some(fe) = a_focused {
+            let desc = element_display_name(fe).unwrap_or_else(|| fe.role.clone());
+            parts.push(format!("focus moved to {} ({})", desc, fe.role));
+        }
+    }
+
+    let before_ids: std::collections::HashSet<&str> =
+        b.elements.iter().map(|e| e.id.as_str()).collect();
+    let mut added_names: Vec<String> = a
+        .elements
+        .iter()
+        .filter(|e| !before_ids.contains(e.id.as_str()))
+        .filter_map(element_display_name)
+        .collect();
+    added_names.dedup();
+    if !added_names.is_empty() {
+        let total = added_names.len();
+        added_names.truncate(6);
+        parts.push(format!("{total} new UI elements appeared: {:?}", added_names));
+    }
+
+    if parts.is_empty() {
+        Some("Effect: no AX state change detected".to_string())
+    } else {
+        Some(format!("Effect: {}", parts.join("; ")))
+    }
 }

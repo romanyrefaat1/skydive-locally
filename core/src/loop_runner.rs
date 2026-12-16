@@ -3,12 +3,10 @@ use crate::executor::AgentExecutor;
 use crate::llm::{LlmClient, VlmClient};
 use crate::macro_cache::MacroCache;
 use crate::planner::{
-    has_actionable_ax_elements, limit_plan_to_next_action, navigation_precedes_interaction,
-    needs_visual_vlm, parse_plan_json, resolve_som_targets, resolve_visual_coordinates,
-    validate_actions, validate_grounded_actions, PlanOutput, Planner, StatePayload,
-    FIXED_SYSTEM_PROMPT,
+    has_actionable_ax_elements, navigation_precedes_interaction, needs_visual_vlm,
+    resolve_normalized_point_to_screen, PlanOutput, Planner, StatePayload,
 };
-use crate::schema::{Action, VisionCapture};
+use crate::schema::{Action, ActionTarget, ActionType, VisionCapture};
 use crate::trace::{append_trace, redact_action, StepLatency, TimingScope, TimingSpan, TraceEntry};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -62,6 +60,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     exec.policy_mut().reset_task();
     exec.interrupts().reset_all();
     let mut last_error: Option<String> = None;
+    let mut last_no_change_sig: Option<String> = None;
     let mut steps_taken = 0usize;
     let mut replans = 0usize;
     let mut executed_actions: Vec<Action> = Vec::new();
@@ -174,13 +173,6 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             };
         }
 
-        let use_vlm = vlm_client.is_some()
-            && visual_needed_before_capture
-            && ocr_capture
-                .as_ref()
-                .and_then(|capture| capture.image_base64.as_ref())
-                .is_some();
-
         let state_snapshot = match exec.cache().current().cloned() {
             Some(snap) => snap,
             None => {
@@ -196,95 +188,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         let interrupts = exec.interrupts().clone();
 
         let plan_fut = async {
-            if use_vlm {
-                if let (Some(vlm), Some(cap)) = (vlm_client.as_ref(), ocr_capture.as_ref()) {
-                    if let Some(img_b64) = cap.image_base64.as_deref() {
-                        let ser_start = Instant::now();
-                        let prompt_text = Planner::<C>::build_user_prompt_with_image(
-                            instruction,
-                            state_payload,
-                            cap,
-                            last_error.as_deref(),
-                        )
-                        .map_err(|e| crate::llm::LlmError::InvalidJson(e.to_string()))?;
-                        let serialization_ms = ser_start.elapsed().as_millis() as u64;
-                        let resp = vlm
-                            .complete_with_image(FIXED_SYSTEM_PROMPT, &prompt_text, img_b64)
-                            .await?;
-                        let mut plan = match parse_plan_json(&resp.raw_text) {
-                            Ok(plan) => plan,
-                            Err(error) => {
-                                eprintln!(
-                                    "[Vision] VLM response was not planner JSON; refreshing AX and falling back to the text planner: {error}"
-                                );
-                                exec.refresh_state(true).await.map_err(|refresh_error| {
-                                    crate::llm::LlmError::Provider(format!(
-                                        "Could not refresh UI after invalid visual response: {refresh_error}"
-                                    ))
-                                })?;
-                                let refreshed_snapshot =
-                                    exec.cache().current().cloned().ok_or_else(|| {
-                                        crate::llm::LlmError::Provider(
-                                            "UI snapshot missing after visual response refresh"
-                                                .into(),
-                                        )
-                                    })?;
-                                let refreshed_payload = StatePayload::Full(&refreshed_snapshot);
-                                let fallback_reason = "The visual model returned a non-JSON action format. Ignore that format and plan only from the refreshed accessibility tree and OCR; never infer or reuse its target.";
-                                return planner
-                                    .plan_with_ocr(
-                                        instruction,
-                                        refreshed_payload,
-                                        exec.cache(),
-                                        None,
-                                        Some(fallback_reason),
-                                    )
-                                    .await;
-                            }
-                        };
-                        if plan.actions.is_empty() {
-                            eprintln!(
-                                "[Vision] Visual grounding returned no actions; retrying with the text planner"
-                            );
-                            let fallback_reason = "Visual grounding returned no actions. Re-evaluate the user's requested UI action using the current accessibility and OCR observations; do not claim completion unless the requested action is already satisfied.";
-                            let _fallback_timing = TimingSpan::start(
-                                Some(task_id),
-                                "planning.text_fallback",
-                                serde_json::json!({"reason": "visual_grounding_no_actions"}),
-                            );
-                            return planner
-                                .plan_with_ocr(
-                                    instruction,
-                                    state_payload,
-                                    exec.cache(),
-                                    ocr_capture.as_ref(),
-                                    Some(fallback_reason),
-                                )
-                                .await;
-                        }
-                        limit_plan_to_next_action(&mut plan);
-                        resolve_visual_coordinates(&mut plan.actions, cap)?;
-                        if let Some(snapshot) = exec.cache().current() {
-                            validate_grounded_actions(
-                                &mut plan.actions,
-                                instruction,
-                                snapshot,
-                                Some(cap),
-                            )?;
-                        }
-                        resolve_som_targets(&mut plan.actions, Some(cap))?;
-                        validate_actions(&plan.actions, exec.cache())?;
-                        return Ok(PlanOutput {
-                            plan,
-                            prompt_text,
-                            raw_response: resp.raw_text,
-                            serialization_ms,
-                            inference_ms: resp.inference_ms,
-                        });
-                    }
-                }
-            }
-            planner
+            let mut plan_out = planner
                 .plan_with_ocr(
                     instruction,
                     state_payload,
@@ -292,14 +196,24 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     ocr_capture.as_ref(),
                     last_error.as_deref(),
                 )
-                .await
+                .await?;
+            ground_visual_targets_if_needed(
+                &mut plan_out,
+                vlm_client.as_ref(),
+                &mut ocr_capture,
+                exec.bridge(),
+                task_id,
+                turn,
+            )
+            .await?;
+            Ok::<PlanOutput, crate::llm::LlmError>(plan_out)
         };
 
         let plan_res = {
             let _timing = TimingSpan::start(
                 Some(task_id),
                 "planning_turn",
-                serde_json::json!({"turn": turn, "use_vlm": use_vlm}),
+                serde_json::json!({"turn": turn, "use_vlm": vlm_client.is_some()}),
             );
             tokio::select! {
                 res = plan_fut => res,
@@ -461,8 +375,42 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 };
                 break;
             } else {
+                let effect = res
+                    .observed_value
+                    .and_then(|v| v.find("Effect: ").map(|idx| v[idx..].to_string()));
+                let no_change = effect
+                    .as_deref()
+                    .map(|e| e.contains("no AX state change detected"))
+                    .unwrap_or(false);
+                let action_sig = if no_change
+                    && matches!(
+                        action.action,
+                        ActionType::MouseClick | ActionType::PressElement
+                    ) {
+                    let target_desc = match &action.target {
+                        ActionTarget::ElementId { id } => id.clone(),
+                        _ => action
+                            .params
+                            .get("visual_target")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    };
+                    Some(format!("{:?}:{}", action.action, target_desc))
+                } else {
+                    None
+                };
+                if action_sig.is_some() && action_sig == last_no_change_sig {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: "Stopped after repeated click produced no UI change".into(),
+                        steps_taken,
+                        replans,
+                    };
+                }
+                last_no_change_sig = action_sig;
                 executed_actions.push(action);
-                last_error = None;
+                last_error = effect;
             }
         }
 
@@ -485,6 +433,117 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         steps_taken,
         replans,
     }
+}
+
+async fn ground_visual_targets_if_needed<B: NativeBridge>(
+    plan_out: &mut PlanOutput,
+    vlm_client: Option<&VlmClient>,
+    ocr_capture: &mut Option<VisionCapture>,
+    bridge: &B,
+    task_id: &str,
+    turn: usize,
+) -> Result<(), crate::llm::LlmError> {
+    let needs_point_grounding = plan_out.plan.actions.iter().any(|action| {
+        matches!(action.action, ActionType::MouseClick | ActionType::MouseDrag)
+            && matches!(action.target, ActionTarget::None)
+            && action
+                .params
+                .get("visual_target")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+    });
+    if !needs_point_grounding {
+        return Ok(());
+    }
+
+    let Some(vlm) = vlm_client else {
+        return Err(crate::llm::LlmError::InvalidJson(
+            "Unable to observe target: visual grounding model is unavailable for visual_target"
+                .into(),
+        ));
+    };
+
+    let missing_img = ocr_capture
+        .as_ref()
+        .and_then(|c| c.image_base64.as_ref())
+        .is_none();
+    if missing_img {
+        let mut timing = TimingSpan::start(
+            Some(task_id),
+            "vision.ocr_capture",
+            serde_json::json!({"turn": turn, "include_image": true, "reason": "vlm_point"}),
+        );
+        let res = bridge
+            .capture_ocr_with_image_timeout(true, std::time::Duration::from_secs(3))
+            .await;
+        timing.finish(capture_result_phase(&res));
+        if let Ok(cap) = res {
+            *ocr_capture = Some(cap);
+        }
+    }
+
+    let Some(cap) = ocr_capture.as_ref() else {
+        return Err(crate::llm::LlmError::InvalidJson(
+            "Unable to observe target: screenshot capture failed for visual_target".into(),
+        ));
+    };
+    let Some(img_b64) = cap.image_base64.as_deref() else {
+        return Err(crate::llm::LlmError::InvalidJson(
+            "Unable to observe target: screenshot image is missing for visual_target".into(),
+        ));
+    };
+
+    for action in plan_out.plan.actions.iter_mut() {
+        if !matches!(action.action, ActionType::MouseClick | ActionType::MouseDrag) {
+            continue;
+        }
+        let Some(desc) = action
+            .params
+            .get("visual_target")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+
+        let (nx, ny, ground_ms) = vlm.ground_target(&desc, img_b64).await?;
+        plan_out.inference_ms = plan_out.inference_ms.saturating_add(ground_ms);
+        let (x, y) = resolve_normalized_point_to_screen(nx, ny, cap);
+        action.target = ActionTarget::Coordinates { x, y };
+        action
+            .params
+            .insert("grounding_source".into(), serde_json::json!("vlm_point"));
+
+        if action.action == ActionType::MouseDrag
+            && (!action.params.contains_key("end_x") || !action.params.contains_key("end_y"))
+        {
+            if let Some(end_desc) = action
+                .params
+                .get("visual_end_target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                let (enx, eny, end_ms) = vlm.ground_target(&end_desc, img_b64).await?;
+                plan_out.inference_ms = plan_out.inference_ms.saturating_add(end_ms);
+                let (ex, ey) = resolve_normalized_point_to_screen(enx, eny, cap);
+                action.params.insert("end_x".into(), serde_json::json!(ex));
+                action.params.insert("end_y".into(), serde_json::json!(ey));
+            } else {
+                let max_x = cap.window_x + (cap.window_width - 20.0).max(20.0);
+                let max_y = cap.window_y + (cap.window_height - 20.0).max(20.0);
+                let ex = (x + 140.0).min(max_x);
+                let ey = (y + 140.0).min(max_y);
+                action.params.insert("end_x".into(), serde_json::json!(ex));
+                action.params.insert("end_y".into(), serde_json::json!(ey));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn instruction_requests_ui_action(instruction: &str) -> bool {
@@ -584,6 +643,7 @@ mod tests {
             window_bounds: None,
             elements: vec![],
             from_notification: false,
+                visible_windows: vec![],
         };
         assert!(!has_grounding_observation(Some(&snapshot), None));
 

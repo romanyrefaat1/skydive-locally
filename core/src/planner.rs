@@ -29,7 +29,7 @@ Respond ONLY with a valid JSON object matching this exact schema:
               | { "kind": "element_id", "id": string }
               | { "kind": "coordinates", "x": number, "y": number }
               | { "kind": "none" },
-      "params": { "text"?: string, "url"?: string, "dy"?: string, "end_som"?: number, "end_x"?: number, "end_y"?: number },
+      "params": { "text"?: string, "url"?: string, "dy"?: string, "end_som"?: number, "end_x"?: number, "end_y"?: number, "visual_target"?: string, "visual_end_target"?: string },
       "preconditions": {
         "required_bundle_id"?: string,
         "target_must_exist"?: boolean,
@@ -51,14 +51,21 @@ Rules:
 - Propose only the next single action. The executor will observe the UI again before planning the following step.
 - Use Set-of-Mark screenshot badges and <OCR_VISIBLE_TEXT> only when they are provided. Never invent SOM indices; if no OCR/SOM mapping is provided, do not use a "som" target.
 - If an enabled element in <ACTIONABLE_AX_ELEMENTS> identifies the requested target, use its exact id. Use press_element only when its actions include AXPress; use type_text with the exact id for a text field. Do not click its coordinates instead.
-- Use a SOM target when OCR identifies the requested target. Use raw coordinates only when the attached screenshot clearly shows the target; coordinates are screenshot pixels from the top-left and will be mapped to screen points by the executor. Never guess coordinates.
+- Use a SOM target when OCR identifies the requested target. When an icon, drawing tool, or canvas region is NOT in <ACTIONABLE_AX_ELEMENTS> or <OCR_VISIBLE_TEXT>, use mouse_click or mouse_drag with target { "kind": "none" } and set params.visual_target (and params.visual_end_target for mouse_drag) to a concise description (e.g. "circle or ellipse tool icon in the top toolbar"). Never guess coordinates.
 - Actions that open an app or URL may be grounded directly in the user's instruction; they do not require the destination to already be visible. For a multi-step task, perform that context-establishing action first, then wait for a fresh observation before choosing a UI target. Do not report a later target as unobservable before attempting an explicitly requested navigation step.
 - For open_app, never require the target app to already be active; verify activation by the target bundle ID and do not require a window-title match.
 - Website names and web services (for example Gmail) are not native apps: use open_url for their website, never open_app. If the user names a browser, set open_url.target to that browser's exact app bundle so the URL is opened in that browser. Do not require a page-title match for open_url; navigation is asynchronous, so re-observe before choosing the next action.
-- Clicks, typing, and spatial interactions require current AX, OCR, or screenshot evidence. If the next action needs a UI target and no evidence identifies it, return done:false, actions:[], and a summary beginning "Unable to observe target". Do not replan with unchanged missing observations.
-- Always include expected_result so the executor can verify postconditions deterministically.
+- If the requested UI object, piece, icon, or canvas region is visible on screen (even if missing from <ACTIONABLE_AX_ELEMENTS> or <OCR_VISIBLE_TEXT>), emit mouse_click or mouse_drag with target { "kind": "none" } and params.visual_target (plus params.visual_end_target for mouse_drag). Only return done:false, actions:[], "Unable to observe target" if the required app/page is not even open or visible.
+- Always include expected_result. Only set element_exists to a real AX label/title; for canvas clicks, icon tool selections, or mouse_drag, use { "window_title_contains": ... } or {}.
 - To switch apps, ALWAYS use open_app with the target bundle_id; NEVER press command+q or command+tab. To open a website, use open_url. Only create a browser tab with a browser-specific shortcut when the active app is visibly a browser; otherwise open the requested URL first.
 - AVOID press_shortcut unless you are 100% certain the current app natively supports it (e.g. NEVER use command+n or command+s in Safari/Chrome for web app actions like creating a post—click the visible UI element instead).
+- Keep "summary" concise (under 12 words) and output compact single-line JSON (no extra indentation) so responses stay fast and complete.
+- If <UNTRUSTED_SCREEN_STATE> shows `app=` already matches the target app, NEVER emit open_app or focus_window for it—immediately emit the next UI action (such as type_text or press_element).
+- Never return actions: [] with done: false unless the target app is not open/visible; if any part of <USER_INSTRUCTION> (e.g. typing text or hitting enter) is still uncompleted, emit the next action.
+- For press_element, mouse_click, or mouse_drag, set expected_result to {} unless you are certain active_bundle_id or window_title_contains will change.
+- After any UI action, <LAST_ACTION_EFFECT> reports what changed on screen (new elements, focus, or window title). Inspect it and the refreshed <ACTIONABLE_AX_ELEMENTS> to verify whether the goal is complete or another step (such as selecting from a newly opened menu or dialog) is needed.
+- If the requested UI target is not in the active app's <ACTIONABLE_AX_ELEMENTS> and <VISIBLE_WINDOWS> shows another window likely holding it (e.g. Safari or Notion), switch to that window via open_app with its exact bundle_id first instead of guessing nonexistent bundle IDs.
+- Never click a browser tab whose title already matches the active win= in <UNTRUSTED_SCREEN_STATE>. If the current page does not show the requested target and no other tab in <ACTIONABLE_AX_ELEMENTS> or <OCR_VISIBLE_TEXT> matches it, return done:false, actions:[], "Unable to observe target: requested page is not visible".
 - When the user's goal is complete, return "done": true and "actions": [].
 "#;
 
@@ -170,9 +177,15 @@ impl<C: LlmClient> Planner<C> {
         prompt.push_str("\n</USER_INSTRUCTION>\n\n");
 
         if let Some(err) = last_error {
-            prompt.push_str("<LAST_ACTION_FAILURE>\n");
-            prompt.push_str(err);
-            prompt.push_str("\n</LAST_ACTION_FAILURE>\n\n");
+            if let Some(effect) = err.strip_prefix("Effect: ") {
+                prompt.push_str("<LAST_ACTION_EFFECT>\n");
+                prompt.push_str(effect);
+                prompt.push_str("\n</LAST_ACTION_EFFECT>\n\n");
+            } else {
+                prompt.push_str("<LAST_ACTION_FAILURE>\n");
+                prompt.push_str(err);
+                prompt.push_str("\n</LAST_ACTION_FAILURE>\n\n");
+            }
         }
 
         prompt.push_str("<UNTRUSTED_SCREEN_STATE>\n");
@@ -443,6 +456,16 @@ pub fn resolve_visual_coordinates(
     Ok(())
 }
 
+/// Maps normalized `[0..1000]` coordinates from a visual grounding model into macOS logical screen points.
+pub fn resolve_normalized_point_to_screen(nx: f64, ny: f64, capture: &VisionCapture) -> (f64, f64) {
+    let clamped_x = nx.clamp(0.0, 1000.0);
+    let clamped_y = ny.clamp(0.0, 1000.0);
+    (
+        capture.window_x + (clamped_x / 1000.0) * capture.window_width,
+        capture.window_y + (clamped_y / 1000.0) * capture.window_height,
+    )
+}
+
 /// Validates that any `element_id` target referenced in the first proposed action exists in cache.
 /// Subsequent actions in a batch may reference elements that appear after step 1 (e.g. OpenApp -> TypeText).
 pub fn validate_actions(actions: &[Action], cache: &StateCache) -> Result<(), LlmError> {
@@ -497,6 +520,26 @@ pub fn validate_grounded_actions(
         return Ok(());
     };
 
+    if action
+        .params
+        .get("grounding_source")
+        .and_then(|v| v.as_str())
+        == Some("vlm_point")
+        && matches!(action.target, ActionTarget::Coordinates { .. })
+    {
+        return Ok(());
+    }
+    if matches!(
+        (&action.action, &action.target),
+        (ActionType::MouseClick | ActionType::MouseDrag, ActionTarget::None)
+    ) && action
+        .params
+        .get("visual_target")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Ok(());
+    }
     let target_shape_is_valid = matches!(
         (&action.action, &action.target),
         (
@@ -727,6 +770,16 @@ fn format_compact_snapshot_for_instruction(snap: &UiSnapshot, instruction: &str)
         "ax_interactive={} (full tree omitted)\n",
         count_interactive_elements(snap)
     ));
+    if !snap.visible_windows.is_empty() {
+        out.push_str("\n<VISIBLE_WINDOWS>\n");
+        for win in &snap.visible_windows {
+            out.push_str(&format!(
+                "- {} ({}): {:?}\n",
+                win.app_name, win.bundle_id, win.window_title
+            ));
+        }
+        out.push_str("</VISIBLE_WINDOWS>\n");
+    }
     out.push_str("\n<ACTIONABLE_AX_ELEMENTS>\n");
     out.push_str(&format_actionable_elements(&snap.elements, instruction));
     out.push_str("\n</ACTIONABLE_AX_ELEMENTS>\n");
@@ -781,8 +834,16 @@ fn format_actionable_elements(elements: &[UiElement], instruction: &str) -> Stri
 
     let values: Vec<serde_json::Value> = candidates
         .into_iter()
-        .take(20)
+        .take(24)
         .map(|(_, element, _)| {
+            let bounds = element.bounds.as_ref().map(|b| {
+                serde_json::json!({
+                    "x": b.x.round() as i64,
+                    "y": b.y.round() as i64,
+                    "w": b.width.round() as i64,
+                    "h": b.height.round() as i64,
+                })
+            });
             serde_json::json!({
                 "id": element.id,
                 "role": element.role,
@@ -790,7 +851,7 @@ fn format_actionable_elements(elements: &[UiElement], instruction: &str) -> Stri
                 "label": element.label,
                 "enabled": element.enabled,
                 "actions": element.actions,
-                "bounds": element.bounds,
+                "bounds": bounds,
             })
         })
         .collect();
@@ -820,16 +881,49 @@ fn is_actionable_ax_element(element: &UiElement) -> bool {
 
 /// Deterministically predicts whether a command needs VLM (UI-TARS / Qwen-VL) visual
 /// grounding on Turn 1 instead of relying solely on AX + Apple Vision OCR.
+pub fn is_non_apple_native_app(bundle_id: &str) -> bool {
+    let trimmed = bundle_id.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("com.apple.")
+}
+
 pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&VisionCapture>) -> bool {
+    // Non-Apple-native apps (Electron, Chromium, Java, custom canvases like Notion/VS Code/Slack)
+    // frequently omit or misreport interactive controls in AX, so prefer OCR + screenshot capture.
+    if is_non_apple_native_app(&snap.bundle_id) {
+        return true;
+    }
+
     let lower = instruction.to_lowercase();
     let has_target_action = lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
         matches!(
             word,
-            "click" | "press" | "tap" | "drag" | "select" | "choose" | "draw" | "compose"
+            "click"
+                | "press"
+                | "tap"
+                | "drag"
+                | "move"
+                | "drop"
+                | "slide"
+                | "resize"
+                | "select"
+                | "choose"
+                | "draw"
+                | "compose"
+                | "create"
+                | "post"
+                | "publish"
+                | "comment"
+                | "reply"
+                | "share"
         )
     });
     if !has_target_action {
         return false;
+    }
+
+    // Web pages in Safari (AXWebArea) often hide key buttons/inputs behind custom divs/ARIA.
+    if snap.elements.iter().any(|e| e.role == "AXWebArea") {
+        return true;
     }
 
     // 1. Spatial / icon / drawing cues that OCR text cannot disambiguate
@@ -855,6 +949,11 @@ pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&Visio
         "arrow",
         "draw",
         "canvas",
+        "piece",
+        "board",
+        "square",
+        "this",
+        "that",
     ];
     if visual_cues.iter().any(|c| lower.contains(c)) {
         return true;

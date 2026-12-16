@@ -237,7 +237,8 @@ impl LlmClient for OpenAiCompatClient {
                 "model": self.model,
                 "messages": messages,
                 "temperature": req.temperature,
-                "max_tokens": 512,
+                "max_tokens": 320,
+                "stream": true,
                 "chat_template_kwargs": { "enable_thinking": false },
                 "response_format": { "type": "json_object" }
             });
@@ -248,27 +249,88 @@ impl LlmClient for OpenAiCompatClient {
             if let Some(key) = crate::llm::resolve_omlx_api_key() {
                 req_builder = req_builder.bearer_auth(key);
             }
-            let resp = req_builder.send().await.map_err(|error| {
+            let mut resp = req_builder.send().await.map_err(|error| {
                 log_llm_error("planner", &self.model, &error);
                 LlmError::Http(error)
             })?;
             let status = resp.status();
-            let val: serde_json::Value = resp.json().await?;
-            let inference_ms = start.elapsed().as_millis() as u64;
-
             if !status.is_success() {
-                log_llm_error("planner", &self.model, format!("HTTP {status}: {val}"));
-                return Err(LlmError::Provider(format!("HTTP {status}: {val}")));
+                let err_body = resp.text().await.unwrap_or_default();
+                log_llm_error("planner", &self.model, format!("HTTP {status}: {err_body}"));
+                return Err(LlmError::Provider(format!("HTTP {status}: {err_body}")));
             }
 
-            let raw_text = val
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .ok_or_else(|| LlmError::InvalidJson("Missing choices[0].message.content".into()))?
-                .to_string();
+            let mut raw_text = String::new();
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut done = false;
+
+            while !done {
+                let Some(chunk) = resp.chunk().await.map_err(|error| {
+                    log_llm_error("planner", &self.model, &error);
+                    LlmError::Http(error)
+                })?
+                else {
+                    break;
+                };
+                line_buf.extend_from_slice(&chunk);
+                while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+                        continue;
+                    };
+                    if data == "[DONE]" {
+                        done = true;
+                        break;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(err) = val.get("error") {
+                            let msg = err.to_string();
+                            log_llm_error("planner", &self.model, &msg);
+                            return Err(LlmError::Provider(msg));
+                        }
+                        if let Some(delta) = val
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("delta"))
+                            .and_then(|d| d.get("content"))
+                            .and_then(|c| c.as_str())
+                        {
+                            raw_text.push_str(delta);
+                        }
+                    }
+                }
+            }
+            if !done && !line_buf.is_empty() {
+                let tail = String::from_utf8_lossy(&line_buf);
+                let trimmed = tail.trim();
+                if let Some(data) = trimmed.strip_prefix("data:").map(str::trim) {
+                    if data != "[DONE]" {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                            if let Some(delta) = val
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("delta"))
+                                .and_then(|d| d.get("content"))
+                                .and_then(|c| c.as_str())
+                            {
+                                raw_text.push_str(delta);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let inference_ms = start.elapsed().as_millis() as u64;
+            if raw_text.is_empty() {
+                return Err(LlmError::InvalidJson(
+                    "Empty streaming response from model".into(),
+                ));
+            }
 
             log_llm_response("planner", &self.model, &raw_text, inference_ms);
             Ok(LlmResponse {
@@ -604,6 +666,120 @@ impl VlmClient {
             raw_text,
             inference_ms,
         })
+    }
+
+    /// Lightweight coordinate-only grounding for dedicated GUI models (e.g. UI-TARS / ShowUI).
+    /// Sends a ~25-token prompt and requests up to 24 tokens so grounding completes in ~1-3s.
+    pub async fn ground_target(
+        &self,
+        target_description: &str,
+        image_base64: &str,
+    ) -> Result<(f64, f64, u64), LlmError> {
+        let _timing = TimingSpan::start(
+            None,
+            "llm.visual_grounding",
+            serde_json::json!({
+                "provider": "openai-compatible",
+                "model": self.model,
+                "mode": "point"
+            }),
+        );
+        let system_prompt = "You are a macOS GUI grounding model. Locate the requested UI element or region in the screenshot and reply ONLY with its center coordinates as [x, y] in 0..1000 normalized coordinates.";
+        let user_prompt = format!("Locate: {target_description}");
+        let body = serde_json::json!({
+            "model": self.model,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": user_prompt },
+                        {
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:image/jpeg;base64,{image_base64}") }
+                        }
+                    ]
+                }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 24,
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+
+        log_llm_request(
+            "visual-grounding-point",
+            &self.model,
+            &format!("target={target_description:?} [image {} bytes]", image_base64.len()),
+        );
+        let start = Instant::now();
+        let mut req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .json(&body);
+        if let Some(key) = resolve_omlx_api_key() {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.map_err(|error| {
+            log_llm_error("visual-grounding-point", &self.model, &error);
+            LlmError::Http(error)
+        })?;
+        let status = resp.status();
+        let val: serde_json::Value = resp.json().await?;
+        let inference_ms = start.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            log_llm_error(
+                "visual-grounding-point",
+                &self.model,
+                format!("HTTP {status}: {val}"),
+            );
+            return Err(LlmError::Provider(format!("HTTP {status}: {val}")));
+        }
+        let raw_text = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .ok_or_else(|| {
+                LlmError::InvalidJson("Missing choices[0].message.content in VLM response".into())
+            })?
+            .to_string();
+        log_llm_response("visual-grounding-point", &self.model, &raw_text, inference_ms);
+        let (x, y) = parse_point_response(&raw_text).ok_or_else(|| {
+            LlmError::InvalidJson(format!(
+                "VLM point grounding returned unparseable coordinates: {raw_text}"
+            ))
+        })?;
+        Ok((x, y, inference_ms))
+    }
+}
+
+/// Parses `[x, y]`, `(x, y)`, or `x, y` from a grounding model response.
+pub fn parse_point_response(raw: &str) -> Option<(f64, f64)> {
+    let mut nums = Vec::new();
+    let mut current = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() || (ch == '.' && !current.is_empty() && !current.contains('.')) {
+            current.push(ch);
+        } else if !current.is_empty() {
+            if let Ok(v) = current.parse::<f64>() {
+                nums.push(v);
+                if nums.len() == 2 {
+                    return Some((nums[0], nums[1]));
+                }
+            }
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        if let Ok(v) = current.parse::<f64>() {
+            nums.push(v);
+        }
+    }
+    if nums.len() >= 2 {
+        Some((nums[0], nums[1]))
+    } else {
+        None
     }
 }
 

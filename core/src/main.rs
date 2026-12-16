@@ -86,6 +86,7 @@ impl NativeBridge for MockTextEditBridge {
                 window_bounds: None,
                 elements,
                 from_notification: true,
+                visible_windows: vec![],
             })
         })
     }
@@ -190,7 +191,9 @@ async fn main() {
     let ollama_base =
         std::env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
 
+    let normalizer_prewarm = tokio::task::spawn_blocking(agent_core::router::prewarm_command_normalizer);
     let router = build_semantic_router(&omlx_base, &ollama_base).await;
+    let _ = normalizer_prewarm.await;
     let loop_cfg = LoopConfig {
         trace_path,
         ..Default::default()
