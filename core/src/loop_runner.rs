@@ -496,6 +496,9 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
 
                 let mut plan_out = plan_res_inner?;
                 let already_executed = early_results.len();
+                let had_nav_in_early = early_results
+                    .iter()
+                    .any(|(a, _)| matches!(a.action, ActionType::OpenApp | ActionType::OpenUrl));
                 let mut stream_failed: Option<String> = None;
                 for (act, res) in early_results {
                     steps_taken += 1;
@@ -531,9 +534,6 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 if let Some(err_msg) = stream_failed {
                     return Err(crate::llm::LlmError::Provider(err_msg));
                 }
-                let had_nav_in_early = early_results
-                    .iter()
-                    .any(|(a, _)| matches!(a.action, ActionType::OpenApp | ActionType::OpenUrl));
                 if had_nav_in_early {
                     // Re-observe newly navigated app/page on the next turn before interacting further.
                     plan_out.plan.actions.clear();
