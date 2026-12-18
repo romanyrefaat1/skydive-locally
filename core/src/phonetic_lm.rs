@@ -394,6 +394,41 @@ impl PhoneticLm {
                 .rev()
                 .collect();
 
+            // Resolve common speech-recognition homophones from command context before
+            // consulting optional language-model scores (which can vary by local ARPA file).
+            let next_clean = orig_tokens
+                .get(idx + 1)
+                .map(|token| {
+                    token
+                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\\'')
+                        .to_lowercase()
+                })
+                .unwrap_or_default();
+            if clean == "right"
+                && matches!(
+                    next_clean.as_str(),
+                    "hello" | "high" | "hi" | "a" | "an" | "the" | "this" | "that"
+                        | "message" | "email" | "text" | "post" | "in" | "to" | "something"
+                )
+            {
+                let corrected = preserve_leading_case(raw, "write");
+                best_tokens[idx] = format!("{corrected}{trailing_punct}");
+                best_score = self.score_tokens(&best_tokens);
+                continue;
+            }
+
+            if clean == "high" && idx > 0 {
+                let previous = best_tokens[idx - 1]
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '\\'')
+                    .to_lowercase();
+                if previous == "write" {
+                    let corrected = preserve_leading_case(raw, "hi");
+                    best_tokens[idx] = format!("{corrected}{trailing_punct}");
+                    best_score = self.score_tokens(&best_tokens);
+                    continue;
+                }
+            }
+
             let is_known_verb = CORE_COMMAND_VERBS.contains(&clean.as_str());
 
             // 0. Snap near-phonetic ASR typos of leading command verbs (e.g. "Tybe" -> "Type")
