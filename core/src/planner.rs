@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
-pub const MAX_ACTIONS_PER_TURN: usize = 12;
+pub const MAX_ACTIONS_PER_TURN: usize = 1;
 
 fn add_session_history(prompt: String, session_history: Option<&str>) -> String {
     let Some(history) = session_history
@@ -1607,6 +1607,14 @@ fn format_actionable_elements_with_new(
                 n == &lbl || (n.len() >= 12 && (lbl.starts_with(n.as_str()) || n.starts_with(&lbl)))
             })
     };
+
+    // When the instruction directly names an available control, omit unrelated controls
+    // so small models cannot be distracted by similarly prominent buttons.
+    if deduped.iter().any(|(_, _, relevance)| *relevance > 0) {
+        deduped.retain(|(_, element, relevance)| {
+            *relevance > 0 || element.focused || is_newly_appeared(element)
+        });
+    }
 
     deduped.sort_by(|a, b| {
         let control_rank = |el: &UiElement| -> u8 {
