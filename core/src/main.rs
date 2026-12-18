@@ -1,18 +1,19 @@
 use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge, PermissionStatus, UdsNativeBridge};
 use agent_core::executor::AgentExecutor;
 use agent_core::interrupt::InterruptController;
-use agent_core::llm::{OllamaClient, OpenAiCompatClient};
+use agent_core::llm::{LlmClient, OllamaClient, OpenAiCompatClient};
 use agent_core::loop_runner::LoopConfig;
 use agent_core::planner::Planner;
 use agent_core::policy::{PolicyConfig, PolicyEngine};
-use agent_core::router::{AnyEmbedder, OllamaEmbedder, OpenAiEmbedder, SemanticRouter};
+use agent_core::router::{AnyEmbedder, Embedder, OllamaEmbedder, OpenAiEmbedder, SemanticRouter};
 use agent_core::schema::{
     Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, Precondition, Rect,
     UiElement, UiSnapshot,
 };
 use agent_core::trace::TimingSpan;
 use agent_core::voice::{execute_instruction, execute_text_instruction, run_voice_loop};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -145,6 +146,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let use_mock = args.iter().any(|a| a == "--mock");
     let use_voice = args.iter().any(|a| a == "--voice");
+    let use_interactive_text = args.iter().any(|a| a == "--interactive");
     let voice_file = arg_value(&args, "--voice-file");
     let task = arg_value(&args, "--task");
     let provider = arg_value(&args, "--provider").unwrap_or_else(|| "omlx".to_string());
@@ -258,16 +260,30 @@ async fn main() {
         return;
     }
 
-    if let Some(instruction) = task {
-        println!("[Phase 2] Running planner ({provider}: {model}) for task: {instruction}");
+    if task.is_some() || use_interactive_text {
+        let keep_session_open = use_interactive_text || io::stdin().is_terminal();
         if provider == "omlx" {
             let planner = Planner::new(OpenAiCompatClient::new(&omlx_base, &model));
-            execute_text_instruction(&instruction, &mut exec, &planner, router.as_ref(), loop_cfg)
-                .await;
+            run_text_session(
+                &mut exec,
+                &planner,
+                router.as_ref(),
+                loop_cfg,
+                task,
+                keep_session_open,
+            )
+            .await;
         } else {
             let planner = Planner::new(OllamaClient::new(&ollama_base, &model));
-            execute_text_instruction(&instruction, &mut exec, &planner, router.as_ref(), loop_cfg)
-                .await;
+            run_text_session(
+                &mut exec,
+                &planner,
+                router.as_ref(),
+                loop_cfg,
+                task,
+                keep_session_open,
+            )
+            .await;
         }
     } else {
         println!("[Phase 1] Connected to Swift native daemon. Running hardcoded TextEdit demo...");
@@ -380,4 +396,103 @@ async fn run_phase1_demo<B: NativeBridge>(
         })
         .await;
     println!("Step 2 (Type & Verify): {:?}", type_res);
+}
+
+
+/// Runs text tasks in one live process so the native daemon, UI cache, and recent
+/// conversation context survive between user turns.
+async fn run_text_session<B, C, E>(
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    router: Option<&SemanticRouter<E>>,
+    loop_cfg: LoopConfig,
+    first_instruction: Option<String>,
+    keep_open: bool,
+)
+where
+    B: NativeBridge,
+    C: LlmClient,
+    E: Embedder,
+{
+    const MAX_HISTORY_TURNS: usize = 8;
+    const MAX_HISTORY_CHARS: usize = 6_000;
+
+    let mut history: VecDeque<String> = VecDeque::new();
+    let mut next_instruction = first_instruction;
+
+    loop {
+        let instruction = match next_instruction.take() {
+            Some(instruction) => instruction,
+            None if keep_open => {
+                print!("\nYou> ");
+                let _ = io::stdout().flush();
+                let mut line = String::new();
+                match io::stdin().read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line = line.trim().to_string();
+                        if line.eq_ignore_ascii_case("/exit")
+                            || line.eq_ignore_ascii_case("/quit")
+                        {
+                            println!("[TextSession] Exiting text session.");
+                            break;
+                        }
+                        if line.is_empty() {
+                            continue;
+                        }
+                        line
+                    }
+                    Err(error) => {
+                        eprintln!("[TextSession] Could not read input: {error}");
+                        break;
+                    }
+                }
+            }
+            None => break,
+        };
+
+        let contextual_instruction = if history.is_empty() {
+            instruction.clone()
+        } else {
+            let mut selected: Vec<&String> = Vec::new();
+            let mut used_chars = 0usize;
+            for previous in history.iter().rev() {
+                if used_chars + previous.len() > MAX_HISTORY_CHARS {
+                    break;
+                }
+                selected.push(previous);
+                used_chars += previous.len();
+            }
+            selected.reverse();
+            let history_text = selected
+                .iter()
+                .enumerate()
+                .map(|(index, previous)| format!("Turn {}: {}", index + 1, previous))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "<SESSION_HISTORY>\nThese are earlier user messages from this same live session. Use them only to understand references and preserve ongoing tasks; do not repeat actions already completed.\n{history_text}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{instruction}\n</CURRENT_REQUEST>"
+            )
+        };
+
+        println!("\n[TextSession] Task: {instruction}");
+        execute_text_instruction(
+            &contextual_instruction,
+            exec,
+            planner,
+            router,
+            loop_cfg.clone(),
+        )
+        .await;
+
+        history.push_back(instruction);
+        while history.len() > MAX_HISTORY_TURNS {
+            history.pop_front();
+        }
+
+        if !keep_open {
+            break;
+        }
+        println!("[TextSession] Ready for the next request. Type /exit to quit.");
+    }
 }
