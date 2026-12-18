@@ -107,6 +107,7 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut executed_actions: Vec<Action> = Vec::new();
     let mut last_browser_url: Option<String> = None;
     let mut pending_resume_goal: Option<String> = None;
+    let mut pending_watch_condition: Option<String> = None;
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
     let mut pending_writing_ready = false;
     let initial_bundle_id = exec
@@ -120,6 +121,55 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut next_turn = 0usize;
     let mut turn_limit = cfg.max_turns;
     while next_turn < turn_limit {
+        if let Some(condition) = pending_watch_condition.take() {
+            publish_agent_status(
+                exec.bridge(),
+                "watching",
+                &format!("Waiting for: {condition}"),
+            )
+            .await;
+            println!("[Watch] Waiting for a relevant screen change: {condition}");
+            loop {
+                tokio::select! {
+                    result = exec.bridge().wait_for_screen_change(30_000) => {
+                        match result {
+                            Ok(true) => break,
+                            Ok(false) => continue,
+                            Err(error) => {
+                                return TaskOutcome {
+                                    completed: false,
+                                    summary: format!("Could not monitor the screen for {condition}: {error}"),
+                                    steps_taken,
+                                    replans,
+                                };
+                            }
+                        }
+                    }
+                    reason = exec.interrupts().wait_for_think_interrupt() => {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: format!("Stopped while watching {condition}: {reason}"),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                }
+            }
+            if let Err(error) = exec.refresh_state(true).await {
+                return TaskOutcome {
+                    completed: false,
+                    summary: format!("Screen changed, but re-observation failed: {error}"),
+                    steps_taken,
+                    replans,
+                };
+            }
+            last_error = Some(format!(
+                "Watch condition: {condition}. The screen changed. Re-evaluate the current screen; if the condition is not true yet, output watch with the same condition again. Do not wait for a new user instruction."
+            ));
+            turn_limit = turn_limit.saturating_add(1);
+            continue;
+        }
+
         let turn = next_turn;
         next_turn = next_turn.saturating_add(1);
         publish_agent_status(
@@ -771,46 +821,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 continue;
             }
             Ok(PlannedTurn::Watch(condition)) => {
-                publish_agent_status(exec.bridge(), "watching", &format!("Waiting for: {condition}")).await;
-                println!("[Watch] Waiting for a relevant screen change: {condition}");
-                loop {
-                    tokio::select! {
-                        result = exec.bridge().wait_for_screen_change(30_000) => {
-                            match result {
-                                Ok(true) => break,
-                                Ok(false) => continue,
-                                Err(error) => {
-                                    return TaskOutcome {
-                                        completed: false,
-                                        summary: format!("Could not monitor the screen for {condition}: {error}"),
-                                        steps_taken,
-                                        replans,
-                                    };
-                                }
-                            }
-                        }
-                        reason = exec.interrupts().wait_for_think_interrupt() => {
-                            return TaskOutcome {
-                                completed: false,
-                                summary: format!("Stopped while watching {condition}: {reason}"),
-                                steps_taken,
-                                replans,
-                            };
-                        }
-                    }
-                }
-                if let Err(error) = exec.refresh_state(true).await {
-                    return TaskOutcome {
-                        completed: false,
-                        summary: format!("Screen changed, but re-observation failed: {error}"),
-                        steps_taken,
-                        replans,
-                    };
-                }
-                last_error = Some(format!(
-                    "Watch condition: {condition}. The screen changed. Re-evaluate the current screen; if the condition is not true yet, output watch with the same condition again. Do not wait for a new user instruction."
-                ));
-                turn_limit = turn_limit.saturating_add(1);
+                pending_watch_condition = Some(condition);
                 continue;
             }
             Ok(PlannedTurn::Finished(summary)) => {
@@ -1653,6 +1664,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                     break;
                 }
             }
+        }
+
+        if !batch_failed && !plan_out.plan.done {
+            pending_watch_condition = plan_out.plan.watch_condition.clone();
         }
 
         if batch_failed && replans > cfg.max_replans {
