@@ -33,6 +33,8 @@ pub struct LoopConfig {
     pub max_replans: usize,
     pub trace_path: Option<PathBuf>,
     pub force_visual: bool,
+    /// Earlier user utterances for resolving references in this task only.
+    pub session_history: Option<String>,
 }
 
 impl Default for LoopConfig {
@@ -42,6 +44,7 @@ impl Default for LoopConfig {
             max_replans: 3,
             trace_path: None,
             force_visual: false,
+            session_history: None,
         }
     }
 }
@@ -455,7 +458,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                         "UI-TARS found no numbered visual targets to act on".into(),
                     ));
                 }
-                let prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
+                let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
+                if let Some(history) = cfg.session_history.as_deref().filter(|value| !value.trim().is_empty()) {
+                    prompt = format!(
+                        "<SESSION_HISTORY>\n{history}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{prompt}\n</CURRENT_REQUEST>"
+                    );
+                }
                 let response = vlm
                     .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
                     .await?;
@@ -514,12 +522,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
                 let mut stream_cache = crate::state::StateCache::new();
                 stream_cache.update(state_snapshot.clone());
-                let stream_fut = planner.plan_with_ocr_streaming(
+                let stream_fut = planner.plan_with_ocr_streaming_and_history(
                     active_instruction,
                     state_payload,
                     &stream_cache,
                     ocr_capture.as_ref(),
                     last_error.as_deref(),
+                    cfg.session_history.as_deref(),
                     action_tx,
                 );
                 let snap_elements = state_snapshot.elements.clone();
