@@ -1733,10 +1733,10 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                 println!("[Voice] Clarification cancelled.");
                                 continue;
                             }
-                            push_voice_history(&mut voice_history, &format!(
-                                "Agent asked: {} User answered: {}",
-                                pending.paused_question, text
-                            ));
+                            let clarification_history_entry = format!(
+                                "Request: {} | Agent asked: {} | User answered: {}",
+                                pending.paused_step, pending.paused_question, text
+                            );
                             let mut clarification_cfg = loop_cfg.clone();
                             clarification_cfg.session_history = voice_history_prompt(&voice_history);
                             resume_clarified_voice_task(
@@ -1748,6 +1748,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                 clarification_cfg,
                             )
                             .await;
+                            push_voice_history(&mut voice_history, &clarification_history_entry);
                             continue;
                         }
                         if is_filler_utterance(&text) {
