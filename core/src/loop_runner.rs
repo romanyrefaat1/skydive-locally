@@ -24,6 +24,7 @@ enum PlannedTurn {
     Ready(PlanOutput, String),
     Wait(Duration),
     Watch(String),
+    HandBack(String),
     Finished(String),
     Clarify(String),
 }
@@ -514,6 +515,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                     ));
                 }
                 let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
+                if let Some(effect) = last_error.as_deref().filter(|value| !value.trim().is_empty()) {
+                    prompt = format!(
+                        "{prompt}\nLast action effect (do not repeat a completed click): {effect}"
+                    );
+                }
                 if let Some(history) = cfg
                     .session_history
                     .as_deref()
@@ -558,6 +564,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                 match parsed {
                     crate::ui_tars::UiTarsDecision::Finished(summary) => {
                         Ok(PlannedTurn::Finished(summary))
+                    }
+                    crate::ui_tars::UiTarsDecision::HandBack(reason) => {
+                        Ok(PlannedTurn::HandBack(reason))
                     }
                     crate::ui_tars::UiTarsDecision::Wait(duration) => {
                         Ok(PlannedTurn::Wait(duration))
@@ -822,6 +831,17 @@ pub async fn run_task_loop_with_ocr_and_router<
             }
             Ok(PlannedTurn::Watch(condition)) => {
                 pending_watch_condition = Some(condition);
+                continue;
+            }
+            Ok(PlannedTurn::HandBack(reason)) => {
+                println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
+                cfg.force_visual = false;
+                pending_resume_goal = None;
+                last_error = Some(if reason.is_empty() {
+                    "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls.".into()
+                } else {
+                    format!("Effect: Tier 2 handed control back to Tier 1 ({reason}); continue using AX/DOM controls.")
+                });
                 continue;
             }
             Ok(PlannedTurn::Finished(summary)) => {

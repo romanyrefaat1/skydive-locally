@@ -1629,14 +1629,6 @@ fn format_actionable_elements_with_new(
             })
     };
 
-    // When the instruction directly names an available control, omit unrelated controls
-    // so small models cannot be distracted by similarly prominent buttons.
-    if deduped.iter().any(|(_, _, relevance)| *relevance > 0) {
-        deduped.retain(|(_, element, relevance)| {
-            *relevance > 0 || element.focused || is_newly_appeared(element)
-        });
-    }
-
     deduped.sort_by(|a, b| {
         let control_rank = |el: &UiElement| -> u8 {
             let label_len = el

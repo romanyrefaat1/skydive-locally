@@ -1586,6 +1586,23 @@ fn latest_partial_clause(partial: &str) -> &str {
 
 fn likely_multi_step_command(instruction: &str) -> bool {
     let normalized = format!(" {} ", instruction.to_lowercase());
+    // Let the main planner handle reading/research/summary commands directly so
+    // the small local splitter doesn't drop content clauses.
+    if [
+        " read ",
+        " summar",
+        " news ",
+        " research ",
+        " article",
+        " latest ",
+        " find out ",
+        " look up ",
+    ]
+    .iter()
+    .any(|kw| normalized.contains(kw))
+    {
+        return false;
+    }
     [
         " and ",
         " then ",

@@ -164,10 +164,10 @@ if [[ "$ARG1" == "--activity" ]]; then
 elif [[ "$ARG1" == "--interactive" ]]; then
   echo "==> Running persistent text session ($PROVIDER: $MODEL)..."
 
-  MAC_AGENT_SOCKET="$SOCK_PATH" "$RUST_BIN" \\
-    --provider "$PROVIDER" \\
-    --model "$MODEL" \\
-    --interactive \\
+  MAC_AGENT_SOCKET="$SOCK_PATH" "$RUST_BIN" \
+    --provider "$PROVIDER" \
+    --model "$MODEL" \
+    --interactive \
     --trace "$TRACE_FILE" 2>&1 | tee -a "$OUTPUT_LOG"
 
 elif [[ "$ARG1" == "--voice" ]]; then

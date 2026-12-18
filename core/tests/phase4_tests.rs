@@ -373,7 +373,9 @@ fn actionable_ax_prompt_is_small_and_includes_grounding_fields() {
     assert!(prompt.contains("AXButton"));
     assert!(prompt.contains("Compose"));
     assert!(prompt.contains("press"));
-    assert!(!prompt.contains("gmail_archive"));
+    let compose_pos = prompt.find("gmail_compose").expect("compose present");
+    let archive_pos = prompt.find("gmail_archive").expect("archive kept in shortlist");
+    assert!(compose_pos < archive_pos, "matching element should rank first");
 }
 
 #[test]

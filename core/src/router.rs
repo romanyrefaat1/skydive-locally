@@ -27,7 +27,6 @@ pub enum FastIntent {
     MediaVolDown,
     ShortcutNewTab,
     ShortcutCloseTab,
-    ShortcutFind,
     ShortcutCopy,
     ShortcutPaste,
     ShortcutUndo,
@@ -293,7 +292,6 @@ impl<E: Embedder> SemanticRouter<E> {
             (FastIntent::MediaVolDown, "turn volume down"),
             (FastIntent::ShortcutNewTab, "new tab"),
             (FastIntent::ShortcutCloseTab, "close tab"),
-            (FastIntent::ShortcutFind, "find in page"),
             (FastIntent::ShortcutCopy, "copy selection"),
             (FastIntent::ShortcutPaste, "paste clipboard"),
             (FastIntent::ShortcutUndo, "undo last action"),
@@ -599,16 +597,6 @@ impl<E: Embedder> SemanticRouter<E> {
                     "fast_close_tab",
                     ActionType::PressShortcut,
                     [("text", "command+w")],
-                ))
-            }
-            FastIntent::ShortcutFind => {
-                if !lower.contains("find") && !lower.contains("search") {
-                    return None;
-                }
-                wrap(simple_action(
-                    "fast_find",
-                    ActionType::PressShortcut,
-                    [("text", "command+f")],
                 ))
             }
             FastIntent::ShortcutCopy => {

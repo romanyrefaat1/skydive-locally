@@ -340,6 +340,46 @@ impl LlmClient for OllamaClient {
 
 /// OpenAI-compatible `/v1/chat/completions` client for oMLX (e.g. Qwen3.5-4B / Qwen4-35B-A3B).
 
+fn chat_completions_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/openai") || base.ends_with("/v1") || base.ends_with("/v1beta") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+fn is_local_omlx_url(base_url: &str) -> bool {
+    base_url.contains("127.0.0.1") || base_url.contains("localhost")
+}
+
+fn resolve_non_empty_env(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_endpoint_api_key(base_url: &str, primary_envs: &[&str]) -> Option<String> {
+    if let Some(key) = resolve_non_empty_env(primary_envs) {
+        return Some(key);
+    }
+    if base_url.contains("generativelanguage.googleapis.com") {
+        if let Some(key) = resolve_non_empty_env(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
+            return Some(key);
+        }
+    }
+    if is_local_omlx_url(base_url) {
+        return resolve_omlx_api_key();
+    }
+    None
+}
+
 pub fn resolve_omlx_api_key() -> Option<String> {
     if let Ok(k) = std::env::var("OMLX_API_KEY") {
         if !k.trim().is_empty() {
@@ -384,6 +424,7 @@ pub fn resolve_omlx_api_key() -> Option<String> {
 pub struct OpenAiCompatClient {
     base_url: String,
     model: String,
+    api_key: Option<String>,
     http: reqwest::Client,
 }
 
@@ -394,11 +435,25 @@ impl OpenAiCompatClient {
             .timeout(std::time::Duration::from_secs(45))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let api_key = resolve_endpoint_api_key(&base_url, &[]);
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url,
             model: model.into(),
+            api_key,
             http,
         }
+    }
+
+    pub fn planner_from_env(fallback_base_url: &str, model: impl Into<String>) -> Self {
+        let base_url = resolve_non_empty_env(&["PLANNER_URL", "OMLX_BASE_URL", "OMLX_URL"])
+            .unwrap_or_else(|| fallback_base_url.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let api_key = resolve_endpoint_api_key(&base_url, &["PLANNER_API_KEY"]);
+        let mut client = Self::new(base_url, model);
+        client.api_key = api_key;
+        client
     }
 }
 
@@ -479,19 +534,21 @@ impl OpenAiCompatClient {
                 256
             };
 
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "model": self.model,
                 "messages": messages,
                 "temperature": req.temperature,
                 "max_tokens": max_tokens,
-                "stream": true,
-                "chat_template_kwargs": { "enable_thinking": false }
+                "stream": true
             });
+            if is_local_omlx_url(&self.base_url) {
+                body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+            }
 
-            let url = format!("{}/v1/chat/completions", self.base_url);
+            let url = chat_completions_url(&self.base_url);
             let start = Instant::now();
             let mut req_builder = self.http.post(&url).json(&body);
-            if let Some(key) = crate::llm::resolve_omlx_api_key() {
+            if let Some(key) = self.api_key.as_deref() {
                 req_builder = req_builder.bearer_auth(key);
             }
             let mut resp = req_builder.send().await.map_err(|error| {
@@ -778,6 +835,11 @@ impl AsrCorrector {
             || fixed_lower.contains("transcript:")
             || (!active_app.trim().is_empty()
                 && fixed_lower.starts_with(&format!("{}:", active_app.trim().to_lowercase())));
+        let app_prefix = format!("{} -", active_app.to_lowercase());
+        if !transcript.contains(" - ") && fixed.to_lowercase().starts_with(&app_prefix) {
+            log_llm_error("asr-correction", &self.model, "rejected active-app prefix hallucination");
+            return None;
+        }
         if fixed.is_empty() || echoed_prompt || fixed.len() > transcript.len() * 3 + 32 {
             log_llm_error(
                 "asr-correction",
@@ -807,6 +869,7 @@ pub const DEFAULT_VLM_MODEL: &str = "wi-fi2/ui_tars_2b_mlx_4bit";
 pub struct VlmClient {
     base_url: String,
     model: String,
+    api_key: Option<String>,
     http: reqwest::Client,
 }
 
@@ -820,10 +883,11 @@ impl VlmClient {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())?;
-        let base_url = std::env::var("OMLX_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8000".into())
+        let base_url = resolve_non_empty_env(&["VLM_URL", "PLANNER_URL", "OMLX_URL"])
+            .unwrap_or_else(|| "http://127.0.0.1:8000".into())
             .trim_end_matches('/')
             .to_string();
+        let api_key = resolve_endpoint_api_key(&base_url, &["VLM_API_KEY", "PLANNER_API_KEY"]);
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(45))
@@ -832,6 +896,7 @@ impl VlmClient {
         Some(Self {
             base_url,
             model,
+            api_key,
             http,
         })
     }
@@ -848,6 +913,7 @@ impl VlmClient {
             return cached.as_ref().map(|model| Self {
                 base_url: base.to_string(),
                 model: model.clone(),
+                api_key: resolve_endpoint_api_key(base, &[]),
                 http: reqwest::Client::new(),
             });
         }
@@ -913,6 +979,7 @@ impl VlmClient {
         found.map(|model| Self {
             base_url: base.to_string(),
             model,
+            api_key: resolve_endpoint_api_key(base, &[]),
             http,
         })
     }
@@ -929,7 +996,7 @@ impl VlmClient {
             serde_json::json!({"provider": "openai-compatible", "model": self.model}),
         );
         let system_prompt = prefix_qwen3_no_think(&self.model, &system_prompt);
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.model,
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -946,9 +1013,11 @@ impl VlmClient {
             ],
             "temperature": 0.1,
             "max_tokens": 512,
-            "chat_template_kwargs": { "enable_thinking": false },
             "response_format": { "type": "json_object" }
         });
+        if is_local_omlx_url(&self.base_url) {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+        }
 
         log_llm_request(
             "visual-grounding",
@@ -961,9 +1030,9 @@ impl VlmClient {
         let start = Instant::now();
         let mut req = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
+            .post(chat_completions_url(&self.base_url))
             .json(&body);
-        if let Some(key) = resolve_omlx_api_key() {
+        if let Some(key) = self.api_key.as_deref() {
             req = req.bearer_auth(key);
         }
         let resp = req.send().await.map_err(|error| {
@@ -1011,7 +1080,7 @@ impl VlmClient {
             serde_json::json!({"provider": "openai-compatible", "model": self.model}),
         );
         let system_prompt = prefix_qwen3_no_think(&self.model, &system_prompt);
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.model,
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -1027,10 +1096,12 @@ impl VlmClient {
                 }
             ],
             "temperature": 0.0,
-            "max_tokens": 32,
-            "stream": false,
-            "chat_template_kwargs": { "enable_thinking": false }
+            "max_tokens": 512,
+            "stream": false
         });
+        if is_local_omlx_url(&self.base_url) {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+        }
 
         log_llm_request(
             "ui-tars",
@@ -1043,9 +1114,9 @@ impl VlmClient {
         let start = Instant::now();
         let mut req = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
+            .post(chat_completions_url(&self.base_url))
             .json(&body);
-        if let Some(key) = resolve_omlx_api_key() {
+        if let Some(key) = self.api_key.as_deref() {
             req = req.bearer_auth(key);
         }
         let resp = req.send().await.map_err(|error| {
@@ -1114,7 +1185,7 @@ impl VlmClient {
         );
         let user_prompt = format!("Locate: {target_description}");
         let system_prompt = prefix_qwen3_no_think(&self.model, &system_prompt);
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.model,
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -1130,9 +1201,11 @@ impl VlmClient {
                 }
             ],
             "temperature": 0.0,
-            "max_tokens": 24,
-            "chat_template_kwargs": { "enable_thinking": false }
+            "max_tokens": 512
         });
+        if is_local_omlx_url(&self.base_url) {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+        }
 
         log_llm_request(
             "visual-grounding-point",
@@ -1145,9 +1218,9 @@ impl VlmClient {
         let start = Instant::now();
         let mut req = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
+            .post(chat_completions_url(&self.base_url))
             .json(&body);
-        if let Some(key) = resolve_omlx_api_key() {
+        if let Some(key) = self.api_key.as_deref() {
             req = req.bearer_auth(key);
         }
         let resp = req.send().await.map_err(|error| {
