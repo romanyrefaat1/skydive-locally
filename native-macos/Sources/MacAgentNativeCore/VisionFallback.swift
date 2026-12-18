@@ -35,7 +35,8 @@ public final class VisionFallback {
 
     public func captureFrontmostWindow(
         requestID: String,
-        includeImage: Bool = false
+        includeImage: Bool = false,
+        targetPID: Int32? = nil
     ) async throws -> VisionCaptureResult {
         let timing = startTiming(
             "vision.capture_frontmost_window",
@@ -50,10 +51,16 @@ public final class VisionFallback {
         if !CGPreflightScreenCaptureAccess() {
             throw NSError(domain: "VisionFallback", code: 3, userInfo: [NSLocalizedDescriptionKey: "Screen Recording permission not granted"])
         }
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            throw NSError(domain: "VisionFallback", code: 1, userInfo: [NSLocalizedDescriptionKey: "No frontmost application"])
+        let targetApp: NSRunningApplication?
+        if let targetPID {
+            targetApp = NSRunningApplication(processIdentifier: targetPID)
+        } else {
+            targetApp = NSWorkspace.shared.frontmostApplication
         }
-        let pid = frontApp.processIdentifier
+        guard let targetApp else {
+            throw NSError(domain: "VisionFallback", code: 1, userInfo: [NSLocalizedDescriptionKey: "Target application is not running"])
+        }
+        let pid = targetApp.processIdentifier
         var appWindows: [SCWindow] = []
         var enumerationAttempts = 0
         do {
@@ -112,7 +119,7 @@ public final class VisionFallback {
         }
 
         guard let targetWin = appWindows.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) else {
-            throw NSError(domain: "VisionFallback", code: 2, userInfo: [NSLocalizedDescriptionKey: "No visible window found for \(frontApp.localizedName ?? "app")"])
+            throw NSError(domain: "VisionFallback", code: 2, userInfo: [NSLocalizedDescriptionKey: "No visible window found for \(targetApp.localizedName ?? "app")"])
         }
 
         let filter = SCContentFilter(desktopIndependentWindow: targetWin)
