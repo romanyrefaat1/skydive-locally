@@ -262,6 +262,8 @@ pub enum IpcRequest {
     CaptureOcr {
         id: String,
         include_image: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_pid: Option<i32>,
     },
     CancelCapture {
         id: String,
