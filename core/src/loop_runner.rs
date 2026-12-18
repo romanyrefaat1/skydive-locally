@@ -271,10 +271,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                     "vision.ocr_capture",
                     serde_json::json!({"turn": turn, "include_image": include_image, "timeout_ms": 3000}),
                 );
+                let target_pid = exec.cache().current().map(|snapshot| snapshot.pid);
                 let result = exec
                     .bridge()
-                    .capture_ocr_with_image_timeout(
+                    .capture_ocr_for_pid_with_image_timeout(
                         include_image,
+                        target_pid,
                         std::time::Duration::from_secs(3),
                     )
                     .await;
@@ -1655,7 +1657,11 @@ async fn ground_visual_targets_if_needed<B: NativeBridge>(
             serde_json::json!({"turn": turn, "include_image": true, "reason": "vlm_point"}),
         );
         let res = bridge
-            .capture_ocr_with_image_timeout(true, std::time::Duration::from_secs(3))
+            .capture_ocr_for_pid_with_image_timeout(
+                true,
+                Some(state_snapshot.pid),
+                std::time::Duration::from_secs(3),
+            )
             .await;
         timing.finish(capture_result_phase(&res));
         if let Ok(cap) = res {
