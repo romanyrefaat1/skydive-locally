@@ -264,10 +264,19 @@ public final class IPCServer {
             voiceListener?.stopListening()
             sendResponse(fd: fd, id: req.id, ok: true, payload: ["listening": false], error: nil)
 
+        case "get_screen_change_generation":
+            Task {
+                let generation = await self.screenDiffMonitor.screenChangeGeneration()
+                self.sendResponse(fd: fd, id: req.id, ok: true, payload: ["generation": generation], error: nil)
+            }
+
         case "wait_for_screen_change":
             let timeoutMs = req.timeout_ms ?? 30_000
             Task {
-                let changed = await self.screenDiffMonitor.waitForChange(timeoutMs: timeoutMs)
+                let changed = await self.screenDiffMonitor.waitForChange(
+                    sinceGeneration: req.since_generation,
+                    timeoutMs: timeoutMs
+                )
                 self.sendResponse(fd: fd, id: req.id, ok: true, payload: ["changed": changed], error: nil)
             }
 

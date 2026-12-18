@@ -187,6 +187,7 @@ public struct IpcRequestDTO: Codable {
     public let target_pid: Int32?
     public let request_id: String?
     public let quiet_ms: UInt64?
+    public let since_generation: UInt64?
     public let timeout_ms: UInt64?
 }
 

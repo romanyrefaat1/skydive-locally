@@ -128,6 +128,16 @@ pub trait NativeBridge: Send + Sync {
             })
         })
     }
+    fn screen_change_generation(&self) -> BoxFuture<'_, Result<Option<u64>, BridgeError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn wait_for_screen_change_since(
+        &self,
+        _since_generation: u64,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<bool, BridgeError>> {
+        self.wait_for_screen_change(timeout_ms)
+    }
     fn wait_for_screen_change(&self, timeout_ms: u64) -> BoxFuture<'_, Result<bool, BridgeError>> {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
@@ -520,6 +530,41 @@ impl NativeBridge for UdsNativeBridge {
         })
     }
 
+    fn screen_change_generation(&self) -> BoxFuture<'_, Result<Option<u64>, BridgeError>> {
+        Box::pin(async move {
+            let id = self.alloc_id();
+            let val = self
+                .send_request(id.clone(), IpcRequest::GetScreenChangeGeneration { id })
+                .await?
+                .ok_or_else(|| BridgeError::Remote("Missing screen generation payload".into()))?;
+            Ok(val.get("generation").and_then(serde_json::Value::as_u64))
+        })
+    }
+
+    fn wait_for_screen_change_since(
+        &self,
+        since_generation: u64,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<bool, BridgeError>> {
+        Box::pin(async move {
+            let id = self.alloc_id();
+            let timeout = Duration::from_millis(timeout_ms.saturating_add(750));
+            let val = self
+                .send_request_with_timeout(
+                    id.clone(),
+                    IpcRequest::WaitForScreenChange {
+                        id,
+                        since_generation: Some(since_generation),
+                        timeout_ms,
+                    },
+                    timeout,
+                )
+                .await?
+                .ok_or_else(|| BridgeError::Remote("Missing screen-change payload".into()))?;
+            Ok(val.get("changed").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        })
+    }
+
     fn wait_for_screen_change(&self, timeout_ms: u64) -> BoxFuture<'_, Result<bool, BridgeError>> {
         Box::pin(async move {
             let id = self.alloc_id();
@@ -527,7 +572,11 @@ impl NativeBridge for UdsNativeBridge {
             let val = self
                 .send_request_with_timeout(
                     id.clone(),
-                    IpcRequest::WaitForScreenChange { id, timeout_ms },
+                    IpcRequest::WaitForScreenChange {
+                        id,
+                        since_generation: None,
+                        timeout_ms,
+                    },
                     timeout,
                 )
                 .await?

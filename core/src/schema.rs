@@ -274,8 +274,13 @@ pub enum IpcRequest {
         quiet_ms: u64,
         timeout_ms: u64,
     },
+    GetScreenChangeGeneration {
+        id: String,
+    },
     WaitForScreenChange {
         id: String,
+        #[serde(default)]
+        since_generation: Option<u64>,
         timeout_ms: u64,
     },
 }

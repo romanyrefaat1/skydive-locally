@@ -260,6 +260,17 @@ impl<B: NativeBridge> AgentExecutor<B> {
             };
         }
 
+        // Capture the visual-change generation before pointer actions so the
+        // verifier can distinguish a real screen response from a dispatched event.
+        let screen_generation_before = if matches!(
+            action.action,
+            ActionType::PressElement | ActionType::MouseClick | ActionType::MouseDrag
+        ) {
+            self.bridge.screen_change_generation().await.ok().flatten()
+        } else {
+            None
+        };
+
         // 5. Execute via Swift native bridge.
         let exec_start = Instant::now();
         let exec_res = {
@@ -309,7 +320,11 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 "action.verify_postconditions",
                 serde_json::json!({"action_id": action.id}),
             );
-            self.verify_postconditions(&action, before_snap.as_ref())
+            self.verify_postconditions(
+                &action,
+                before_snap.as_ref(),
+                screen_generation_before,
+            )
                 .await
         };
         let verification_ms = verify_start.elapsed().as_millis() as u64;
@@ -365,6 +380,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
         &mut self,
         action: &Action,
         before_snap: Option<&UiSnapshot>,
+        screen_generation_before: Option<u64>,
     ) -> (bool, Option<String>, Option<String>) {
         let is_click_or_drag = matches!(
             action.action,
@@ -377,6 +393,18 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 | ActionType::OpenUrl
                 | ActionType::PressShortcut
         );
+        let visual_change_detected = if is_click_or_drag {
+            match screen_generation_before {
+                Some(generation) => self
+                    .bridge
+                    .wait_for_screen_change_since(generation, 900)
+                    .await
+                    .unwrap_or(false),
+                None => false,
+            }
+        } else {
+            false
+        };
         if should_settle {
             let _ = self.bridge.wait_for_screen_settle(160, 650).await;
         }
@@ -422,7 +450,31 @@ impl<B: NativeBridge> AgentExecutor<B> {
             Some(snap) => {
                 let diff = summarize_ui_diff(before_snap, Some(snap));
                 if !needs_explicit {
-                    (true, None, diff)
+                    if is_click_or_drag && screen_generation_before.is_some() {
+                        let ax_changed = diff
+                            .as_deref()
+                            .is_some_and(|value| !value.contains("no AX state change detected"));
+                        if visual_change_detected {
+                            let visual_effect = Some(match diff.as_deref() {
+                                Some(value) if !ax_changed => format!(
+                                    "{value}; visual screen change detected"
+                                ),
+                                Some(value) => format!("{value}; visual screen change detected"),
+                                None => "Effect: visual screen change detected".to_string(),
+                            });
+                            (true, None, visual_effect)
+                        } else if ax_changed {
+                            (true, None, diff)
+                        } else {
+                            (
+                                false,
+                                Some("No accessibility or visual screen change detected after pointer action".into()),
+                                diff,
+                            )
+                        }
+                    } else {
+                        (true, None, diff)
+                    }
                 } else {
                     match matches_expected(snap, action) {
                         Ok(()) => (true, None, diff),

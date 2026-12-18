@@ -79,12 +79,28 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
         }
     }
 
-    /// Waits for a relevant screen change without repeatedly invoking the VLM.
-    public func waitForChange(timeoutMs: UInt64) async -> Bool {
+    /// Starts monitoring before a pointer action and returns the current frame-change generation.
+    public func screenChangeGeneration() async -> UInt64 {
+        touchQueryTimestamp(Self.nowMs())
+        await ensureStarted()
+        return currentChangeGeneration()
+    }
+
+    /// Waits for a screen change that happened after the supplied generation.
+    public func waitForChange(
+        sinceGeneration: UInt64? = nil,
+        timeoutMs: UInt64
+    ) async -> Bool {
         let startMs = Self.nowMs()
         touchQueryTimestamp(startMs)
-        let baseline = currentChangeGeneration()
-        await ensureStarted()
+        let baseline: UInt64
+        if let sinceGeneration {
+            baseline = sinceGeneration
+            await ensureStarted()
+        } else {
+            baseline = currentChangeGeneration()
+            await ensureStarted()
+        }
 
         while Self.nowMs() - startMs < max(timeoutMs, 100) {
             if hasScreenChanged(since: baseline) {
