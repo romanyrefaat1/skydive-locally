@@ -65,6 +65,19 @@ fn log_llm_error(task: &str, model: &str, error: impl std::fmt::Display) {
     eprintln!("[LLM][{task}] failed model={model}: {error}");
 }
 
+/// Qwen3's tokenizer recognizes /no_think as a prompt-level mode switch.
+/// Keep it at the very beginning of the first/system prompt for this exact model.
+fn prefix_qwen3_no_think(model: &str, prompt: &str) -> String {
+    let normalized = model.to_ascii_lowercase().replace('_', "-");
+    if normalized.contains("qwen3-1.7b-mlx-4bit")
+        && !prompt.trim_start().starts_with("/no_think")
+    {
+        format!("/no_think\n{prompt}")
+    } else {
+        prompt.to_string()
+    }
+}
+
 /// Provider-agnostic local inference interface (Ollama, oMLX, or mock).
 pub trait LlmClient: Send + Sync {
     fn model_name(&self) -> &str;
@@ -260,12 +273,13 @@ impl LlmClient for OllamaClient {
                 "llm.planner",
                 serde_json::json!({"provider": "ollama", "model": self.model}),
             );
-            let debug_input = format_llm_input(&req.system_prompt, &req.messages);
+            let system_prompt = prefix_qwen3_no_think(&self.model, &req.system_prompt);
+            let debug_input = format_llm_input(&system_prompt, &req.messages);
             log_llm_request("planner", &self.model, &debug_input);
             let mut messages = Vec::with_capacity(req.messages.len() + 1);
             messages.push(serde_json::json!({
                 "role": "system",
-                "content": req.system_prompt,
+                "content": system_prompt,
             }));
             for m in req.messages {
                 messages.push(serde_json::json!({
@@ -679,12 +693,16 @@ impl AsrCorrector {
         } else {
             format!("\nVisible UI labels: {}", screen_labels.join(", "))
         };
+        let system_prompt = prefix_qwen3_no_think(
+            &self.model,
+            "Fix voice speech-to-text homophones in macOS commands (e.g. 'right'->'write', 'and notion'->'in Notion'). Output ONLY the corrected command, nothing else.",
+        );
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
                 {
                     "role": "system",
-                    "content": "Fix voice speech-to-text homophones in macOS commands (e.g. 'right'->'write', 'and notion'->'in Notion'). Output ONLY the corrected command, nothing else."
+                    "content": system_prompt
                 },
                 {
                     "role": "user",
@@ -696,7 +714,7 @@ impl AsrCorrector {
             "chat_template_kwargs": { "enable_thinking": false }
         });
         let debug_input = format!(
-            "system: Fix voice speech-to-text homophones in macOS commands. Output ONLY the corrected command.\nuser: Active app: {active_app}{context_labels}\nTranscript: {transcript}"
+            "system: {system_prompt}\nuser: Active app: {active_app}{context_labels}\nTranscript: {transcript}"
         );
         log_llm_request("asr-correction", &self.model, &debug_input);
         let start = Instant::now();
@@ -884,6 +902,7 @@ impl VlmClient {
             "llm.visual_grounding",
             serde_json::json!({"provider": "openai-compatible", "model": self.model}),
         );
+        let system_prompt = prefix_qwen3_no_think(&self.model, system_prompt);
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
@@ -965,6 +984,7 @@ impl VlmClient {
             "llm.ui_tars_action",
             serde_json::json!({"provider": "openai-compatible", "model": self.model}),
         );
+        let system_prompt = prefix_qwen3_no_think(&self.model, system_prompt);
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
@@ -1062,8 +1082,12 @@ impl VlmClient {
                 "mode": "point"
             }),
         );
-        let system_prompt = "You are a macOS GUI grounding model. Locate the requested UI element or region in the screenshot and reply ONLY with its center coordinates as [x, y] in 0..1000 normalized coordinates.";
+        let system_prompt = prefix_qwen3_no_think(
+            &self.model,
+            "You are a macOS GUI grounding model. Locate the requested UI element or region in the screenshot and reply ONLY with its center coordinates as [x, y] in 0..1000 normalized coordinates.",
+        );
         let user_prompt = format!("Locate: {target_description}");
+        let system_prompt = prefix_qwen3_no_think(&self.model, system_prompt);
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
@@ -1556,13 +1580,17 @@ impl CommandSplitter {
             "llm.command_splitting",
             serde_json::json!({"provider": "openai-compatible", "model": self.model}),
         );
-        log_llm_request("command-splitting", &self.model, instruction);
+        let system_prompt = prefix_qwen3_no_think(
+            &self.model,
+            "Split a multi-step macOS command into short steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms only for simple deterministic steps:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nIf the remaining task requires reading page content, searching inside a site, filtering, or choosing between items, do NOT guess clicks/URLs—output it verbatim as the final line:\ndelegate <remaining goal verbatim>\nIf the remaining task requires visual inspection (canvas, drawing, drag, thumbnails, icon-only controls), output it verbatim as the final line:\nvisual <remaining goal verbatim>\nKeep exact text and constraints verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE\n\nExample:\nUser: open amazon and buy the cheapest wireless mouse with 4+ stars\nOutput:\nopen amazon\ndelegate find and buy the cheapest wireless mouse with 4+ stars",
+        );
+        log_llm_request("command-splitting", &self.model, &format!("system:\n{system_prompt}\nuser:\n{instruction}"));
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
                 {
                     "role": "system",
-                    "content": "Split a multi-step macOS command into short steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms only for simple deterministic steps:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nIf the remaining task requires reading page content, searching inside a site, filtering, or choosing between items, do NOT guess clicks/URLs—output it verbatim as the final line:\ndelegate <remaining goal verbatim>\nIf the remaining task requires visual inspection (canvas, drawing, drag, thumbnails, icon-only controls), output it verbatim as the final line:\nvisual <remaining goal verbatim>\nKeep exact text and constraints verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE\n\nExample:\nUser: open amazon and buy the cheapest wireless mouse with 4+ stars\nOutput:\nopen amazon\ndelegate find and buy the cheapest wireless mouse with 4+ stars"
+                    "content": system_prompt
                 },
                 {
                     "role": "user",
