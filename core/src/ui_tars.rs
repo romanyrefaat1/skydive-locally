@@ -45,7 +45,7 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
     let mut steps_taken = 0usize;
     let mut waits_taken = 0usize;
     let mut history = Vec::new();
-    for _turn in 0..=(max_actions + MAX_SCREEN_WAITS) {
+    loop {
         if let Err(reason) = exec.interrupts().check() {
             return outcome(false, format!("Stopped: {reason}"), steps_taken);
         }
@@ -139,6 +139,47 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
                 waits_taken += 1;
                 history.push(format!("waited {} ms", duration.as_millis()));
             }
+            UiTarsDecision::Watch(condition) => {
+                println!("[UI-TARS][Watch] Waiting for: {condition}");
+                publish_agent_status(
+                    exec.bridge(),
+                    "watching",
+                    &format!("Waiting for: {condition}"),
+                )
+                .await;
+                loop {
+                    tokio::select! {
+                        result = exec.bridge().wait_for_screen_change(30_000) => {
+                            match result {
+                                Ok(true) => break,
+                                Ok(false) => continue,
+                                Err(error) => {
+                                    return outcome(
+                                        false,
+                                        format!("UI-TARS could not monitor the screen: {error}"),
+                                        steps_taken,
+                                    );
+                                }
+                            }
+                        }
+                        reason = exec.interrupts().wait_for_think_interrupt() => {
+                            return outcome(
+                                false,
+                                format!("UI-TARS watch interrupted ({reason})"),
+                                steps_taken,
+                            );
+                        }
+                    }
+                }
+                if let Err(error) = exec.refresh_state(true).await {
+                    return outcome(
+                        false,
+                        format!("Screen changed, but UI-TARS could not refresh it: {error}"),
+                        steps_taken,
+                    );
+                }
+                history.push(format!("screen changed while watching: {condition}"));
+            }
             UiTarsDecision::Execute(mut action) => {
                 if steps_taken >= max_actions {
                     return outcome(
@@ -169,12 +210,6 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
             }
         }
     }
-
-    outcome(
-        false,
-        format!("UI-TARS reached its {max_actions}-action limit before finishing"),
-        steps_taken,
-    )
 }
 
 fn outcome(completed: bool, summary: String, steps_taken: usize) -> TaskOutcome {
