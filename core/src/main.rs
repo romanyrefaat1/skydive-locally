@@ -149,7 +149,7 @@ async fn main() {
     let provider = arg_value(&args, "--provider").unwrap_or_else(|| "omlx".to_string());
     let model = arg_value(&args, "--model").unwrap_or_else(|| {
         if provider == "omlx" {
-            "Qwen3.5-4B-MLX-4bit".to_string()
+            "qwen4".to_string()
         } else {
             "qwen3:8b".to_string()
         }

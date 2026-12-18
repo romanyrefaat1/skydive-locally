@@ -740,7 +740,7 @@ impl<E: Embedder> SemanticRouter<E> {
                 }
                 let snap = bridge.get_snapshot(false).await.ok()?;
                 let (el, sim) = self
-                    .match_ax_element(instruction, query_vec, &snap.elements)
+                    .match_ax_element(instruction, query_vec, &snap.elements, false)
                     .await?;
                 let target_terms: Vec<&str> = words
                     .iter()
@@ -858,7 +858,7 @@ impl<E: Embedder> SemanticRouter<E> {
         );
         let vecs = self.embedder.embed(&[instructed_query]).await.ok()?;
         let qvec = vecs.first()?;
-        let (el, sim) = self.match_ax_element(instruction, qvec, elements).await?;
+        let (el, sim) = self.match_ax_element(instruction, qvec, elements, true).await?;
         if sim < 0.68 {
             return None;
         }
@@ -874,6 +874,7 @@ impl<E: Embedder> SemanticRouter<E> {
         instruction: &str,
         fallback_query_vec: &[f32],
         elements: &[UiElement],
+        use_provided_query_vec: bool,
     ) -> Option<(UiElement, f32)> {
         // Deduplicate by normalized label, preferring dom_* elements over ax_* twins.
         let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -922,7 +923,7 @@ impl<E: Embedder> SemanticRouter<E> {
 
         // Collect uncached labels + cleaned query into a single batched embed() call
         let mut to_embed: Vec<String> = Vec::new();
-        let need_clean_query = !clean_query.is_empty() && !clean_query.eq_ignore_ascii_case(instruction);
+        let need_clean_query = !use_provided_query_vec && !clean_query.is_empty() && !clean_query.eq_ignore_ascii_case(instruction);
         if need_clean_query {
             to_embed.push(clean_query.clone());
         }
@@ -993,6 +994,235 @@ impl<E: Embedder> SemanticRouter<E> {
         let (idx, sim) = best?;
         if sim >= 0.65 {
             Some((candidates[idx].clone(), sim))
+        } else {
+            None
+        }
+    }
+
+    /// Target-scope resolution + `Instruct:` embedding tie-breaker for competing controls.
+    /// Returns `Some(better)` only when 2+ competing elements exist on screen and a
+    /// different element clearly matches the intended scope/operation better than `selected_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn disambiguate_element_with_instruct(
+        &self,
+        instruction: &str,
+        action_type: &ActionType,
+        selected_id: &str,
+        elements: &[UiElement],
+        app_name: &str,
+        window_title: Option<&str>,
+        text_payload: Option<&str>,
+    ) -> Option<UiElement> {
+        let selected = elements.iter().find(|e| e.id == selected_id)?;
+        let is_input_action = matches!(action_type, ActionType::TypeText);
+        if !is_input_action && !matches!(action_type, ActionType::PressElement) {
+            return None;
+        }
+
+        fn elem_label(e: &UiElement) -> &str {
+            e.title.as_deref().or(e.label.as_deref()).unwrap_or("").trim()
+        }
+        let is_input_role = |role: &str| -> bool {
+            matches!(
+                role,
+                "AXTextField"
+                    | "AXTextArea"
+                    | "AXSearchField"
+                    | "AXComboBox"
+                    | "DOM:input"
+                    | "DOM:textarea"
+                    | "DOM:textbox"
+                    | "DOM:searchbox"
+                    | "DOM:combobox"
+            )
+        };
+        let is_browser_chrome = |e: &UiElement| -> bool {
+            let lbl = elem_label(e).to_ascii_lowercase();
+            let ctx = e.parent_context.as_deref().unwrap_or("").to_ascii_lowercase();
+            lbl == "smart search field"
+                || e.identifier.as_deref() == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
+                || ctx == "toolbar"
+                || ctx.starts_with("toolbar:")
+                || ctx.starts_with("toolbar ")
+        };
+        let is_webpage_control = |e: &UiElement| -> bool {
+            let ctx = e.parent_context.as_deref().unwrap_or("").to_ascii_lowercase();
+            e.id.starts_with("dom_") || ctx.contains("webpage")
+        };
+
+        let sel_label = elem_label(selected).to_ascii_lowercase();
+        // Collect competing candidates (no AXPress requirement for input actions).
+        let mut pool: Vec<&UiElement> = Vec::new();
+        for el in elements {
+            if !el.enabled {
+                continue;
+            }
+            let lbl = elem_label(el);
+            if lbl.is_empty() {
+                continue;
+            }
+            if is_input_action {
+                if !is_input_role(&el.role) {
+                    continue;
+                }
+                pool.push(el);
+            } else {
+                if !el.actions.iter().any(|a| a == "AXPress") {
+                    continue;
+                }
+                // Only disambiguate PressElement when controls share the exact same label
+                // (e.g. two "Search" or "Post" buttons in different parent contexts).
+                // Loose word overlap would hijack distinct video/link clicks.
+                if lbl.to_ascii_lowercase() == sel_label {
+                    pool.push(el);
+                }
+            }
+        }
+        // Zero embedding calls when there is no ambiguity.
+        if pool.len() < 2 {
+            return None;
+        }
+
+        // Deterministic target-scope resolution (browser chrome vs. webpage content).
+        let instr_lower = instruction.to_ascii_lowercase();
+        let text_trimmed = text_payload.unwrap_or("").trim();
+        let looks_like_url = text_trimmed.starts_with("http://")
+            || text_trimmed.starts_with("https://")
+            || (!text_trimmed.is_empty()
+                && !text_trimmed.contains(' ')
+                && text_trimmed.contains('.')
+                && !text_trimmed.starts_with('.')
+                && !text_trimmed.ends_with('.'));
+        let wants_chrome = looks_like_url
+            || [
+                "address bar",
+                "url bar",
+                "location bar",
+                "new tab",
+                "reload",
+                "refresh",
+                "go back",
+                "go forward",
+                "bookmark",
+                "reading list",
+                "downloads",
+                "tab group",
+            ]
+            .iter()
+            .any(|kw| instr_lower.contains(kw));
+
+        let has_chrome = pool.iter().any(|e| is_browser_chrome(e));
+        let has_webpage = pool.iter().any(|e| is_webpage_control(e));
+        let (mut scoped_pool, scope_label, scope_filtered_selected) = if has_chrome && has_webpage {
+            if wants_chrome {
+                let filtered: Vec<&UiElement> = pool.iter().copied().filter(|e| is_browser_chrome(e)).collect();
+                let filtered_out_sel = !filtered.iter().any(|e| e.id == selected_id);
+                (filtered, "browser chrome", filtered_out_sel)
+            } else {
+                let filtered: Vec<&UiElement> = pool.iter().copied().filter(|e| is_webpage_control(e)).collect();
+                let filtered_out_sel = !filtered.iter().any(|e| e.id == selected_id);
+                (filtered, "webpage content", filtered_out_sel)
+            }
+        } else {
+            (pool, "current app", false)
+        };
+        if scoped_pool.len() > 24 {
+            scoped_pool.truncate(24);
+            if !scope_filtered_selected && !scoped_pool.iter().any(|e| e.id == selected_id) {
+                scoped_pool.push(selected);
+            }
+        }
+        if scoped_pool.is_empty() {
+            return None;
+        }
+
+        // Single-candidate scope resolution: no embedding call needed.
+        if scoped_pool.len() == 1 && scope_filtered_selected {
+            return Some(scoped_pool[0].clone());
+        }
+        if scoped_pool.len() == 1 {
+            return None;
+        }
+
+        // Rank competing candidates with `Instruct:` embeddings + semantic parent context.
+        let page_ctx = window_title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!(" ({t})"))
+            .unwrap_or_default();
+        let instructed_query = format!(
+            "Instruct: Given the user's requested operation and the current application context, retrieve the UI element that performs the operation in the intended application or webpage. Distinguish webpage controls from browser chrome controls.\nQuery: {instruction}\nApp: {app_name}{page_ctx}\nScope: {scope_label}"
+        );
+        let labels: Vec<String> = scoped_pool
+            .iter()
+            .map(|e| {
+                let text = elem_label(e);
+                match e.parent_context.as_deref().filter(|c| !c.is_empty()) {
+                    Some(ctx) => format!("{text} ({ctx})"),
+                    None => text.to_string(),
+                }
+            })
+            .collect();
+
+        let mut to_embed: Vec<String> = vec![instructed_query];
+        let mut uncached_labels: Vec<String> = Vec::new();
+        {
+            let cache = self.label_cache.lock().unwrap();
+            for lbl in &labels {
+                if !cache.contains_key(lbl) && !uncached_labels.contains(lbl) {
+                    uncached_labels.push(lbl.clone());
+                }
+            }
+        }
+        to_embed.extend(uncached_labels.iter().cloned());
+
+        let vecs = self.embedder.embed(&to_embed).await.ok()?;
+        let qvec = vecs.first()?.clone();
+        if !uncached_labels.is_empty() {
+            let mut cache = self.label_cache.lock().unwrap();
+            if cache.len() > 512 {
+                cache.clear();
+            }
+            for (lbl, vec) in uncached_labels.into_iter().zip(vecs.into_iter().skip(1)) {
+                cache.insert(lbl, vec);
+            }
+        }
+
+        let cache = self.label_cache.lock().unwrap();
+        let mut best: Option<(usize, f32)> = None;
+        let mut selected_sim: Option<f32> = None;
+        for (idx, lbl) in labels.iter().enumerate() {
+            if let Some(v) = cache.get(lbl) {
+                let sim = cosine_similarity(&qvec, v);
+                if scoped_pool[idx].id == selected_id {
+                    selected_sim = Some(sim);
+                }
+                if best.map(|(_, b)| sim > b).unwrap_or(true) {
+                    best = Some((idx, sim));
+                }
+            }
+        }
+        let (best_idx, best_sim) = best?;
+        let best_el = scoped_pool[best_idx];
+        if best_el.id == selected_id {
+            return None;
+        }
+        if scope_filtered_selected {
+            println!(
+                "[ScopeEmbed] scope={} filtered out {}; best={} ({:?}) sim={:.3}",
+                scope_label,
+                selected_id,
+                best_el.id,
+                elem_label(best_el),
+                best_sim
+            );
+            Some(best_el.clone())
+        } else if let Some(sel_sim) = selected_sim {
+            if best_sim >= sel_sim + 0.03 {
+                Some(best_el.clone())
+            } else {
+                None
+            }
         } else {
             None
         }

@@ -38,7 +38,7 @@ pub struct LoopConfig {
 impl Default for LoopConfig {
     fn default() -> Self {
         Self {
-            max_turns: 10,
+            max_turns: 50,
             max_replans: 3,
             trace_path: None,
             force_visual: false,
@@ -60,8 +60,31 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     exec: &mut AgentExecutor<B>,
     planner: &Planner<C>,
     instruction: &str,
+    cfg: LoopConfig,
+    prewarmed_ocr: Option<VisionCapture>,
+) -> TaskOutcome {
+    run_task_loop_with_ocr_and_router::<B, C, crate::router::AnyEmbedder>(
+        exec,
+        planner,
+        instruction,
+        cfg,
+        prewarmed_ocr,
+        None,
+    )
+    .await
+}
+
+pub async fn run_task_loop_with_ocr_and_router<
+    B: NativeBridge,
+    C: LlmClient,
+    E: crate::router::Embedder,
+>(
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    instruction: &str,
     mut cfg: LoopConfig,
     mut prewarmed_ocr: Option<VisionCapture>,
+    router: Option<&crate::router::SemanticRouter<E>>,
 ) -> TaskOutcome {
     let task_timing = TimingScope::new("agent_task", serde_json::json!({"source": "task_loop"}));
     let task_id = task_timing.task_id();
@@ -79,6 +102,8 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     let mut executed_actions: Vec<Action> = Vec::new();
     let mut last_browser_url: Option<String> = None;
     let mut pending_resume_goal: Option<String> = None;
+    let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+    let mut pending_writing_ready = false;
     let initial_bundle_id = exec
         .cache()
         .current()
@@ -322,6 +347,83 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 };
             }
         };
+
+        if pending_writing_job.is_some() {
+            let focused_editor = state_snapshot.elements.iter().find(|e| {
+                if !e.focused || !e.enabled {
+                    return false;
+                }
+                let lbl = e
+                    .title
+                    .as_deref()
+                    .or(e.label.as_deref())
+                    .unwrap_or("")
+                    .trim();
+                let is_addr = lbl.eq_ignore_ascii_case("smart search field")
+                    || e.identifier.as_deref() == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD");
+                !is_addr
+                    && matches!(
+                        e.role.as_str(),
+                        "AXTextArea" | "AXTextField" | "DOM:textarea" | "DOM:textbox"
+                    )
+            });
+            let finished = pending_writing_job
+                .as_ref()
+                .map(|h| h.is_finished())
+                .unwrap_or(false);
+            if finished && focused_editor.is_some() {
+                if let Some(handle) = pending_writing_job.take() {
+                    pending_writing_ready = false;
+                    match handle.await {
+                        Ok(Ok(generated)) if !generated.trim().is_empty() => {
+                            let mut p = std::collections::BTreeMap::new();
+                            p.insert("text".into(), serde_json::json!(generated));
+                            let paste_action = Action {
+                                id: format!("bg_write_{turn}"),
+                                action: ActionType::TypeText,
+                                target: ActionTarget::None,
+                                params: p,
+                                preconditions: crate::schema::Precondition::default(),
+                                expected_result: crate::schema::ExpectedResult::default(),
+                            };
+                            let delay = exec.policy_mut().remaining_action_delay(&paste_action);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let res = exec.execute(paste_action).await;
+                            if res.success {
+                                println!(
+                                    "[WritingLLM] Injected {} chars into focused editor",
+                                    generated.len()
+                                );
+                                steps_taken += 1;
+                                last_error = Some(format!(
+                                    "Effect: background writing_llm completed and injected {} chars into the focused editor — verify screen or emit done.",
+                                    generated.len()
+                                ));
+                            } else {
+                                last_error = Some(format!(
+                                    "writing_llm inject failed: {:?}",
+                                    res.error
+                                ));
+                            }
+                        }
+                        Ok(Ok(_)) => {
+                            last_error = Some("writing_llm returned empty text.".to_string());
+                        }
+                        Ok(Err(err)) => {
+                            last_error = Some(format!("writing_llm failed: {err}"));
+                        }
+                        Err(join_err) => {
+                            last_error = Some(format!("writing_llm task panicked: {join_err}"));
+                        }
+                    }
+                }
+            } else if finished && !pending_writing_ready {
+                pending_writing_ready = true;
+                println!("[WritingLLM] Background output ready; waiting for focused editor");
+            }
+        }
         let state_payload = StatePayload::Full(&state_snapshot);
         let interrupts = exec.interrupts().clone();
 
@@ -350,8 +452,23 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 let response = vlm
                     .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
                     .await?;
-                match crate::ui_tars::parse_ui_tars_response(&response.raw_text, capture, &targets)
-                    .map_err(crate::llm::LlmError::InvalidJson)?
+                let parsed = match crate::ui_tars::parse_ui_tars_response(&response.raw_text, capture, &targets) {
+                    Ok(decision) => decision,
+                    Err(err) if err.contains("not in the supplied target list") => {
+                        let valid_ids: Vec<String> = targets.iter().map(|t| t.index.to_string()).collect();
+                        let retry_prompt = format!(
+                            "{prompt}\nPREVIOUS ERROR: {err}. Pick ONLY from these valid target numbers: {} (or output done/wait/scroll).",
+                            valid_ids.join(", ")
+                        );
+                        let retry_resp = vlm
+                            .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &retry_prompt, image)
+                            .await?;
+                        crate::ui_tars::parse_ui_tars_response(&retry_resp.raw_text, capture, &targets)
+                            .map_err(crate::llm::LlmError::InvalidJson)?
+                    }
+                    Err(err) => return Err(crate::llm::LlmError::InvalidJson(err)),
+                };
+                match parsed
                 {
                     crate::ui_tars::UiTarsDecision::Finished(summary) => {
                         Ok(PlannedTurn::Finished(summary))
@@ -755,6 +872,41 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             continue;
         }
         if plan_out.plan.actions.is_empty() {
+            if plan_out.plan.done && pending_writing_job.is_some() {
+                if let Some(handle) = pending_writing_job.take() {
+                    println!("[WritingLLM] Waiting for background writer before finishing...");
+                    match handle.await {
+                        Ok(Ok(generated)) if !generated.trim().is_empty() => {
+                            let mut p = std::collections::BTreeMap::new();
+                            p.insert("text".into(), serde_json::json!(generated));
+                            let paste_action = Action {
+                                id: format!("bg_write_final_{turn}"),
+                                action: ActionType::TypeText,
+                                target: ActionTarget::None,
+                                params: p,
+                                preconditions: crate::schema::Precondition::default(),
+                                expected_result: crate::schema::ExpectedResult::default(),
+                            };
+                            let delay = exec.policy_mut().remaining_action_delay(&paste_action);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let res = exec.execute(paste_action).await;
+                            if res.success {
+                                println!(
+                                    "[WritingLLM] Injected {} chars into focused editor before done",
+                                    generated.len()
+                                );
+                                steps_taken += 1;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!("[WritingLLM] Background writer failed before done: {err}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if plan_out.plan.done && !executed_actions.is_empty() {
                 let bundle = if !initial_bundle_id.is_empty() {
                     initial_bundle_id.clone()
@@ -777,24 +929,44 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         exec.interrupts().resume_from_pause();
         let mut batch_failed = false;
         let action_count = plan_out.plan.actions.len();
-        for (idx, action) in plan_out.plan.actions.into_iter().enumerate() {
+        for (idx, mut action) in plan_out.plan.actions.into_iter().enumerate() {
             if action.action == ActionType::ObserveUi && action.params.contains_key("writing_llm") {
+                if pending_writing_job.is_some() {
+                    last_error = Some(
+                        "Effect: writing_llm is already running in the background — keep navigating to focus the destination editor; its output will be injected automatically (do not call writing_llm again)."
+                            .to_string(),
+                    );
+                    break;
+                }
                 let write_task = action
                     .params
                     .get("task")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(active_instruction);
-                let context = crate::planner::format_compact_snapshot(&state_snapshot);
-                match planner.write_assist(write_task, &context).await {
-                    Ok(generated) => {
-                        last_error = Some(format!("WRITING_LLM_RESULT:\n{generated}"));
-                    }
-                    Err(err) => {
-                        replans += 1;
-                        last_error = Some(format!("writing_llm failed: {err}"));
-                        batch_failed = true;
-                    }
-                }
+                    .unwrap_or(active_instruction)
+                    .to_string();
+                let context = crate::planner::format_full_page_context(&state_snapshot);
+                let writer_model = std::env::var("WRITING_MODEL")
+                    .ok()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| planner.model_name().to_string());
+                let writer_base_url = base_url.clone();
+                println!(
+                    "[WritingLLM] Started background task (model={writer_model}) while planner continues"
+                );
+                let handle = tokio::spawn(async move {
+                    let client = crate::llm::OpenAiCompatClient::new(writer_base_url, writer_model);
+                    Planner::new(client)
+                        .write_assist(&write_task, &context)
+                        .await
+                        .map_err(|e| e.to_string())
+                });
+                pending_writing_job = Some(handle);
+                pending_writing_ready = false;
+                last_error = Some(
+                    "Effect: writing_llm started in background — keep navigating to focus the destination editor; its output will be injected automatically (do not call writing_llm again)."
+                        .to_string(),
+                );
                 break;
             }
             if action.action == ActionType::ObserveUi && action.params.contains_key("escalate") {
@@ -827,6 +999,125 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     last_error = None;
                 }
                 break;
+            }
+            if let Some(r) = router {
+                if matches!(action.action, ActionType::TypeText | ActionType::PressElement) {
+                    if let ActionTarget::ElementId { id } = &action.target {
+                        let text_payload = action.params.get("text").and_then(|v| v.as_str());
+                        if let Some(better) = r
+                            .disambiguate_element_with_instruct(
+                                active_instruction,
+                                &action.action,
+                                id,
+                                &state_snapshot.elements,
+                                &state_snapshot.app_name,
+                                state_snapshot.window_title.as_deref(),
+                                text_payload,
+                            )
+                            .await
+                        {
+                            let old_lbl = state_snapshot
+                                .elements
+                                .iter()
+                                .find(|e| e.id == *id)
+                                .and_then(|e| e.title.as_deref().or(e.label.as_deref()))
+                                .unwrap_or("");
+                            let new_lbl = better.title.as_deref().or(better.label.as_deref()).unwrap_or("");
+                            println!(
+                                "[ScopeEmbed] Rerouted {:?} {} ({:?}) -> {} ({:?})",
+                                action.action, id, old_lbl, better.id, new_lbl
+                            );
+                            action.target = ActionTarget::ElementId { id: better.id };
+                        }
+                    }
+                }
+            }
+            if action.action == ActionType::TypeText {
+                let already_has_mode = action
+                    .params
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m != "append")
+                    .unwrap_or(false);
+                if !already_has_mode {
+                    if let ActionTarget::ElementId { id } = &action.target {
+                        let is_nonempty_search_or_addr = state_snapshot
+                            .elements
+                            .iter()
+                            .find(|e| e.id == *id)
+                            .map(|e| {
+                                let label = e
+                                    .title
+                                    .as_deref()
+                                    .or(e.label.as_deref())
+                                    .unwrap_or("")
+                                    .trim();
+                                let label_lower = label.to_ascii_lowercase();
+                                let is_addr = label.eq_ignore_ascii_case("smart search field")
+                                    || e.identifier.as_deref()
+                                        == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD");
+                                let is_search_input = matches!(
+                                    e.role.as_str(),
+                                    "AXSearchField" | "DOM:searchbox"
+                                ) || (matches!(
+                                    e.role.as_str(),
+                                    "AXTextField"
+                                        | "AXComboBox"
+                                        | "DOM:combobox"
+                                        | "DOM:input"
+                                        | "DOM:textbox"
+                                ) && label_lower.contains("search"));
+                                let has_value = e
+                                    .value
+                                    .as_deref()
+                                    .map(|v| !v.trim().is_empty())
+                                    .unwrap_or(false);
+                                (is_addr || is_search_input) && has_value
+                            })
+                            .unwrap_or(false);
+                        if is_nonempty_search_or_addr {
+                            let typed_url = action
+                                .params
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let is_addr_target = state_snapshot
+                                .elements
+                                .iter()
+                                .find(|e| e.id == *id)
+                                .map(|e| {
+                                    let lbl = e
+                                        .title
+                                        .as_deref()
+                                        .or(e.label.as_deref())
+                                        .unwrap_or("")
+                                        .trim();
+                                    lbl.eq_ignore_ascii_case("smart search field")
+                                        || e.identifier.as_deref()
+                                            == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
+                                })
+                                .unwrap_or(false);
+                            if is_addr_target
+                                && (typed_url.starts_with("http://")
+                                    || typed_url.starts_with("https://"))
+                            {
+                                let url_str = typed_url.to_string();
+                                println!("[OpenUrlRewrite] {id} -> OpenUrl({url_str})");
+                                action.action = ActionType::OpenUrl;
+                                action.target = ActionTarget::App {
+                                    bundle_id: state_snapshot.bundle_id.clone(),
+                                };
+                                action.params.clear();
+                                action.params.insert("url".into(), serde_json::json!(url_str));
+                            } else {
+                                action
+                                    .params
+                                    .insert("mode".into(), serde_json::json!("replace_all"));
+                            }
+                        }
+                    }
+                }
             }
             if idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(55)).await;
@@ -973,6 +1264,10 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         break;
                     }
                 }
+            }
+            let delay = exec.policy_mut().remaining_action_delay(&action);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
             steps_taken += 1;
             let prev_snap = exec.cache().current().cloned();

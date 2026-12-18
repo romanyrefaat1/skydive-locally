@@ -30,9 +30,10 @@ done
 
 Rules:
 - Use exact IDs from <ACTIONABLE_AX_ELEMENTS> (press/type). Never invent IDs.
-- Use `open <target>` for any app or website; it checks installed apps first and opens the top organic Google result if not installed.
+- Use `open <target>` for any app or website (including switching to apps listed in <VISIBLE_WINDOWS>); NEVER use `escalate` just to switch apps. It checks installed apps first and opens the top organic Google result if not installed.
 - Never type webpage text into "smart search field"; use type focused <text> or escalate.
-- Never press an input/textarea already marked focused; type directly or output done.
+- Never press an input/textarea already marked focused (and never click a tab matching the current window title when a text area is focused); type directly or output done.
+- When summarizing/rewriting content from the current page to save or paste in another app, call `writing_llm <task>` BEFORE leaving the source page so it generates in the background while you navigate.
 - Execute directly for navigation, clicks, scrolling, reading, or user-provided text; if the user tells you to generate, randomize, or pick values yourself (e.g. "random", "sample", "your taste", "make them up"), invent realistic values (never *_here placeholders) and fill them without asking again.
 - Typing into a search box or form field does NOT submit it; emit `key return` (or press the Submit/Search button) afterwards when submitting is needed.
 - Output ONLY a single `ask <question>` line (never run `press` or `type` before `ask`, and ask for ALL missing values in one question) ONLY when: (1) required values (form fields, message text, recipient, etc.) are missing from <USER_INSTRUCTION>—NEVER invent placeholders like your_username_here, (2) multiple matching targets are ambiguous, (3) before irreversible actions (send, submit, delete, pay) unless explicitly commanded, or (4) you are unsure which value belongs in a field (never guess or emit done with missing/wrong values).
@@ -45,8 +46,8 @@ Rules:
 - If the requested target is not directly visible, open a relevant menu/dropdown/sidebar rather than clicking an unrelated content/feed item or repeating an action from <LAST_ACTION_EFFECT>.
 - Never repeat an action shown in <LAST_ACTION_EFFECT>.
 Examples:
-press <exact_element_id_from_ACTIONABLE_AX_ELEMENTS>
-type <exact_element_id_from_ACTIONABLE_AX_ELEMENTS> search query
+press ax_1a2b3c4d
+type dom_5e6f7a8b search query
 key return
 ask What values should I enter, or should I generate sample ones?"#;
 
@@ -450,6 +451,53 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             (rest_raw, false)
         };
         let id = format!("{}", idx + 1);
+        fn is_compact_action_start(raw: &str) -> bool {
+            let trimmed = raw.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with("```") {
+                return false;
+            }
+            let lower = trimmed.to_lowercase();
+            let first = lower.split_whitespace().next().unwrap_or("");
+            matches!(
+                first,
+                "press"
+                    | "click"
+                    | "type"
+                    | "replace_all"
+                    | "replace_part"
+                    | "delete_word"
+                    | "writing_llm"
+                    | "key"
+                    | "shortcut"
+                    | "open"
+                    | "open_app"
+                    | "open_url"
+                    | "scroll"
+                    | "reply"
+                    | "ask"
+                    | "escalate"
+                    | "escalate:"
+                    | "escalate_vision"
+                    | "escalate_vision:"
+                    | "escalate_text"
+                    | "escalate_text:"
+                    | "delegate"
+                    | "done"
+            )
+        }
+        fn collect_multiline(initial: &str, raw_lines: &[&str], idx: &mut usize) -> String {
+            let mut body = initial.to_string();
+            while *idx < raw_lines.len() {
+                let next_line = raw_lines[*idx];
+                if is_compact_action_start(next_line) {
+                    break;
+                }
+                body.push('\n');
+                body.push_str(next_line);
+                *idx += 1;
+            }
+            body.trim_end_matches('\n').to_string()
+        }
         let mk = |action: ActionType, target: ActionTarget, params: BTreeMap<String, serde_json::Value>| Action {
             id: id.clone(),
             action,
@@ -464,7 +512,7 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                     .split_whitespace()
                     .next()
                     .unwrap_or(rest)
-                    .trim_matches(|c: char| c == ',' || c == '`' || c == '[' || c == ']');
+                    .trim_matches(|c: char| c == ',' || c == '`' || c == '[' || c == ']' || c == '<' || c == '>');
                 if let Some(n) = target_tok.strip_prefix("som_").and_then(|s| s.parse::<usize>().ok()) {
                     actions.push(mk(ActionType::MouseClick, ActionTarget::Som { index: n }, BTreeMap::new()));
                 } else if !target_tok.is_empty() {
@@ -473,8 +521,10 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             }
             "type" if !rest.is_empty() => {
                 let mut tparts = rest.splitn(2, char::is_whitespace);
-                let first = tparts.next().unwrap_or("").trim_matches(|c: char| c == '`' || c == '[' || c == ']');
-                let text = strip_matching_quotes(tparts.next().unwrap_or("").trim());
+                let first = tparts.next().unwrap_or("").trim_matches(|c: char| c == '`' || c == '[' || c == ']' || c == '<' || c == '>');
+                let first_line_text = strip_matching_quotes(tparts.next().unwrap_or("").trim());
+                let full_text = collect_multiline(first_line_text, &raw_lines, &mut idx);
+                let text = full_text.trim();
                 if !text.is_empty() {
                     let mut p = BTreeMap::new();
                     p.insert("text".into(), serde_json::json!(text));
@@ -546,8 +596,10 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             }
             "replace_all" | "replace_part" => {
                 let mut sp = rest.splitn(2, char::is_whitespace);
-                let tgt_tok = sp.next().unwrap_or("");
-                let txt = sp.next().unwrap_or("").trim().trim_matches('"');
+                let tgt_tok = sp.next().unwrap_or("").trim_matches(|c: char| c == '`' || c == '[' || c == ']' || c == '<' || c == '>');
+                let first_line_txt = sp.next().unwrap_or("").trim().trim_matches('"');
+                let full_txt = collect_multiline(first_line_txt, &raw_lines, &mut idx);
+                let txt = full_txt.trim();
                 if !txt.is_empty() {
                     let mut p = BTreeMap::new();
                     p.insert("text".into(), serde_json::json!(txt));
@@ -793,9 +845,20 @@ pub fn validate_actions(actions: &[Action], cache: &StateCache) -> Result<(), Ll
     if let Some(first) = actions.first() {
         if let ActionTarget::ElementId { id } = &first.target {
             let Some(element) = cache.find_element(id) else {
-                return Err(LlmError::InvalidJson(format!(
-                    "Planner referenced unknown element_id '{id}' not present in current AX state"
-                )));
+                let is_placeholder = matches!(
+                    id.to_ascii_lowercase().as_str(),
+                    "element_id" | "element_id|focused" | "exact_element_id_from_actionable_ax_elements"
+                );
+                let msg = if is_placeholder {
+                    format!(
+                        "Planner output literal placeholder '{id}'. Copy an exact ID (e.g. ax_... or dom_...) from <ACTIONABLE_AX_ELEMENTS> with no <> brackets."
+                    )
+                } else {
+                    format!(
+                        "Planner referenced unknown element_id '{id}' not present in current AX state"
+                    )
+                };
+                return Err(LlmError::InvalidJson(msg));
             };
             if first.action == ActionType::PressElement
                 && (!element.enabled || !element.actions.iter().any(|name| name == "AXPress"))
@@ -1081,6 +1144,44 @@ pub fn format_compact_snapshot(snap: &UiSnapshot) -> String {
     format_compact_snapshot_for_instruction(snap, "")
 }
 
+/// Extracts deduplicated readable page text from the full AX/DOM snapshot for `writing_llm`.
+pub fn format_full_page_context(snap: &UiSnapshot) -> String {
+    const MAX_CHARS: usize = 12_000;
+    let redacted = redact_snapshot(snap);
+    let mut out = String::with_capacity(2048);
+    out.push_str(&format!(
+        "app={} ({}) win={}\n",
+        redacted.app_name,
+        redacted.bundle_id,
+        serde_json::to_string(redacted.window_title.as_deref().unwrap_or("")).unwrap_or_default()
+    ));
+    let mut seen: HashSet<String> = HashSet::new();
+    for el in &redacted.elements {
+        for raw in [
+            el.title.as_deref(),
+            el.label.as_deref(),
+            el.value.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let text = raw.trim();
+            if text.len() < 3 {
+                continue;
+            }
+            if !seen.insert(text.to_lowercase()) {
+                continue;
+            }
+            if out.len() + text.len() + 1 > MAX_CHARS {
+                return out;
+            }
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn extract_new_labels_from_effect(last_error: Option<&str>) -> Vec<String> {
     let Some(err) = last_error else { return Vec::new(); };
     let Some(idx) = err.find("new UI elements appeared: [") else { return Vec::new(); };
@@ -1348,21 +1449,30 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
     };
 
     deduped.sort_by(|a, b| {
-        let input_rank = |role: &str| -> u8 {
-            match role {
+        let control_rank = |el: &UiElement| -> u8 {
+            let label_len = el
+                .title
+                .as_deref()
+                .or(el.label.as_deref())
+                .map(|s| s.trim().chars().count())
+                .unwrap_or(0);
+            match el.role.as_str() {
                 "DOM:combobox" | "DOM:searchbox" | "DOM:textbox" | "DOM:input" | "DOM:textarea"
-                | "AXSearchField" | "AXComboBox" | "AXTextField" | "AXTextArea" => 2,
+                | "AXSearchField" | "AXComboBox" | "AXTextField" | "AXTextArea" => 3,
+                // Long (>60 char) button labels are usually description/chapter expanders,
+                // so let real links and normal buttons tie-break ahead of them.
+                "DOM:button" | "AXButton" if label_len > 60 => 1,
                 "DOM:button" | "DOM:select" | "DOM:menuitem" | "DOM:tab" | "DOM:option"
-                | "AXButton" => 1,
+                | "AXButton" | "DOM:a" | "AXLink" => 2,
                 _ => 0,
             }
         };
-        is_newly_appeared(b.1)
-            .cmp(&is_newly_appeared(a.1))
-            .then_with(|| is_browser_chrome(a.1, a.2).cmp(&is_browser_chrome(b.1, b.2)))
+        is_browser_chrome(a.1, a.2)
+            .cmp(&is_browser_chrome(b.1, b.2))
+            .then_with(|| is_newly_appeared(b.1).cmp(&is_newly_appeared(a.1)))
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| b.1.focused.cmp(&a.1.focused))
-            .then_with(|| input_rank(b.1.role.as_str()).cmp(&input_rank(a.1.role.as_str())))
+            .then_with(|| control_rank(b.1).cmp(&control_rank(a.1)))
             .then_with(|| a.0.cmp(&b.0))
     });
 

@@ -76,12 +76,13 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
     let resumed_instruction = format!("{} (Agent asked: {} | User answered: {})", pending.paused_step, pending.paused_question, answer.trim());
     println!("[Voice] Resuming paused step: {resumed_instruction}");
     exec.interrupts().reset_all();
-    let outcome = crate::loop_runner::run_task_loop_with_ocr(
+    let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
         exec,
         planner,
         &resumed_instruction,
         loop_cfg.clone(),
         None,
+        router,
     )
     .await;
     if !outcome.completed {
@@ -440,6 +441,22 @@ impl SpeculativePlanner {
             None
         }
     }
+
+    /// Pops a completed speculative draft's first safe navigation action (`OpenApp` / `OpenUrl`)
+    /// so the agent can start switching/opening while the user is still speaking.
+    pub async fn take_ready_safe_nav_action(&mut self) -> Option<(String, crate::schema::Action)> {
+        let mut guard = self.draft.lock().await;
+        let draft = guard.as_ref()?;
+        let first = draft.plan_out.plan.actions.first()?;
+        if !matches!(first.action, ActionType::OpenApp | ActionType::OpenUrl) {
+            return None;
+        }
+        let action = first.clone();
+        let text = draft.normalized_text.clone();
+        *guard = None;
+        self.speculation_started = false;
+        Some((text, action))
+    }
 }
 
 impl Default for SpeculativePlanner {
@@ -556,8 +573,8 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     // 1. Run zero-snapshot deterministic fast-path first (handles any OpenApp, OpenUrl,
     //    Shortcut, or Scroll in <5ms without forcing an AX tree refresh).
     let use_fastpath = std::env::var("ENABLE_FASTPATH")
-        .map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "off" | "no"))
-        .unwrap_or(true);
+        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false);
     let initial_route = if !use_fastpath { None } else {
         let _timing = TimingSpan::start(
             Some(task_id),
@@ -793,12 +810,13 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                     }
                 }
                 let fallback_instr = format!("Click the first search result for {search_query}");
-                let outcome = crate::loop_runner::run_task_loop_with_ocr(
+                let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
                     exec,
                     planner,
                     &fallback_instr,
                     loop_cfg,
                     None,
+                    router,
                 )
                 .await;
                 println!(
@@ -1102,12 +1120,13 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                             None
                         };
                         loop {
-                            let outcome = crate::loop_runner::run_task_loop_with_ocr(
+                            let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
                                 exec,
                                 planner,
                                 &current_step,
                                 step_cfg.clone(),
                                 step_capture.take(),
+                                router,
                             )
                             .await;
                             if !outcome.completed {
@@ -1210,12 +1229,13 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     let mut current_ocr = prewarmed_ocr;
     loop {
         exec.interrupts().reset_all();
-        let outcome = crate::loop_runner::run_task_loop_with_ocr(
+        let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
             exec,
             planner,
             &current_instruction,
             loop_cfg.clone(),
             current_ocr.take(),
+            router,
         )
         .await;
         if !outcome.completed {
@@ -1556,7 +1576,11 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                         let partial_norm = SpeculativePlanner::normalize(&text);
                         let stabilized = !partial_norm.is_empty() && partial_norm == prev_partial_norm;
                         prev_partial_norm = partial_norm.clone();
-                        if early_executed.is_none()
+                        let early_fastpath_enabled = std::env::var("ENABLE_FASTPATH")
+                            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+                            .unwrap_or(false);
+                        if early_fastpath_enabled
+                            && early_executed.is_none()
                             && stabilized
                             && duration_ms >= 1_300
                         {
@@ -1571,6 +1595,22 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                         early_executed = Some(partial_norm);
                                     }
                                     continue;
+                                }
+                            }
+                        }
+                        if speculative_llm_enabled
+                            && early_executed.is_none()
+                            && duration_ms >= 1_300
+                        {
+                            if let Some((draft_norm, nav_action)) = speculative.take_ready_safe_nav_action().await {
+                                println!(
+                                    "[Voice][EarlyLLM] Executing safe navigation during speech: {:?}",
+                                    nav_action.action
+                                );
+                                exec.interrupts().reset_all();
+                                let res = exec.execute(nav_action).await;
+                                if res.success {
+                                    early_executed = Some(draft_norm);
                                 }
                             }
                         }

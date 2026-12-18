@@ -65,6 +65,19 @@ impl PolicyEngine {
         }
     }
 
+    pub fn remaining_action_delay(&self, action: &Action) -> Duration {
+        if Self::classify(action.action) == RiskTier::ReadOnly {
+            return Duration::ZERO;
+        }
+        if let Some(last) = self.last_action_at {
+            let elapsed = last.elapsed();
+            if elapsed < self.config.min_action_interval {
+                return self.config.min_action_interval - elapsed;
+            }
+        }
+        Duration::ZERO
+    }
+
     pub fn reset_task(&mut self) {
         self.task_started_at = Instant::now();
         self.steps_executed = 0;

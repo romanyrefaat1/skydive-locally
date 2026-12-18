@@ -444,13 +444,22 @@ impl OpenAiCompatClient {
                 user_raw
             };
             let instr_lower = instr_slice.to_lowercase();
+            let is_writing_assist = req
+                .system_prompt
+                .contains("You are a concise writing assistant.");
+            let has_writing_result = user_raw.contains("<WRITING_LLM_RESULT>");
             let is_write_task = [
                 "write ", "type ", "draft ", "compose ", "reply", "essay", "story", "email",
-                "message", "note", "post ", "text ", "fill ",
+                "message", "note", "post ", "text ", "fill ", "summar", "rewrite", "report",
+                "document",
             ]
             .iter()
             .any(|kw| instr_lower.contains(kw));
-            let max_tokens = if is_write_task { 512 } else { 160 };
+            let max_tokens = if is_writing_assist || has_writing_result || is_write_task {
+                1024
+            } else {
+                256
+            };
 
             let body = serde_json::json!({
                 "model": self.model,
