@@ -1085,7 +1085,7 @@ impl VlmClient {
             "You are a macOS GUI grounding model. Locate the requested UI element or region in the screenshot and reply ONLY with its center coordinates as [x, y] in 0..1000 normalized coordinates.",
         );
         let user_prompt = format!("Locate: {target_description}");
-        let system_prompt = prefix_qwen3_no_think(&self.model, system_prompt);
+        let system_prompt = prefix_qwen3_no_think(&self.model, &system_prompt);
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
