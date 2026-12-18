@@ -130,15 +130,10 @@ fn push_voice_history(history: &mut std::collections::VecDeque<String>, utteranc
     while history.len() > MAX_VOICE_HISTORY_TURNS {
         history.pop_front();
     }
-    let mut chars = 0usize;
-    while history.len() > 1 {
-        let next = history.front().map(String::len).unwrap_or(0);
-        if chars + next > MAX_VOICE_HISTORY_CHARS {
-            history.pop_front();
-        } else {
-            chars += next;
-            break;
-        }
+    while history.len() > 1
+        && history.iter().map(String::len).sum::<usize>() > MAX_VOICE_HISTORY_CHARS
+    {
+        history.pop_front();
     }
 }
 
@@ -1940,9 +1935,31 @@ fn capture_result_phase(
 mod tests {
     use super::{
         is_valid_barge_in_command, likely_multi_step_command, match_visible_window,
-        speculative_planning_enabled,
+        push_voice_history, speculative_planning_enabled, voice_history_prompt,
+        MAX_VOICE_HISTORY_CHARS, MAX_VOICE_HISTORY_TURNS,
     };
+    use std::collections::VecDeque;
     use crate::schema::VisibleWindow;
+
+    #[test]
+    fn voice_history_is_bounded_and_keeps_the_latest_turns() {
+        let mut history = VecDeque::new();
+        for i in 0..(MAX_VOICE_HISTORY_TURNS + 3) {
+            push_voice_history(&mut history, &format!("turn {i}"));
+        }
+        assert_eq!(history.len(), MAX_VOICE_HISTORY_TURNS);
+        assert!(history.back().unwrap().contains("turn"));
+        assert!(history.iter().map(String::len).sum::<usize>() <= MAX_VOICE_HISTORY_CHARS);
+        assert!(voice_history_prompt(&history).unwrap().contains("Turn 1:"));
+    }
+
+    #[test]
+    fn voice_history_ignores_empty_utterances() {
+        let mut history = VecDeque::new();
+        push_voice_history(&mut history, "   ");
+        assert!(history.is_empty());
+        assert!(voice_history_prompt(&history).is_none());
+    }
 
     #[test]
     fn speculative_planning_is_on_unless_explicitly_disabled() {
