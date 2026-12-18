@@ -1762,6 +1762,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                             let final_norm = SpeculativePlanner::normalize(&text);
                             if final_norm == early_norm {
                                 println!("[Voice][Early] Final transcript already executed during speech.");
+                                push_voice_history(&mut voice_history, &text);
                                 let _ = speculative.take_matching_or_cancel(&text).await;
                                 continue;
                             } else if let Some(rest) = final_norm.strip_prefix(&early_norm) {
