@@ -155,10 +155,10 @@ rm -f "$TRACE_FILE"
 if [[ "$ARG1" == "--activity" ]]; then
   echo "==> Running persistent Activity session ($PROVIDER: $MODEL)..."
 
-  MAC_AGENT_SOCKET="$SOCK_PATH" "$RUST_BIN" \\
-    --provider "$PROVIDER" \\
-    --model "$MODEL" \\
-    --activity \\
+  MAC_AGENT_SOCKET="$SOCK_PATH" "$RUST_BIN" \
+    --provider "$PROVIDER" \
+    --model "$MODEL" \
+    --activity \
     --trace "$TRACE_FILE" 2>&1 | tee -a "$OUTPUT_LOG"
 
 elif [[ "$ARG1" == "--interactive" ]]; then

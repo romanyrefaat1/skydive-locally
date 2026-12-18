@@ -194,14 +194,20 @@ impl UdsNativeBridge {
                             NativeEvent::EmergencyStopPressed { .. } => {
                                 interrupts.trigger_emergency_stop();
                             }
+                            NativeEvent::TaskSubmitted { .. } => {
+                                interrupts.trigger_cancel_think();
+                            }
                             NativeEvent::AccessibilityChanged { .. }
                             | NativeEvent::VoicePartial { .. }
                             | NativeEvent::VoiceFinal { .. }
-                            | NativeEvent::VoiceStatus { .. }
-                            | NativeEvent::TaskSubmitted { .. } => {}
+                            | NativeEvent::VoiceStatus { .. } => {}
                         }
                         if let Some(tx) = &event_tx {
-                            let _ = tx.send(event).await;
+                            if matches!(&event, NativeEvent::AccessibilityChanged { .. }) {
+                                let _ = tx.try_send(event);
+                            } else {
+                                let _ = tx.send(event).await;
+                            }
                         }
                     }
                     Err(err) => {

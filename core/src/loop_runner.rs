@@ -117,7 +117,11 @@ pub async fn run_task_loop_with_ocr_and_router<
     let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
     let vlm_client = VlmClient::discover_omlx(&base_url).await;
 
-    for turn in 0..cfg.max_turns {
+    let mut next_turn = 0usize;
+    let mut turn_limit = cfg.max_turns;
+    while next_turn < turn_limit {
+        let turn = next_turn;
+        next_turn = next_turn.saturating_add(1);
         publish_agent_status(
             exec.bridge(),
             "working",
@@ -806,6 +810,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 last_error = Some(format!(
                     "Watch condition: {condition}. The screen changed. Re-evaluate the current screen; if the condition is not true yet, output watch with the same condition again. Do not wait for a new user instruction."
                 ));
+                turn_limit = turn_limit.saturating_add(1);
                 continue;
             }
             Ok(PlannedTurn::Finished(summary)) => {
@@ -1665,7 +1670,7 @@ pub async fn run_task_loop_with_ocr_and_router<
 
     TaskOutcome {
         completed: false,
-        summary: format!("Reached max_turns ({})", cfg.max_turns),
+        summary: format!("Reached max_turns ({})", turn_limit),
         steps_taken,
         replans,
     }

@@ -201,6 +201,7 @@ fn planner_limits_each_turn_to_one_action_before_reobservation() {
         done: false,
         summary: "Open the site, then interact with it".into(),
         actions: vec![action.clone(), action],
+        watch_condition: None,
     };
 
     limit_plan_to_next_action(&mut plan);
@@ -533,5 +534,59 @@ fn weak_ax_login_triggers_visual_and_dsl_preserves_done_and_bare_domains() {
         .unwrap_or(true)
     {
         assert!(VlmClient::from_env().is_none());
+    }
+}
+
+
+#[test]
+fn line_dsl_watch_is_a_non_terminal_monitor_request() {
+    let plan = agent_core::planner::parse_line_dsl_plan("watch until the page shows a new message")
+        .expect("watch directive should parse");
+    assert!(!plan.done);
+    assert!(plan.actions.is_empty());
+    assert_eq!(
+        plan.watch_condition.as_deref(),
+        Some("until the page shows a new message")
+    );
+}
+
+#[test]
+fn ui_tars_can_watch_and_click_unlabelled_coordinates() {
+    let capture = VisionCapture {
+        ocr_elements: vec![],
+        image_base64: None,
+        window_x: 100.0,
+        window_y: 50.0,
+        window_width: 800.0,
+        window_height: 600.0,
+        image_pixel_width: 800.0,
+        image_pixel_height: 600.0,
+    };
+
+    let watch = agent_core::ui_tars::parse_ui_tars_response(
+        "watch until the other participant changes the screen",
+        &capture,
+        &[],
+    )
+    .expect("watch directive should parse");
+    assert!(matches!(
+        watch,
+        agent_core::ui_tars::UiTarsDecision::Watch(condition)
+            if condition == "until the other participant changes the screen"
+    ));
+
+    let click = agent_core::ui_tars::parse_ui_tars_response("click 500 500", &capture, &[])
+        .expect("normalized coordinates should parse");
+    match click {
+        agent_core::ui_tars::UiTarsDecision::Execute(action) => {
+            match action.target {
+                agent_core::schema::ActionTarget::Coordinates { x, y } => {
+                    assert!((x - 500.0).abs() < 0.001);
+                    assert!((y - 350.0).abs() < 0.001);
+                }
+                other => panic!("expected coordinate target, got {other:?}"),
+            }
+        }
+        other => panic!("expected an executable click, got {other:?}"),
     }
 }

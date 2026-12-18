@@ -286,6 +286,8 @@ async fn main() {
                 loop_cfg,
                 task,
                 keep_session_open,
+                session_event_rx,
+                use_activity,
             )
             .await;
         }
