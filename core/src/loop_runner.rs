@@ -1409,6 +1409,21 @@ pub async fn run_task_loop_with_ocr_and_router<
                         })
                         .unwrap_or(false);
                     if already_active_with_window {
+                        let lower_inst = instruction.trim().to_ascii_lowercase();
+                        let is_open_only = (lower_inst.starts_with("open ")
+                            || lower_inst.starts_with("switch to ")
+                            || lower_inst.starts_with("focus "))
+                            && !lower_inst.contains(" and ")
+                            && !lower_inst.contains(" then ")
+                            && !lower_inst.contains(',');
+                        if is_open_only {
+                            return TaskOutcome {
+                                completed: true,
+                                summary: format!("App '{bundle_id}' is already active"),
+                                steps_taken,
+                                replans,
+                            };
+                        }
                         replans += 1;
                         last_error = Some(format!(
                             "App '{bundle_id}' is ALREADY active; do NOT emit open_app. Emit the next UI action on the current screen."
@@ -1508,17 +1523,25 @@ pub async fn run_task_loop_with_ocr_and_router<
                         ActionTarget::Coordinates { x, y } => prev_snap
                             .as_ref()
                             .and_then(|snap| {
-                                snap.window_bounds.as_ref()
+                                snap.window_bounds
+                                    .as_ref()
                                     .filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
-                                    .map(|bounds| format!(
-                                        "{}:{:.3}:{:.3}",
-                                        snap.bundle_id,
-                                        (x - bounds.x) / bounds.width,
-                                        (y - bounds.y) / bounds.height
-                                    ))
+                                    .map(|bounds| {
+                                        format!(
+                                            "{}:{:.3}:{:.3}",
+                                            snap.bundle_id,
+                                            (x - bounds.x) / bounds.width,
+                                            (y - bounds.y) / bounds.height
+                                        )
+                                    })
                             })
                             .unwrap_or_else(|| format!("{x:.1}:{y:.1}")),
-                        _ => action.params.get("visual_target").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        _ => action
+                            .params
+                            .get("visual_target")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                     };
                     Some(format!("{:?}:{}", action.action, target_desc))
                 } else {

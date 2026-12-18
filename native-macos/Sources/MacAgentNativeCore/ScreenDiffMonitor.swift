@@ -160,7 +160,9 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
                 return
             }
 
-            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let myPid = ProcessInfo.processInfo.processIdentifier
+            let ownWindows = content.windows.filter { $0.owningApplication?.processID == myPid }
+            let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
             let config = SCStreamConfiguration()
             config.width = gridWidth
             config.height = gridHeight

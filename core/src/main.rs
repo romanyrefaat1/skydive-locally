@@ -1,4 +1,6 @@
-use agent_core::bridge::{publish_agent_status, BoxFuture, BridgeError, NativeBridge, PermissionStatus, UdsNativeBridge};
+use agent_core::bridge::{
+    publish_agent_status, BoxFuture, BridgeError, NativeBridge, PermissionStatus, UdsNativeBridge,
+};
 use agent_core::executor::AgentExecutor;
 use agent_core::interrupt::InterruptController;
 use agent_core::llm::{LlmClient, OllamaClient, OpenAiCompatClient};
@@ -7,8 +9,8 @@ use agent_core::planner::Planner;
 use agent_core::policy::{PolicyConfig, PolicyEngine};
 use agent_core::router::{AnyEmbedder, Embedder, OllamaEmbedder, OpenAiEmbedder, SemanticRouter};
 use agent_core::schema::{
-    Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, Precondition, Rect,
-    NativeEvent, UiElement, UiSnapshot,
+    Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, NativeEvent,
+    Precondition, Rect, UiElement, UiSnapshot,
 };
 use agent_core::trace::TimingSpan;
 use agent_core::voice::{execute_instruction, execute_text_instruction, run_voice_loop};

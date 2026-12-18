@@ -537,7 +537,6 @@ fn weak_ax_login_triggers_visual_and_dsl_preserves_done_and_bare_domains() {
     }
 }
 
-
 #[test]
 fn line_dsl_watch_is_a_non_terminal_monitor_request() {
     let plan = agent_core::planner::parse_line_dsl_plan("watch until the page shows a new message")
@@ -578,15 +577,13 @@ fn ui_tars_can_watch_and_click_unlabelled_coordinates() {
     let click = agent_core::ui_tars::parse_ui_tars_response("click 500 500", &capture, &[])
         .expect("normalized coordinates should parse");
     match click {
-        agent_core::ui_tars::UiTarsDecision::Execute(action) => {
-            match action.target {
-                agent_core::schema::ActionTarget::Coordinates { x, y } => {
-                    assert!((x - 500.0).abs() < 0.001);
-                    assert!((y - 350.0).abs() < 0.001);
-                }
-                other => panic!("expected coordinate target, got {other:?}"),
+        agent_core::ui_tars::UiTarsDecision::Execute(action) => match action.target {
+            agent_core::schema::ActionTarget::Coordinates { x, y } => {
+                assert!((x - 500.0).abs() < 0.001);
+                assert!((y - 350.0).abs() < 0.001);
             }
-        }
+            other => panic!("expected coordinate target, got {other:?}"),
+        },
         other => panic!("expected an executable click, got {other:?}"),
     }
 }

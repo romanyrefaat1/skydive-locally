@@ -231,6 +231,9 @@ final class AgentMonitorController {
     func updateStatus(_ status: String) {
         DispatchQueue.main.async {
             self.model.updateStatus(status)
+            let state = status.split(separator: "|", maxSplits: 1).first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+            self.panel?.ignoresMouseEvents = (state == "working" || state == "watching")
             self.panel?.orderFrontRegardless()
         }
     }
@@ -238,6 +241,7 @@ final class AgentMonitorController {
     func requestInput(for question: String, completion: @escaping (String?) -> Void) {
         DispatchQueue.main.async {
             self.model.showQuestion(question, completion: completion)
+            self.panel?.ignoresMouseEvents = false
             self.panel?.orderFrontRegardless()
         }
     }

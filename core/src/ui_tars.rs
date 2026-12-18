@@ -263,7 +263,11 @@ pub fn parse_ui_tars_response(
         return Ok(UiTarsDecision::Finished(rest.join(" ")));
     }
     if name == "watch" {
-        let condition = response.strip_prefix("watch ").or_else(|| response.strip_prefix("Watch ")).unwrap_or("").trim();
+        let condition = response
+            .strip_prefix("watch ")
+            .or_else(|| response.strip_prefix("Watch "))
+            .unwrap_or("")
+            .trim();
         if condition.is_empty() {
             return Err("watch action is missing a condition".into());
         }
@@ -310,7 +314,11 @@ pub fn parse_ui_tars_response(
             let (x, y) = match rest.as_slice() {
                 [index] => target_center(index, capture, targets)?,
                 [raw_x, raw_y] => normalized_window_point(raw_x, raw_y, capture)?,
-                _ => return Err(format!("{name} expects a target number or normalized X Y coordinates")),
+                _ => {
+                    return Err(format!(
+                        "{name} expects a target number or normalized X Y coordinates"
+                    ))
+                }
             };
             target = ActionTarget::Coordinates { x, y };
             if name == "right" {

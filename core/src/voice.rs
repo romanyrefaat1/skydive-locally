@@ -10,7 +10,7 @@ use crate::planner::{
 use crate::router::{
     cached_list_apps, extract_safari_search_query, match_installed_app,
     normalize_asr_command_with_screen, try_ax_dom_click_route, try_deterministic_route, Embedder,
-    FastIntent, SemanticRouter,
+    SemanticRouter,
 };
 use crate::schema::{
     Action, ActionTarget, ActionType, ExpectedResult, NativeEvent, Precondition, VisibleWindow,
@@ -1033,6 +1033,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         .map(|step| (&step.strategy, &step.instruction))
                         .collect::<Vec<_>>()
                 );
+                exec.interrupts().reset_all();
                 let mut prewarm_usable = true;
                 for (idx, step) in steps.iter().enumerate() {
                     if let Err(reason) = exec.interrupts().check() {
@@ -1683,14 +1684,28 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                             .unwrap_or(false);
                         if early_fastpath_enabled
                             && early_executed.is_none()
-                            && stabilized
-                            && duration_ms >= 1_300
+                            && duration_ms >= 900
                         {
-                            if let Some(route) = try_deterministic_route(&text, exec.bridge()).await {
-                                if route.intent == FastIntent::OpenTarget
-                                    && route.action.action == ActionType::OpenApp
-                                {
-                                    println!("[Voice][Early] Executing installed app launch during speech: {:?}", route.intent);
+                            let mut route = try_deterministic_route(&text, exec.bridge()).await;
+                            if route.is_none() {
+                                let base_url = std::env::var("OMLX_URL")
+                                    .unwrap_or_else(|_| "http://127.0.0.1:8000".into());
+                                if let Some(fast) = CommandSplitter::discover_omlx(&base_url).await {
+                                    if let Some(extracted) = fast.extract_fast_action(&text).await {
+                                        println!("[Voice][EarlyFastModel] '{}' -> '{}'", text, extracted);
+                                        route = try_deterministic_route(&extracted, exec.bridge()).await;
+                                    }
+                                }
+                            }
+                            if let Some(route) = route {
+                                if matches!(
+                                    route.action.action,
+                                    ActionType::OpenApp | ActionType::OpenUrl | ActionType::Scroll
+                                ) {
+                                    println!(
+                                        "[Voice][Early] Executing {:?} during speech: {:?}",
+                                        route.intent, route.action.action
+                                    );
                                     exec.interrupts().reset_all();
                                     let res = exec.execute(route.action).await;
                                     if res.success {

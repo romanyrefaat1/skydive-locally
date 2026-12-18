@@ -561,7 +561,10 @@ impl NativeBridge for UdsNativeBridge {
                 )
                 .await?
                 .ok_or_else(|| BridgeError::Remote("Missing screen-change payload".into()))?;
-            Ok(val.get("changed").and_then(serde_json::Value::as_bool).unwrap_or(false))
+            Ok(val
+                .get("changed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false))
         })
     }
 
@@ -581,7 +584,10 @@ impl NativeBridge for UdsNativeBridge {
                 )
                 .await?
                 .ok_or_else(|| BridgeError::Remote("Missing screen-change payload".into()))?;
-            Ok(val.get("changed").and_then(serde_json::Value::as_bool).unwrap_or(false))
+            Ok(val
+                .get("changed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false))
         })
     }
 }

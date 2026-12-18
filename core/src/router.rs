@@ -1527,7 +1527,9 @@ pub fn extract_write_payload(instruction: &str) -> Option<String> {
 
     // ASR may normalize "right, hello" to "write, hello"; accept punctuation
     // immediately after the command verb as well as the usual whitespace separator.
-    for marker in [" write, ", " write: ", " write; ", " right, ", " right: ", " right "] {
+    for marker in [
+        " write, ", " write: ", " write; ", " right, ", " right: ", " right ",
+    ] {
         if let Some(pos) = lower.find(marker) {
             let after = strip_trailing_app_phrase(trimmed[pos + marker.len()..].trim());
             if !after.is_empty() {

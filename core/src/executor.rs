@@ -320,11 +320,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 "action.verify_postconditions",
                 serde_json::json!({"action_id": action.id}),
             );
-            self.verify_postconditions(
-                &action,
-                before_snap.as_ref(),
-                screen_generation_before,
-            )
+            self.verify_postconditions(&action, before_snap.as_ref(), screen_generation_before)
                 .await
         };
         let verification_ms = verify_start.elapsed().as_millis() as u64;
@@ -456,9 +452,9 @@ impl<B: NativeBridge> AgentExecutor<B> {
                             .is_some_and(|value| !value.contains("no AX state change detected"));
                         if visual_change_detected {
                             let visual_effect = Some(match diff.as_deref() {
-                                Some(value) if !ax_changed => format!(
-                                    "{value}; visual screen change detected"
-                                ),
+                                Some(value) if !ax_changed => {
+                                    format!("{value}; visual screen change detected")
+                                }
                                 Some(value) => format!("{value}; visual screen change detected"),
                                 None => "Effect: visual screen change detected".to_string(),
                             });

@@ -621,7 +621,10 @@ impl OpenAiCompatClient {
                 let message = if finish_reason.as_deref() == Some("length") {
                     format!("Model exhausted its output budget (max_tokens={max_tokens}) before producing assistant content")
                 } else {
-                    format!("Model returned no assistant content (finish_reason={:?})", finish_reason)
+                    format!(
+                        "Model returned no assistant content (finish_reason={:?})",
+                        finish_reason
+                    )
                 };
                 return Err(LlmError::Provider(message));
             }
@@ -768,11 +771,22 @@ impl AsrCorrector {
             .trim()
             .trim_matches('"')
             .to_string();
-        if fixed.is_empty() || fixed.len() > transcript.len() * 3 + 32 {
+        let fixed_lower = fixed.to_lowercase();
+        let echoed_prompt = fixed.contains('\n')
+            || fixed_lower.contains("active app:")
+            || fixed_lower.contains("visible ui labels:")
+            || fixed_lower.contains("transcript:")
+            || (!active_app.trim().is_empty()
+                && fixed_lower.starts_with(&format!("{}:", active_app.trim().to_lowercase())));
+        if fixed.is_empty() || echoed_prompt || fixed.len() > transcript.len() * 3 + 32 {
             log_llm_error(
                 "asr-correction",
                 &self.model,
-                "empty or implausibly long response",
+                if echoed_prompt {
+                    "echoed prompt context"
+                } else {
+                    "empty or implausibly long response"
+                },
             );
             None
         } else {
@@ -1661,5 +1675,68 @@ impl CommandSplitter {
             start.elapsed().as_millis() as u64,
         );
         Self::parse_split_plan_lines(content)
+    }
+
+    /// Uses a lightweight local model (e.g. Qwen3-1.7B-MLX-4bit)
+    /// to extract ONE safe immediate action from a partial voice transcript.
+    pub async fn extract_fast_action(&self, partial_text: &str) -> Option<String> {
+        let trimmed = partial_text.trim();
+        if trimmed.len() < 6 {
+            return None;
+        }
+        let system_prompt = prefix_qwen3_no_think(
+            &self.model,
+            "Extract ONE safe immediate macOS action from the partial voice command.\nOutput ONLY one line:\nopen <app or website>\nscroll up\nscroll down\nvolume up\nvolume down\nvolume mute\nNONE\nRules:\n- Output NONE if incomplete, ambiguous, or needs clicking, typing, or reading.",
+        );
+        let body = serde_json::json!({
+            "model": self.model,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": trimmed }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 16,
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+        let start = Instant::now();
+        let mut req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .json(&body);
+        if let Some(key) = resolve_omlx_api_key() {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        let line = val
+            .get("choices")?
+            .get(0)?
+            .get("message")?
+            .get("content")?
+            .as_str()?
+            .lines()
+            .next()?
+            .trim()
+            .trim_matches('`')
+            .to_string();
+        let lower = line.to_ascii_lowercase();
+        let valid = (lower.starts_with("open ") && lower.len() > 5 && lower.len() < 64)
+            || matches!(
+                lower.as_str(),
+                "scroll up" | "scroll down" | "volume up" | "volume down" | "volume mute"
+            );
+        if !valid {
+            return None;
+        }
+        log_llm_response(
+            "fastpath",
+            &self.model,
+            &line,
+            start.elapsed().as_millis() as u64,
+        );
+        Some(line)
     }
 }

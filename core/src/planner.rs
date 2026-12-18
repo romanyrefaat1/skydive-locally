@@ -505,7 +505,11 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             break;
         }
         if lower.starts_with("watch ") {
-            let condition = line.splitn(2, char::is_whitespace).nth(1).unwrap_or("").trim();
+            let condition = line
+                .splitn(2, char::is_whitespace)
+                .nth(1)
+                .unwrap_or("")
+                .trim();
             if !condition.is_empty() {
                 watch_condition = Some(condition.to_string());
             }

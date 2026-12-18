@@ -407,8 +407,21 @@ impl PhoneticLm {
             if clean == "right"
                 && matches!(
                     next_clean.as_str(),
-                    "hello" | "high" | "hi" | "a" | "an" | "the" | "this" | "that"
-                        | "message" | "email" | "text" | "post" | "in" | "to" | "something"
+                    "hello"
+                        | "high"
+                        | "hi"
+                        | "a"
+                        | "an"
+                        | "the"
+                        | "this"
+                        | "that"
+                        | "message"
+                        | "email"
+                        | "text"
+                        | "post"
+                        | "in"
+                        | "to"
+                        | "something"
                 )
             {
                 let corrected = preserve_leading_case(raw, "write");
