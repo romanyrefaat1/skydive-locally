@@ -267,10 +267,18 @@ impl LlmClient for OllamaClient {
                 "role": "system",
                 "content": req.system_prompt,
             }));
+            let qwen3_no_think = self.model.to_ascii_lowercase().contains("qwen3");
             for m in req.messages {
+                let mut content = m.content;
+                // Some Qwen3 MLX-compatible templates ignore
+                // chat_template_kwargs.enable_thinking=false. Qwen3 also
+                // supports the explicit /no_think user suffix.
+                if qwen3_no_think && m.role == "user" && !content.trim_end().ends_with("/no_think") {
+                    content.push_str("\n/no_think");
+                }
                 messages.push(serde_json::json!({
                     "role": m.role,
-                    "content": m.content,
+                    "content": content,
                 }));
             }
 
@@ -488,12 +496,22 @@ impl OpenAiCompatClient {
             let status = resp.status();
             if !status.is_success() {
                 let err_body = resp.text().await.unwrap_or_default();
-                log_llm_error("planner", &self.model, format!("HTTP {status}: {err_body}"));
-                return Err(LlmError::Provider(format!("HTTP {status}: {err_body}")));
+                let message = if status.as_u16() == 403 {
+                    format!(
+                        "HTTP 403 Forbidden for model '{}' — oMLX denied the request before generation. Check that OMLX_API_KEY matches the server key and that this exact model ID is allowed/available. Server response: {}",
+                        self.model,
+                        err_body
+                    )
+                } else {
+                    format!("HTTP {status}: {err_body}")
+                };
+                log_llm_error("planner", &self.model, &message);
+                return Err(LlmError::Provider(message));
             }
 
             let mut raw_text = String::new();
             let mut raw_reasoning = String::new();
+            let mut finish_reason: Option<String> = None;
             let mut raw_sse_log: Vec<String> = Vec::new();
             let mut extractor = action_tx.as_ref().map(|_| StreamingActionExtractor::new());
             let mut line_buf: Vec<u8> = Vec::new();
@@ -530,6 +548,14 @@ impl OpenAiCompatClient {
                             let msg = err.to_string();
                             log_llm_error("planner", &self.model, &msg);
                             return Err(LlmError::Provider(msg));
+                        }
+                        if let Some(reason) = val
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|choice| choice.get("finish_reason"))
+                            .and_then(|value| value.as_str())
+                        {
+                            finish_reason = Some(reason.to_string());
                         }
                         if let Some(r_delta) = val
                             .get("choices")
@@ -586,18 +612,29 @@ impl OpenAiCompatClient {
             }
 
             let inference_ms = start.elapsed().as_millis() as u64;
-            if raw_text.is_empty() {
+            if raw_text.trim().is_empty() {
+                let reason = finish_reason.as_deref().unwrap_or("unknown");
+                let detail = if raw_reasoning.trim().is_empty() {
+                    "the stream contained no assistant content".to_string()
+                } else {
+                    format!(
+                        "the model emitted {} reasoning-only characters and no assistant content; the request included the Qwen3 /no_think suffix when applicable",
+                        raw_reasoning.len()
+                    )
+                };
                 eprintln!(
-                    "[LLM][planner] Empty content after {}ms (model={}). reasoning={:?}\nRaw SSE chunks ({}):\n{}",
+                    "[LLM][planner] Empty assistant content after {}ms (model={}, finish_reason={}, reasoning_chars={})\nRaw SSE chunks ({}):\n{}",
                     inference_ms,
                     self.model,
-                    raw_reasoning,
+                    reason,
+                    raw_reasoning.len(),
                     raw_sse_log.len(),
                     raw_sse_log.join("\n")
                 );
-                return Err(LlmError::Provider(
-                    "Empty streaming response from model".into(),
-                ));
+                return Err(LlmError::Provider(format!(
+                    "Empty streaming response from model '{}' (finish_reason={reason}): {detail}. Check the model's chat template/thinking-mode support.",
+                    self.model
+                )));
             }
 
             log_llm_response("planner", &self.model, &raw_text, inference_ms);
