@@ -69,6 +69,7 @@ impl NativeBridge for MockTextEditBridge {
                     enabled: true,
                     focused: true,
                     actions: vec!["AXConfirm".to_string()],
+                    parent_context: None,
                 }]
             } else {
                 vec![]
@@ -86,7 +87,7 @@ impl NativeBridge for MockTextEditBridge {
                 window_bounds: None,
                 elements,
                 from_notification: true,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
             })
         })
     }

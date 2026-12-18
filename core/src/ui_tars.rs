@@ -725,7 +725,7 @@ mod tests {
             window_bounds: None,
             elements: vec![],
             from_notification: false,
-            visible_windows: vec![],
+            visible_windows: vec![], page_ready_state: None,
         }
     }
 

@@ -1,0 +1,41 @@
+--- a/core/src/planner.rs
++++ b/core/src/planner.rs
+@@ -1317,9 +1317,36 @@
+             .filter(|c| !c.is_empty())
+             .map(|c| format!(" | {c}"))
+             .unwrap_or_default();
++        let value_tag = element
++            .value
++            .as_deref()
++            .map(str::trim)
++            .filter(|v| {
++                !v.is_empty()
++                    && !v.eq_ignore_ascii_case(text)
++                    && matches!(
++                        element.role.as_str(),
++                        "AXTextField"
++                            | "AXSearchField"
++                            | "AXComboBox"
++                            | "AXTextArea"
++                            | "DOM:combobox"
++                            | "DOM:textbox"
++                            | "DOM:searchbox"
++                            | "DOM:input"
++                    )
++            })
++            .map(|v| {
++                let mut truncated = v.chars().take(60).collect::<String>();
++                if v.chars().count() > 60 {
++                    truncated.push_str("...");
++                }
++                format!(" value={truncated:?}")
++            })
++            .unwrap_or_default();
+         lines.push(format!(
+-            "{} [{}{}{}{}{}] {:?}",
+-            element.id, element.role, press_tag, focus_tag, new_tag, parent_tag, text
++            "{} [{}{}{}{}{}] {:?}{}",
++            element.id, element.role, press_tag, focus_tag, new_tag, parent_tag, text, value_tag
+         ));
+     }
+     if lines.is_empty() {

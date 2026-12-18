@@ -77,6 +77,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     let mut consecutive_waits = 0usize;
     const MAX_CONSECUTIVE_WAITS: usize = 3;
     let mut executed_actions: Vec<Action> = Vec::new();
+    let mut last_browser_url: Option<String> = None;
     let initial_bundle_id = exec
         .cache()
         .current()
@@ -123,6 +124,86 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 None
             }
         };
+
+        // Wait for browser page load and SPA AX tree to settle on any URL change before planning.
+        if let Some(snap) = exec.cache().current() {
+            if snap.bundle_id == "com.apple.Safari" {
+                if snap.page_ready_state.as_deref() == Some("loading") {
+                    for _ in 0..16 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let _ = exec.refresh_state(true).await;
+                        let still_loading = exec
+                            .cache()
+                            .current()
+                            .map(|s| s.page_ready_state.as_deref() == Some("loading"))
+                            .unwrap_or(false);
+                        if !still_loading {
+                            break;
+                        }
+                    }
+                }
+                let browser_url_of = |s: &crate::schema::UiSnapshot| -> Option<String> {
+                    s.elements
+                        .iter()
+                        .find(|e| {
+                            let label = e
+                                .title
+                                .as_deref()
+                                .or(e.label.as_deref())
+                                .unwrap_or("")
+                                .trim();
+                            label.eq_ignore_ascii_case("smart search field")
+                                || e.identifier.as_deref() == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
+                        })
+                        .and_then(|e| e.value.as_deref())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.to_string())
+                };
+                let current_url = exec.cache().current().and_then(browser_url_of);
+                let url_changed = last_browser_url.is_some()
+                    && current_url.is_some()
+                    && current_url != last_browser_url;
+                if url_changed {
+                    let ax_sig = |s: &crate::schema::UiSnapshot| -> String {
+                        s.elements
+                            .iter()
+                            .map(|e| {
+                                let label = e
+                                    .title
+                                    .as_deref()
+                                    .or(e.label.as_deref())
+                                    .unwrap_or("");
+                                format!("{}|{}|{}", e.role, label, e.value.as_deref().unwrap_or(""))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let initial_sig = exec.cache().current().map(&ax_sig).unwrap_or_default();
+                    let mut prev_sig = initial_sig.clone();
+                    let mut saw_change = false;
+                    for _ in 0..8 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let _ = exec.refresh_state(true).await;
+                        let (still_loading, next_sig) = exec
+                            .cache()
+                            .current()
+                            .map(|s| (s.page_ready_state.as_deref() == Some("loading"), ax_sig(s)))
+                            .unwrap_or((false, prev_sig.clone()));
+                        if next_sig != initial_sig {
+                            saw_change = true;
+                        }
+                        if !still_loading && saw_change && next_sig == prev_sig {
+                            break;
+                        }
+                        prev_sig = next_sig;
+                    }
+                }
+                last_browser_url = exec.cache().current().and_then(browser_url_of);
+            } else {
+                last_browser_url = None;
+            }
+        }
 
         let defer_visual_until_navigation =
             !cfg.force_visual && steps_taken == 0 && navigation_precedes_interaction(instruction);
@@ -631,10 +712,24 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     .params
                     .get("reason")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Tier 1 requested Tier 2");
-                println!("[Tier1 -> Tier2] Escalating: {reason}");
-                cfg.force_visual = true;
-                last_error = None;
+                    .unwrap_or("Tier 1 requested escalation");
+                let mode = action
+                    .params
+                    .get("escalate_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("vision");
+                if mode == "text" {
+                    println!("[Tier1 -> PageRead] Refreshing DOM/AX for text decision: {reason}");
+                    let _ = exec.refresh_state(true).await;
+                    cfg.force_visual = false;
+                    last_error = Some(format!(
+                        "Page-reading escalation requested: {reason}. Inspect the refreshed DOM/AX elements and choose the matching target."
+                    ));
+                } else {
+                    println!("[Tier1 -> Tier2] Escalating to vision: {reason}");
+                    cfg.force_visual = true;
+                    last_error = None;
+                }
                 break;
             }
             if idx > 0 {
@@ -672,7 +767,90 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     replans,
                 };
             }
+            let mut action = action;
+            let mut resolved_open_target = false;
             if action.action == ActionType::OpenApp {
+                if let Some(target_raw) = action.params.get("open_target").and_then(|v| v.as_str()).map(str::to_string) {
+                    let matched_bundle = crate::router::cached_list_apps(exec.bridge())
+                        .await
+                        .ok()
+                        .and_then(|apps| crate::router::match_installed_app(&target_raw, &apps))
+                        .map(|app| app.bundle_id);
+                    if let Some(bundle_id) = matched_bundle {
+                        println!("[Open] Matched installed app '{}' -> {}", target_raw, bundle_id);
+                        action.target = ActionTarget::App { bundle_id };
+                        action.params.remove("open_target");
+                        resolved_open_target = true;
+                    } else {
+                        let encoded: String = target_raw
+                            .bytes()
+                            .flat_map(|b| match b {
+                                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+                                b' ' => vec!['+'],
+                                _ => format!("%{:02X}", b).chars().collect(),
+                            })
+                            .collect();
+                        let search_url = format!("https://www.google.com/search?q={encoded}");
+                        println!("[Open] App '{}' not found -> Google lookup: {}", target_raw, search_url);
+                        let mut p = std::collections::BTreeMap::new();
+                        p.insert("url".into(), serde_json::json!(search_url));
+                        let open_search = Action {
+                            id: format!("{}_google_search", action.id),
+                            action: ActionType::OpenUrl,
+                            target: ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                            params: p,
+                            preconditions: crate::schema::Precondition::default(),
+                            expected_result: crate::schema::ExpectedResult::default(),
+                        };
+                        let search_res = exec.execute(open_search).await;
+                        if !search_res.success || !search_res.verified {
+                            replans += 1;
+                            last_error = Some(format!("Google lookup failed for '{}': {:?}", target_raw, search_res.error));
+                            batch_failed = true;
+                            break;
+                        }
+                        let mut first_result_id: Option<String> = None;
+                        for _ in 0..12 {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            let _ = exec.refresh_state(true).await;
+                            if let Some(snap) = exec.cache().current() {
+                                let ready = snap
+                                    .page_ready_state
+                                    .as_deref()
+                                    .map(|r| r == "complete" || r == "interactive")
+                                    .unwrap_or(false);
+                                let hit = snap
+                                    .elements
+                                    .iter()
+                                    .find(|e| e.role == "DOM:search_result")
+                                    .map(|e| e.id.clone());
+                                if let Some(id) = hit {
+                                    if ready || !snap.elements.is_empty() {
+                                        first_result_id = Some(id);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(id) = first_result_id {
+                            println!("[Open] Pressing first organic search result '{}'", id);
+                            resolved_open_target = true;
+                            action = Action {
+                                id: format!("{}_first_result", action.id),
+                                action: ActionType::PressElement,
+                                target: ActionTarget::ElementId { id },
+                                params: std::collections::BTreeMap::new(),
+                                preconditions: crate::schema::Precondition::default(),
+                                expected_result: crate::schema::ExpectedResult::default(),
+                            };
+                        } else {
+                            replans += 1;
+                            last_error = Some(format!("Opened Google search for '{}', waiting for organic results to load.", target_raw));
+                            batch_failed = true;
+                            break;
+                        }
+                    }
+                }
                 if let ActionTarget::App { bundle_id } = &action.target {
                     let already_active = exec
                         .cache()
@@ -786,6 +964,14 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 };
                 break;
             } else {
+                if resolved_open_target && plan_out.plan.done && idx + 1 == action_count {
+                    return TaskOutcome {
+                        completed: true,
+                        summary: plan_out.plan.summary,
+                        steps_taken,
+                        replans,
+                    };
+                }
                 let effect = res
                     .observed_value
                     .and_then(|v| v.find("Effect: ").map(|idx| v[idx..].to_string()));
@@ -1170,6 +1356,7 @@ mod tests {
             elements: vec![],
             from_notification: false,
             visible_windows: vec![],
+            page_ready_state: None,
         };
         assert!(!has_grounding_observation(Some(&snapshot), None));
 

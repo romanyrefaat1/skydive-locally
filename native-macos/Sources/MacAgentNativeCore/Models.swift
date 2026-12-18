@@ -26,6 +26,35 @@ public struct UiElementDTO: Codable, Equatable {
     public let enabled: Bool
     public let focused: Bool
     public let actions: [String]
+    public let parent_context: String?
+
+    public init(
+        id: String,
+        role: String,
+        subrole: String?,
+        title: String?,
+        label: String?,
+        value: String?,
+        identifier: String?,
+        bounds: RectDTO?,
+        enabled: Bool,
+        focused: Bool,
+        actions: [String],
+        parent_context: String? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.subrole = subrole
+        self.title = title
+        self.label = label
+        self.value = value
+        self.identifier = identifier
+        self.bounds = bounds
+        self.enabled = enabled
+        self.focused = focused
+        self.actions = actions
+        self.parent_context = parent_context
+    }
 }
 
 public struct VisibleWindowDTO: Codable, Equatable {
@@ -50,6 +79,7 @@ public struct UiSnapshotDTO: Codable, Equatable {
     public let elements: [UiElementDTO]
     public let from_notification: Bool
     public let visible_windows: [VisibleWindowDTO]
+    public let page_ready_state: String?
 
     public init(
         timestamp_ms: UInt64,
@@ -60,7 +90,8 @@ public struct UiSnapshotDTO: Codable, Equatable {
         window_bounds: RectDTO?,
         elements: [UiElementDTO],
         from_notification: Bool,
-        visible_windows: [VisibleWindowDTO] = []
+        visible_windows: [VisibleWindowDTO] = [],
+        page_ready_state: String? = nil
     ) {
         self.timestamp_ms = timestamp_ms
         self.app_name = app_name
@@ -71,6 +102,7 @@ public struct UiSnapshotDTO: Codable, Equatable {
         self.elements = elements
         self.from_notification = from_notification
         self.visible_windows = visible_windows
+        self.page_ready_state = page_ready_state
     }
 }
 

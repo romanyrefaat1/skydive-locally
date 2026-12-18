@@ -850,7 +850,10 @@ impl<E: Embedder> SemanticRouter<E> {
         if query_text.is_empty() {
             return None;
         }
-        let vecs = self.embedder.embed(&[query_text]).await.ok()?;
+        let instructed_query = format!(
+            "Instruct: Given a UI element request in any language, retrieve the matching on-screen UI control\nQuery: {query_text}"
+        );
+        let vecs = self.embedder.embed(&[instructed_query]).await.ok()?;
         let qvec = vecs.first()?;
         let (el, sim) = self.match_ax_element(instruction, qvec, elements).await?;
         if sim < 0.68 {
@@ -901,12 +904,16 @@ impl<E: Embedder> SemanticRouter<E> {
         let labels: Vec<String> = candidates
             .iter()
             .map(|e| {
-                e.title
+                let text = e
+                    .title
                     .as_deref()
                     .or(e.label.as_deref())
                     .unwrap_or("")
-                    .trim()
-                    .to_string()
+                    .trim();
+                match e.parent_context.as_deref().filter(|c| !c.is_empty()) {
+                    Some(ctx) => format!("{text} ({ctx})"),
+                    None => text.to_string(),
+                }
             })
             .collect();
 

@@ -12,7 +12,7 @@ fn make_snapshot(elements: Vec<UiElement>) -> UiSnapshot {
         window_bounds: None,
         elements,
         from_notification: false,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
     }
 }
 

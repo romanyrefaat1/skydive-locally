@@ -1415,6 +1415,26 @@ impl CommandSplitter {
                 .next()
                 .unwrap_or("")
                 .to_lowercase();
+            if first == "delegate" {
+                let goal = s["delegate".len()..].trim();
+                if !goal.is_empty() {
+                    steps.push(CommandStep {
+                        instruction: goal.to_string(),
+                        strategy: CommandStepStrategy::Planner,
+                    });
+                }
+                break;
+            }
+            if first == "visual" {
+                let goal = s["visual".len()..].trim();
+                if !goal.is_empty() {
+                    steps.push(CommandStep {
+                        instruction: goal.to_string(),
+                        strategy: CommandStepStrategy::Visual,
+                    });
+                }
+                break;
+            }
             let strategy = if matches!(
                 first.as_str(),
                 "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize"
@@ -1456,7 +1476,7 @@ impl CommandSplitter {
             "messages": [
                 {
                     "role": "system",
-                    "content": "Split a multi-step macOS command into 2 to 5 short atomic steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nKeep exact text to type verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE"
+                    "content": "Split a multi-step macOS command into short steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms only for simple deterministic steps:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nIf the remaining task requires reading page content, searching inside a site, filtering, or choosing between items, do NOT guess clicks/URLs—output it verbatim as the final line:\ndelegate <remaining goal verbatim>\nIf the remaining task requires visual inspection (canvas, drawing, drag, thumbnails, icon-only controls), output it verbatim as the final line:\nvisual <remaining goal verbatim>\nKeep exact text and constraints verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE\n\nExample:\nUser: open amazon and buy the cheapest wireless mouse with 4+ stars\nOutput:\nopen amazon\ndelegate find and buy the cheapest wireless mouse with 4+ stars"
                 },
                 {
                     "role": "user",

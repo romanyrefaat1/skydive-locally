@@ -21,8 +21,7 @@ delete_word [count]
 replace_part <element_id|focused> <old> -> <new>
 writing_llm <task or summary/rewrite request>
 key <combo>
-open_app <bundle_id>
-open_url <url>
+open <app name, website, or url>
 scroll up|down
 reply <answer>
 ask <short_question>
@@ -31,7 +30,7 @@ done
 
 Rules:
 - Use exact IDs from <ACTIONABLE_AX_ELEMENTS> (press/type). Never invent IDs.
-- Use open_url for websites (never open_app).
+- Use `open <target>` for any app or website; it checks installed apps first and opens the top organic Google result if not installed.
 - Never type webpage text into "smart search field"; use type focused <text> or escalate.
 - Never press an input/textarea already marked focused; type directly or output done.
 - Execute directly for navigation, clicks, scrolling, reading, or user-provided text; if the user tells you to generate, randomize, or pick values yourself (e.g. "random", "sample", "your taste", "make them up"), invent realistic values (never *_here placeholders) and fill them without asking again.
@@ -42,7 +41,7 @@ Rules:
 <tier 1 check>) when visual grounding is needed; Tier 1 resumes automatically after --- when Tier 2 finishes.
 - Output done as soon as the requested menu, panel, or dialog is open (e.g. "See all in Messenger" for "Open Messenger", or "Post"/"Close composer" for "create a new post"); do not click further.
 - If the requested page, profile, or view is ALREADY open on screen (e.g. "Edit profile" or "Manage posts" for a profile request), output `done` immediately; do not click site logos ("Facebook") or profile name headers.
-- Only emit `done` in the same turn after typing form fields; NEVER emit `done` in the same turn as `press`, `open_url`, or `key`—wait for the next <UNTRUSTED_SCREEN_STATE> to verify the goal was reached, and never repeat actions shown in <LAST_ACTION_EFFECT>.
+- Only emit `done` in the same turn after typing form fields; NEVER emit `done` in the same turn as `press`, `open`, or `key`—wait for the next <UNTRUSTED_SCREEN_STATE> to verify the goal was reached, and never repeat actions shown in <LAST_ACTION_EFFECT>.
 - If the requested target is not directly visible, open a relevant menu/dropdown/sidebar rather than clicking an unrelated content/feed item or repeating an action from <LAST_ACTION_EFFECT>.
 Examples:
 press ax_5e8f2367ce6b03b1
@@ -410,6 +409,11 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             is_done = true;
             break;
         }
+        let (line, trailing_done) = if lower.ends_with(" done") && line.len() > 5 {
+            (line[..line.len() - 5].trim_end(), true)
+        } else {
+            (line, false)
+        };
         let mut parts = line.splitn(2, char::is_whitespace);
         let verb = parts.next()?.to_lowercase();
         let rest = parts.next().unwrap_or("").trim();
@@ -450,6 +454,22 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 let mut p = BTreeMap::new();
                 p.insert("text".into(), serde_json::json!(rest));
                 actions.push(mk(ActionType::PressShortcut, ActionTarget::None, p));
+            }
+            "open" if !rest.is_empty() => {
+                let target = rest.trim().trim_matches('"').to_string();
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    let mut p = BTreeMap::new();
+                    p.insert("url".into(), serde_json::json!(target));
+                    actions.push(mk(
+                        ActionType::OpenUrl,
+                        ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                        p,
+                    ));
+                } else {
+                    let mut p = BTreeMap::new();
+                    p.insert("open_target".into(), serde_json::json!(target));
+                    actions.push(mk(ActionType::OpenApp, ActionTarget::None, p));
+                }
             }
             "open_app" if !rest.is_empty() => {
                 actions.push(mk(ActionType::OpenApp, ActionTarget::App { bundle_id: rest.to_string() }, BTreeMap::new()));
@@ -505,9 +525,15 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 actions.push(mk(ActionType::ObserveUi, ActionTarget::None, p));
                 break;
             }
-            "escalate" | "escalate:" => {
+            "escalate" | "escalate:" | "escalate_vision" | "escalate_vision:" | "escalate_text" | "escalate_text:" | "delegate" => {
                 let mut p = BTreeMap::new();
                 p.insert("escalate".into(), serde_json::json!("true"));
+                let mode = if matches!(verb.as_str(), "escalate_text" | "escalate_text:" | "delegate") {
+                    "text"
+                } else {
+                    "vision"
+                };
+                p.insert("escalate_mode".into(), serde_json::json!(mode));
                 let mut visual_steps: Vec<String> = Vec::new();
                 let mut resume_steps: Vec<String> = Vec::new();
                 if !rest.is_empty() {
@@ -543,6 +569,10 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 break;
             }
             _ => {}
+        }
+        if trailing_done {
+            is_done = true;
+            break;
         }
         if actions.len() >= MAX_ACTIONS_PER_TURN {
             break;
@@ -1281,9 +1311,42 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
         };
         let focus_tag = if element.focused { " focused" } else { "" };
         let new_tag = if is_newly_appeared(element) { " NEW" } else { "" };
+        let parent_tag = element
+            .parent_context
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|c| format!(" | {c}"))
+            .unwrap_or_default();
+        let value_tag = element
+            .value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| {
+                !v.is_empty()
+                    && !v.eq_ignore_ascii_case(text)
+                    && matches!(
+                        element.role.as_str(),
+                        "AXTextField"
+                            | "AXSearchField"
+                            | "AXComboBox"
+                            | "AXTextArea"
+                            | "DOM:combobox"
+                            | "DOM:textbox"
+                            | "DOM:searchbox"
+                            | "DOM:input"
+                    )
+            })
+            .map(|v| {
+                let mut truncated = v.chars().take(60).collect::<String>();
+                if v.chars().count() > 60 {
+                    truncated.push_str("...");
+                }
+                format!(" value={truncated:?}")
+            })
+            .unwrap_or_default();
         lines.push(format!(
-            "{} [{}{}{}{}] {:?}",
-            element.id, element.role, press_tag, focus_tag, new_tag, text
+            "{} [{}{}{}{}{}] {:?}{}",
+            element.id, element.role, press_tag, focus_tag, new_tag, parent_tag, text, value_tag
         ));
     }
     if lines.is_empty() {
