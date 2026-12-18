@@ -8,7 +8,13 @@ ARG1="${1:-Open TextEdit and type Hello from Qwen3-8B}"
 ARG2="${2:-}"
 PROVIDER="${PROVIDER:-omlx}"
 
-export OMLX_API_KEY="${OMLX_API_KEY:-1234}"
+if [[ -n "${OMLX_API_KEY:-}" ]]; then
+  export OMLX_API_KEY
+else
+  # Let the Rust client read ~/.omlx/settings.json or make an unauthenticated request.
+  unset OMLX_API_KEY || true
+fi
+export ENABLE_THINKING="${ENABLE_THINKING:-0}"
 
 # Model configuration
 if [[ "$PROVIDER" == "omlx" ]]; then
@@ -30,7 +36,7 @@ echo "==> Model configuration:"
 echo "    Planner: $MODEL"
 echo "    Tier 2: $VLM_MODEL"
 echo "    Writer: $WRITING_MODEL"
-echo "    Thinking: OFF (configured in Rust requests)"
+echo "    Thinking: $([[ "$ENABLE_THINKING" == "1" || "$ENABLE_THINKING" == "true" ]] && echo ON || echo OFF) (ENABLE_THINKING)"
 
 TRACE_FILE="$ROOT_DIR/trace.jsonl"
 TIMING_FILE="${MAC_AGENT_TIMINGS:-$ROOT_DIR/timings.jsonl}"
@@ -146,7 +152,16 @@ fi
 rm -f "$TRACE_FILE"
 
 # 4. Run agent
-if [[ "$ARG1" == "--voice" ]]; then
+if [[ "$ARG1" == "--interactive" ]]; then
+  echo "==> Running persistent text session ($PROVIDER: $MODEL)..."
+
+  MAC_AGENT_SOCKET="$SOCK_PATH" "$RUST_BIN" \\
+    --provider "$PROVIDER" \\
+    --model "$MODEL" \\
+    --interactive \\
+    --trace "$TRACE_FILE" 2>&1 | tee -a "$OUTPUT_LOG"
+
+elif [[ "$ARG1" == "--voice" ]]; then
   echo "==> Running voice mode ($PROVIDER: $MODEL)..."
 
   MAC_AGENT_SOCKET="$SOCK_PATH" "$RUST_BIN" \
