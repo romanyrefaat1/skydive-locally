@@ -400,7 +400,7 @@ impl PhoneticLm {
                 .get(idx + 1)
                 .map(|token| {
                     token
-                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\\'')
+                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
                         .to_lowercase()
                 })
                 .unwrap_or_default();
@@ -419,7 +419,7 @@ impl PhoneticLm {
 
             if clean == "high" && idx > 0 {
                 let previous = best_tokens[idx - 1]
-                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '\\'')
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
                     .to_lowercase();
                 if previous == "write" {
                     let corrected = preserve_leading_case(raw, "hi");
