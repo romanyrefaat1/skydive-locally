@@ -432,12 +432,13 @@ impl OpenAiCompatClient {
                 "llm.planner",
                 serde_json::json!({"provider": "openai-compatible", "model": self.model}),
             );
-            let debug_input = format_llm_input(&req.system_prompt, &req.messages);
+            let system_prompt = prefix_qwen3_no_think(&self.model, &req.system_prompt);
+            let debug_input = format_llm_input(&system_prompt, &req.messages);
             log_llm_request("planner", &self.model, &debug_input);
             let mut messages = Vec::with_capacity(req.messages.len() + 1);
             messages.push(serde_json::json!({
                 "role": "system",
-                "content": req.system_prompt,
+                "content": system_prompt,
             }));
             for m in req.messages {
                 messages.push(serde_json::json!({

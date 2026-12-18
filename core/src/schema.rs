@@ -274,6 +274,10 @@ pub enum IpcRequest {
         quiet_ms: u64,
         timeout_ms: u64,
     },
+    WaitForScreenChange {
+        id: String,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +321,9 @@ pub enum NativeEvent {
         state: String,
         #[serde(default)]
         detail: Option<String>,
+    },
+    TaskSubmitted {
+        text: String,
     },
 }
 

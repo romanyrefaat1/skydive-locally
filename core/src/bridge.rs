@@ -128,6 +128,12 @@ pub trait NativeBridge: Send + Sync {
             })
         })
     }
+    fn wait_for_screen_change(&self, timeout_ms: u64) -> BoxFuture<'_, Result<bool, BridgeError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+            Ok(false)
+        })
+    }
 }
 
 pub async fn publish_agent_status<B: NativeBridge>(bridge: &B, state: &str, detail: &str) {
@@ -191,7 +197,8 @@ impl UdsNativeBridge {
                             NativeEvent::AccessibilityChanged { .. }
                             | NativeEvent::VoicePartial { .. }
                             | NativeEvent::VoiceFinal { .. }
-                            | NativeEvent::VoiceStatus { .. } => {}
+                            | NativeEvent::VoiceStatus { .. }
+                            | NativeEvent::TaskSubmitted { .. } => {}
                         }
                         if let Some(tx) = &event_tx {
                             let _ = tx.send(event).await;
@@ -504,6 +511,22 @@ impl NativeBridge for UdsNativeBridge {
                 .await?
                 .ok_or_else(|| BridgeError::Remote("Missing screen settle payload".into()))?;
             Ok(serde_json::from_value(val)?)
+        })
+    }
+
+    fn wait_for_screen_change(&self, timeout_ms: u64) -> BoxFuture<'_, Result<bool, BridgeError>> {
+        Box::pin(async move {
+            let id = self.alloc_id();
+            let timeout = Duration::from_millis(timeout_ms.saturating_add(750));
+            let val = self
+                .send_request_with_timeout(
+                    id.clone(),
+                    IpcRequest::WaitForScreenChange { id, timeout_ms },
+                    timeout,
+                )
+                .await?
+                .ok_or_else(|| BridgeError::Remote("Missing screen-change payload".into()))?;
+            Ok(val.get("changed").and_then(serde_json::Value::as_bool).unwrap_or(false))
         })
     }
 }

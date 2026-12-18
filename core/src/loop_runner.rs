@@ -23,6 +23,7 @@ pub struct TaskOutcome {
 enum PlannedTurn {
     Ready(PlanOutput, String),
     Wait(Duration),
+    Watch(String),
     Finished(String),
     Clarify(String),
 }
@@ -507,12 +508,16 @@ pub async fn run_task_loop_with_ocr_and_router<
                     crate::ui_tars::UiTarsDecision::Wait(duration) => {
                         Ok(PlannedTurn::Wait(duration))
                     }
+                    crate::ui_tars::UiTarsDecision::Watch(condition) => {
+                        Ok(PlannedTurn::Watch(condition))
+                    }
                     crate::ui_tars::UiTarsDecision::Execute(action) => Ok(PlannedTurn::Ready(
                         PlanOutput {
                             plan: PlannerPlan {
                                 done: false,
                                 summary: "UI-TARS selected one visual action".into(),
                                 actions: vec![action],
+                                watch_condition: None,
                             },
                             prompt_text: prompt,
                             raw_response: response.raw_text,
@@ -692,6 +697,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                         .collect();
                 }
 
+                if !plan_out.plan.done
+                    && plan_out.plan.actions.is_empty()
+                    && plan_out.plan.watch_condition.is_some()
+                {
+                    return Ok(PlannedTurn::Watch(
+                        plan_out.plan.watch_condition.take().unwrap_or_default(),
+                    ));
+                }
                 if !plan_out.plan.actions.is_empty() {
                     ground_visual_targets_if_needed(
                         &mut plan_out,
@@ -751,6 +764,48 @@ pub async fn run_task_loop_with_ocr_and_router<
                 if !already_settled {
                     tokio::time::sleep(duration).await;
                 }
+                continue;
+            }
+            Ok(PlannedTurn::Watch(condition)) => {
+                publish_agent_status(exec.bridge(), "watching", &format!("Waiting for: {condition}")).await;
+                println!("[Watch] Waiting for a relevant screen change: {condition}");
+                loop {
+                    tokio::select! {
+                        result = exec.bridge().wait_for_screen_change(30_000) => {
+                            match result {
+                                Ok(true) => break,
+                                Ok(false) => continue,
+                                Err(error) => {
+                                    return TaskOutcome {
+                                        completed: false,
+                                        summary: format!("Could not monitor the screen for {condition}: {error}"),
+                                        steps_taken,
+                                        replans,
+                                    };
+                                }
+                            }
+                        }
+                        reason = exec.interrupts().wait_for_think_interrupt() => {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: format!("Stopped while watching {condition}: {reason}"),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                    }
+                }
+                if let Err(error) = exec.refresh_state(true).await {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!("Screen changed, but re-observation failed: {error}"),
+                        steps_taken,
+                        replans,
+                    };
+                }
+                last_error = Some(format!(
+                    "Watch condition: {condition}. The screen changed. Re-evaluate the current screen; if the condition is not true yet, output watch with the same condition again. Do not wait for a new user instruction."
+                ));
                 continue;
             }
             Ok(PlannedTurn::Finished(summary)) => {
@@ -1434,12 +1489,20 @@ pub async fn run_task_loop_with_ocr_and_router<
                     ) {
                     let target_desc = match &action.target {
                         ActionTarget::ElementId { id } => id.clone(),
-                        _ => action
-                            .params
-                            .get("visual_target")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
+                        ActionTarget::Coordinates { x, y } => prev_snap
+                            .as_ref()
+                            .and_then(|snap| {
+                                snap.window_bounds.as_ref()
+                                    .filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
+                                    .map(|bounds| format!(
+                                        "{}:{:.3}:{:.3}",
+                                        snap.bundle_id,
+                                        (x - bounds.x) / bounds.width,
+                                        (y - bounds.y) / bounds.height
+                                    ))
+                            })
+                            .unwrap_or_else(|| format!("{x:.1}:{y:.1}")),
+                        _ => action.params.get("visual_target").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     };
                     Some(format!("{:?}:{}", action.action, target_desc))
                 } else {
