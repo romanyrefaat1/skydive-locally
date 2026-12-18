@@ -80,10 +80,13 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
     }
 
     /// Starts monitoring before a pointer action and returns the current frame-change generation.
-    public func screenChangeGeneration() async -> UInt64 {
+    public func screenChangeGeneration() async -> UInt64? {
         touchQueryTimestamp(Self.nowMs())
         await ensureStarted()
-        return currentChangeGeneration()
+        lock.lock()
+        defer { lock.unlock() }
+        guard stream != nil else { return nil }
+        return changeGeneration
     }
 
     /// Waits for a screen change that happened after the supplied generation.
