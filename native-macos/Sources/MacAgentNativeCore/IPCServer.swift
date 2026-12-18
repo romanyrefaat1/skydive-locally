@@ -277,7 +277,12 @@ public final class IPCServer {
 
         case "capture_ocr":
             let includeImage = req.include_image ?? false
-            startCapture(requestID: req.id, includeImage: includeImage, fd: fd)
+            startCapture(
+                requestID: req.id,
+                includeImage: includeImage,
+                targetPID: req.target_pid,
+                fd: fd
+            )
 
         case "cancel_capture":
             guard let requestID = req.request_id else {
@@ -309,7 +314,12 @@ public final class IPCServer {
         }
     }
 
-    private func startCapture(requestID: String, includeImage: Bool, fd: Int32) {
+    private func startCapture(
+        requestID: String,
+        includeImage: Bool,
+        targetPID: Int32?,
+        fd: Int32
+    ) {
         let timing = TimingLogger.start(
             "ipc.capture_ocr",
             details: ["request_id": requestID, "include_image": includeImage]
@@ -330,7 +340,8 @@ public final class IPCServer {
                 try Task.checkCancellation()
                 let result = try await self.visionFallback.captureFrontmostWindow(
                     requestID: requestID,
-                    includeImage: includeImage
+                    includeImage: includeImage,
+                    targetPID: targetPID
                 )
                 try Task.checkCancellation()
                 permitTiming.finish(
