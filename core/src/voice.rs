@@ -120,6 +120,35 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
 }
 
 const SPECULATIVE_SCREENSHOT_AFTER_MS: u64 = 1_200;
+const MAX_VOICE_HISTORY_TURNS: usize = 8;
+const MAX_VOICE_HISTORY_CHARS: usize = 6_000;
+
+fn push_voice_history(history: &mut std::collections::VecDeque<String>, utterance: &str) {
+    let clean = utterance.trim();
+    if clean.is_empty() { return; }
+    history.push_back(clean.chars().take(1_500).collect());
+    while history.len() > MAX_VOICE_HISTORY_TURNS {
+        history.pop_front();
+    }
+    let mut chars = 0usize;
+    while history.len() > 1 {
+        let next = history.front().map(String::len).unwrap_or(0);
+        if chars + next > MAX_VOICE_HISTORY_CHARS {
+            history.pop_front();
+        } else {
+            chars += next;
+            break;
+        }
+    }
+}
+
+fn voice_history_prompt(history: &std::collections::VecDeque<String>) -> Option<String> {
+    if history.is_empty() { return None; }
+    Some(history.iter().enumerate()
+        .map(|(i, turn)| format!("Turn {}: {}", i + 1, turn))
+        .collect::<Vec<_>>().join("\\n"))
+}
+
 const SPECULATIVE_DRAFT_SETTLE_MS: u64 = 2_500;
 
 #[derive(Debug, Clone)]
@@ -1604,6 +1633,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
     }
 
     let mut speculative = SpeculativePlanner::new();
+    let mut voice_history: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut prev_partial_norm = String::new();
     let mut early_executed: Option<String> = None;
     let speculative_llm_enabled =
@@ -1682,15 +1712,17 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                 }
                             }
                         }
-                        speculative
-                            .on_partial(
-                                &text,
-                                duration_ms,
-                                exec,
-                                Arc::clone(&planner),
-                                speculative_llm_enabled,
-                            )
-                            .await;
+                        if voice_history.is_empty() {
+                            speculative
+                                .on_partial(
+                                    &text,
+                                    duration_ms,
+                                    exec,
+                                    Arc::clone(&planner),
+                                    speculative_llm_enabled,
+                                )
+                                .await;
+                        }
                     }
                     NativeEvent::VoiceFinal { text, duration_ms } => {
                         println!("[Final {}ms] {}", duration_ms, text);
@@ -1706,13 +1738,19 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                 println!("[Voice] Clarification cancelled.");
                                 continue;
                             }
+                            push_voice_history(&mut voice_history, &format!(
+                                "Agent asked: {} User answered: {}",
+                                pending.paused_question, text
+                            ));
+                            let mut clarification_cfg = loop_cfg.clone();
+                            clarification_cfg.session_history = voice_history_prompt(&voice_history);
                             resume_clarified_voice_task(
                                 pending,
                                 &text,
                                 exec,
                                 planner.as_ref(),
                                 router,
-                                loop_cfg.clone(),
+                                clarification_cfg,
                             )
                             .await;
                             continue;
@@ -1757,12 +1795,14 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                         let mut next_cmd: Option<(String, Option<PlanOutput>, Option<VisionCapture>)> = Some((text, hit, prewarmed_ocr));
                         let interrupts = exec.interrupts().clone();
                         while let Some((cmd, cmd_hit, cmd_ocr)) = next_cmd.take() {
+                            let mut task_cfg = loop_cfg.clone();
+                            task_cfg.session_history = voice_history_prompt(&voice_history);
                             let fut = execute_instruction(
                                 &cmd,
                                 exec,
                                 planner.as_ref(),
                                 router,
-                                loop_cfg.clone(),
+                                task_cfg,
                                 cmd_hit,
                                 cmd_ocr,
                             );
@@ -1795,6 +1835,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                                 } else if is_valid_barge_in_command(&barge_text, duration_ms) {
                                                     let cleaned = crate::router::normalize_asr_command(&barge_text);
                                                     println!("[Voice] Barge-in command: {cleaned:?}");
+                                                    push_voice_history(&mut voice_history, &cmd);
                                                     interrupts.trigger_cancel_think();
                                                     next_cmd = Some((cleaned, None, None));
                                                 } else {
@@ -1810,6 +1851,9 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                         }
                                     }
                                 }
+                            }
+                            if next_cmd.is_none() {
+                                push_voice_history(&mut voice_history, &cmd);
                             }
                         }
                     }
