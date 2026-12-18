@@ -10,7 +10,9 @@ final class AgentMonitorModel: ObservableObject {
     @Published var answer = ""
     @Published var logLines: [String] = []
     @Published var input = ""
+    @Published var taskInput = ""
     var submitInput: ((String?) -> Void)?
+    var submitTask: ((String) -> Void)?
 
     func updateStatus(_ rawStatus: String) {
         let parts = rawStatus.split(separator: "|", maxSplits: 1).map(String.init)
@@ -57,6 +59,15 @@ final class AgentMonitorModel: ObservableObject {
         input = ""
     }
 
+    func sendTask() {
+        let value = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, state != "working", state != "question" else { return }
+        submitTask?(value)
+        taskInput = ""
+        state = "working"
+        activity = "Starting your task"
+    }
+
     func cancelQuestion() {
         submitInput?(nil)
         submitInput = nil
@@ -73,7 +84,8 @@ private struct AgentMonitorView: View {
     private var stateColor: Color {
         switch model.state {
         case "question": .orange
-        case "reply": .green
+        case "reply", "ready": .green
+        case "watching": .orange
         case "error": .red
         default: .blue
         }
@@ -150,10 +162,30 @@ private struct AgentMonitorView: View {
                 }
             }
 
+            VStack(alignment: .leading, spacing: 7) {
+                Text("NEW TASK")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField("Tell Skydive what to do next...", text: $model.taskInput, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(model.sendTask)
+                        .disabled(model.state == "working" || model.state == "question")
+                    Button("Send", action: model.sendTask)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(
+                            model.taskInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || model.state == "working"
+                                || model.state == "question"
+                        )
+                }
+            }
+
             Spacer(minLength: 0)
         }
         .padding(16)
-        .frame(width: 360, height: model.question == nil ? 300 : 410)
+        .frame(width: 360, height: model.question == nil ? 380 : 470)
     }
 }
 
@@ -164,6 +196,9 @@ final class AgentMonitorController {
     private var logOffset: UInt64 = 0
     private var partialLine = ""
     private var logTimer: Timer?
+    var onSubmitTask: ((String) -> Void)? {
+        didSet { model.submitTask = onSubmitTask }
+    }
 
     init(logPath: String) {
         logURL = URL(fileURLWithPath: logPath)

@@ -28,6 +28,13 @@ let server = IPCServer(
     }
 )
 
+monitor.onSubmitTask = { [weak server] text in
+    server?.broadcastEvent([
+        "kind": "task_submitted",
+        "text": text,
+    ])
+}
+
 observer.onSnapshotChanged = { snap in
     guard let data = try? JSONEncoder().encode(snap),
           let obj = try? JSONSerialization.jsonObject(with: data) else { return }

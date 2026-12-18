@@ -1,4 +1,4 @@
-use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge, PermissionStatus, UdsNativeBridge};
+use agent_core::bridge::{publish_agent_status, BoxFuture, BridgeError, NativeBridge, PermissionStatus, UdsNativeBridge};
 use agent_core::executor::AgentExecutor;
 use agent_core::interrupt::InterruptController;
 use agent_core::llm::{LlmClient, OllamaClient, OpenAiCompatClient};
@@ -8,7 +8,7 @@ use agent_core::policy::{PolicyConfig, PolicyEngine};
 use agent_core::router::{AnyEmbedder, Embedder, OllamaEmbedder, OpenAiEmbedder, SemanticRouter};
 use agent_core::schema::{
     Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, Precondition, Rect,
-    UiElement, UiSnapshot,
+    NativeEvent, UiElement, UiSnapshot,
 };
 use agent_core::trace::TimingSpan;
 use agent_core::voice::{execute_instruction, execute_text_instruction, run_voice_loop};
@@ -147,6 +147,7 @@ async fn main() {
     let use_mock = args.iter().any(|a| a == "--mock");
     let use_voice = args.iter().any(|a| a == "--voice");
     let use_interactive_text = args.iter().any(|a| a == "--interactive");
+    let use_activity = args.iter().any(|a| a == "--activity");
     let voice_file = arg_value(&args, "--voice-file");
     let task = arg_value(&args, "--task");
     let provider = arg_value(&args, "--provider").unwrap_or_else(|| "omlx".to_string());
@@ -260,8 +261,9 @@ async fn main() {
         return;
     }
 
-    if task.is_some() || use_interactive_text {
-        let keep_session_open = use_interactive_text || io::stdin().is_terminal();
+    if task.is_some() || use_interactive_text || use_activity {
+        let keep_session_open = use_interactive_text || use_activity || io::stdin().is_terminal();
+        let session_event_rx = if use_activity { Some(event_rx) } else { None };
         if provider == "omlx" {
             let planner = Planner::new(OpenAiCompatClient::new(&omlx_base, &model));
             run_text_session(
@@ -271,6 +273,8 @@ async fn main() {
                 loop_cfg,
                 task,
                 keep_session_open,
+                session_event_rx,
+                use_activity,
             )
             .await;
         } else {
@@ -407,6 +411,8 @@ async fn run_text_session<B, C, E>(
     loop_cfg: LoopConfig,
     first_instruction: Option<String>,
     keep_open: bool,
+    mut event_rx: Option<tokio::sync::mpsc::Receiver<NativeEvent>>,
+    activity_mode: bool,
 ) where
     B: NativeBridge,
     C: LlmClient,
@@ -417,10 +423,28 @@ async fn run_text_session<B, C, E>(
 
     let mut history: VecDeque<String> = VecDeque::new();
     let mut next_instruction = first_instruction;
+    if activity_mode {
+        publish_agent_status(exec.bridge(), "ready", "Ready for a task").await;
+    }
 
     loop {
         let instruction = match next_instruction.take() {
             Some(instruction) => instruction,
+            None if activity_mode => {
+                let Some(receiver) = event_rx.as_mut() else {
+                    eprintln!("[Activity] Task event receiver is unavailable.");
+                    break;
+                };
+                loop {
+                    match receiver.recv().await {
+                        Some(NativeEvent::TaskSubmitted { text }) if !text.trim().is_empty() => {
+                            break text.trim().to_string();
+                        }
+                        Some(_) => continue,
+                        None => break String::new(),
+                    }
+                }
+            }
             None if keep_open => {
                 print!("\nYou> ");
                 let _ = io::stdout().flush();
@@ -447,6 +471,9 @@ async fn run_text_session<B, C, E>(
             }
             None => break,
         };
+        if instruction.trim().is_empty() {
+            break;
+        }
 
         let contextual_instruction = if history.is_empty() {
             instruction.clone()
@@ -481,6 +508,10 @@ async fn run_text_session<B, C, E>(
             loop_cfg.clone(),
         )
         .await;
+
+        if activity_mode {
+            publish_agent_status(exec.bridge(), "ready", "Ready for another task").await;
+        }
 
         history.push_back(instruction);
         while history.len() > MAX_HISTORY_TURNS {

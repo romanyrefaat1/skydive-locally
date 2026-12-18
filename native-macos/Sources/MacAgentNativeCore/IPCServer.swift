@@ -264,6 +264,13 @@ public final class IPCServer {
             voiceListener?.stopListening()
             sendResponse(fd: fd, id: req.id, ok: true, payload: ["listening": false], error: nil)
 
+        case "wait_for_screen_change":
+            let timeoutMs = req.timeout_ms ?? 30_000
+            Task {
+                let changed = await self.screenDiffMonitor.waitForChange(timeoutMs: timeoutMs)
+                self.sendResponse(fd: fd, id: req.id, ok: true, payload: ["changed": changed], error: nil)
+            }
+
         case "wait_for_screen_settle":
             let quietMs = req.quiet_ms ?? 220
             let timeoutMs = req.timeout_ms ?? 1200
