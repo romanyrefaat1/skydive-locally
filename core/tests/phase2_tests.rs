@@ -101,6 +101,7 @@ impl NativeBridge for MockBridge {
                     enabled: true,
                     focused: false,
                     actions: vec!["AXPress".into()],
+                    parent_context: None,
                 }];
                 return Ok(Some("https://example.com".into()));
             }
@@ -145,7 +146,7 @@ fn prompt_separates_instruction_from_untrusted_screen_state() {
         window_bounds: None,
         elements: vec![],
         from_notification: true,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
     };
     let prompt =
         Planner::<MockLlm>::build_user_prompt("Open TextEdit", StatePayload::Full(&snap), None)
@@ -176,9 +177,10 @@ fn trace_redacts_secure_fields_and_credentials() {
             enabled: true,
             focused: true,
             actions: vec![],
+            parent_context: None,
         }],
         from_notification: true,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
     };
     let redacted = redact_snapshot(&snap);
     assert_eq!(redacted.elements[0].value.as_deref(), Some("[REDACTED]"));
@@ -229,9 +231,10 @@ async fn task_loop_executes_verifies_and_completes() {
             enabled: true,
             focused: true,
             actions: vec!["AXConfirm".into()],
+            parent_context: None,
         }],
         from_notification: true,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
     };
     let bridge = MockBridge {
         snap: Arc::new(Mutex::new(snap)),
@@ -294,6 +297,7 @@ async fn executor_normalizes_pressable_element_clicks_and_rejects_stale_ids() {
         enabled: true,
         focused: false,
         actions: vec!["AXPress".into()],
+        parent_context: None,
     };
     let snapshot = UiSnapshot {
         timestamp_ms: 1,
@@ -304,7 +308,7 @@ async fn executor_normalizes_pressable_element_clicks_and_rejects_stale_ids() {
         window_bounds: None,
         elements: vec![pressable],
         from_notification: false,
-        visible_windows: vec![],
+        visible_windows: vec![], page_ready_state: None,
     };
     let executed = Arc::new(Mutex::new(Vec::new()));
     let bridge = MockBridge {
@@ -364,7 +368,7 @@ async fn task_loop_navigates_then_reobserves_before_interacting() {
         window_bounds: None,
         elements: vec![],
         from_notification: true,
-            visible_windows: vec![],
+            visible_windows: vec![], page_ready_state: None,
     };
     let bridge = MockBridge {
         snap: Arc::new(Mutex::new(snap)),
@@ -476,7 +480,7 @@ async fn semantic_router_routes_without_hardcoded_open_prefix() {
             window_bounds: None,
             elements: vec![],
             from_notification: true,
-            visible_windows: vec![],
+            visible_windows: vec![], page_ready_state: None,
         })),
         executed: Arc::new(Mutex::new(Vec::new())),
     };

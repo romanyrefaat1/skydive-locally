@@ -77,11 +77,15 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     let mut consecutive_waits = 0usize;
     const MAX_CONSECUTIVE_WAITS: usize = 3;
     let mut executed_actions: Vec<Action> = Vec::new();
+    let mut last_browser_url: Option<String> = None;
+    let mut pending_resume_goal: Option<String> = None;
     let initial_bundle_id = exec
         .cache()
         .current()
         .map(|s| s.bundle_id.clone())
         .unwrap_or_default();
+    let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
+    let vlm_client = VlmClient::discover_omlx(&base_url).await;
 
     for turn in 0..cfg.max_turns {
         if let Err(reason) = exec.interrupts().check() {
@@ -113,9 +117,6 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         }
         let ax_observation_ms = obs_start.elapsed().as_millis() as u64;
 
-        let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
-        let vlm_client = VlmClient::discover_omlx(&base_url).await;
-
         let mut ocr_capture = {
             if turn == 0 {
                 prewarmed_ocr.take()
@@ -124,12 +125,100 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             }
         };
 
-        let defer_visual_until_navigation =
-            !cfg.force_visual && steps_taken == 0 && navigation_precedes_interaction(instruction);
+        // Wait for browser page load and SPA AX tree to settle on any URL change before planning.
+        if let Some(snap) = exec.cache().current() {
+            if snap.bundle_id == "com.apple.Safari" {
+                if snap.page_ready_state.as_deref() == Some("loading") {
+                    for _ in 0..16 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let _ = exec.refresh_state(true).await;
+                        let still_loading = exec
+                            .cache()
+                            .current()
+                            .map(|s| s.page_ready_state.as_deref() == Some("loading"))
+                            .unwrap_or(false);
+                        if !still_loading {
+                            break;
+                        }
+                    }
+                }
+                let browser_url_of = |s: &crate::schema::UiSnapshot| -> Option<String> {
+                    s.elements
+                        .iter()
+                        .find(|e| {
+                            let label = e
+                                .title
+                                .as_deref()
+                                .or(e.label.as_deref())
+                                .unwrap_or("")
+                                .trim();
+                            label.eq_ignore_ascii_case("smart search field")
+                                || e.identifier.as_deref() == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
+                        })
+                        .and_then(|e| e.value.as_deref())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.to_string())
+                };
+                let current_url = exec.cache().current().and_then(browser_url_of);
+                let url_changed = last_browser_url.is_some()
+                    && current_url.is_some()
+                    && current_url != last_browser_url;
+                if url_changed {
+                    let ax_sig = |s: &crate::schema::UiSnapshot| -> String {
+                        s.elements
+                            .iter()
+                            .map(|e| {
+                                let label = e
+                                    .title
+                                    .as_deref()
+                                    .or(e.label.as_deref())
+                                    .unwrap_or("");
+                                format!("{}|{}|{}", e.role, label, e.value.as_deref().unwrap_or(""))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let initial_sig = exec.cache().current().map(&ax_sig).unwrap_or_default();
+                    let mut prev_sig = initial_sig.clone();
+                    let mut saw_change = false;
+                    for _ in 0..8 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let _ = exec.refresh_state(true).await;
+                        let (still_loading, next_sig) = exec
+                            .cache()
+                            .current()
+                            .map(|s| (s.page_ready_state.as_deref() == Some("loading"), ax_sig(s)))
+                            .unwrap_or((false, prev_sig.clone()));
+                        if next_sig != initial_sig {
+                            saw_change = true;
+                        }
+                        if !still_loading && saw_change && next_sig == prev_sig {
+                            break;
+                        }
+                        prev_sig = next_sig;
+                    }
+                }
+                last_browser_url = exec.cache().current().and_then(browser_url_of);
+            } else {
+                last_browser_url = None;
+            }
+        }
+
+        let active_instruction = pending_resume_goal.as_deref().unwrap_or(instruction);
+        let defer_visual_until_navigation = !cfg.force_visual
+            && steps_taken == 0
+            && navigation_precedes_interaction(active_instruction)
+            && !exec.cache().current().is_some_and(|s| {
+                !has_actionable_ax_elements(s)
+                    && last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("ALREADY active") || e.contains("does not support AXPress"))
+            });
         let target_needs_visual = exec
             .cache()
             .current()
-            .map(|snap| needs_visual_vlm(instruction, snap, ocr_capture.as_ref()))
+            .map(|snap| needs_visual_vlm(active_instruction, snap, ocr_capture.as_ref()))
             .unwrap_or(false);
         let visual_needed_before_capture = should_capture_visually(
             cfg.force_visual,
@@ -174,38 +263,45 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             };
         }
 
-        if visual_needed_before_capture {
-            if vlm_client.is_none() {
+        let use_vlm_tier2 = visual_needed_before_capture
+            && vlm_client.is_some()
+            && ocr_capture
+                .as_ref()
+                .and_then(|c| c.image_base64.as_ref())
+                .is_some();
+        if visual_needed_before_capture && !use_vlm_tier2 {
+            let has_ocr_text = ocr_capture
+                .as_ref()
+                .is_some_and(|c| !c.ocr_elements.is_empty());
+            let has_ax = exec
+                .cache()
+                .current()
+                .is_some_and(has_actionable_ax_elements);
+            if vlm_client.is_none() && !has_ocr_text && !has_ax {
                 return TaskOutcome {
                     completed: false,
-                    summary: "Visual interaction requires the configured UI-TARS model.".into(),
+                    summary: "Visual interaction requires the configured UI-TARS/VLM model (or OCR elements).".into(),
                     steps_taken,
                     replans,
                 };
             }
-            let Some(capture) = ocr_capture.as_ref() else {
-                return TaskOutcome {
-                    completed: false,
-                    summary: "Visual interaction requires a fresh screenshot; capture failed."
-                        .into(),
-                    steps_taken,
-                    replans,
+            if vlm_client.is_some() && !has_ocr_text && !has_ax {
+                let msg = match ocr_capture.as_ref() {
+                    None => "Visual interaction requires a fresh screenshot; capture failed.",
+                    Some(_) => "Visual interaction requires a screenshot; no image was returned.",
                 };
-            };
-            if capture.image_base64.is_none() {
                 return TaskOutcome {
                     completed: false,
-                    summary: "Visual interaction requires a screenshot; no image was returned."
-                        .into(),
+                    summary: msg.into(),
                     steps_taken,
                     replans,
                 };
             }
         }
 
-        if instruction_requests_ui_action(instruction)
+        if instruction_requests_ui_action(active_instruction)
             && !has_grounding_observation(exec.cache().current(), ocr_capture.as_ref())
-            && !instruction_has_navigation_step(instruction)
+            && !(steps_taken == 0 && instruction_has_navigation_step(active_instruction))
         {
             return TaskOutcome {
                 completed: false,
@@ -229,11 +325,9 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         let state_payload = StatePayload::Full(&state_snapshot);
         let interrupts = exec.interrupts().clone();
 
-        let _steps_before_turn = steps_taken;
         let executed_actions_before_turn = executed_actions.len();
-        let steps_before_turn = steps_taken;
         let plan_fut = async {
-            if visual_needed_before_capture {
+            if use_vlm_tier2 {
                 let vlm = vlm_client.as_ref().ok_or_else(|| {
                     crate::llm::LlmError::Provider("UI-TARS visual model is unavailable".into())
                 })?;
@@ -246,13 +340,13 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     crate::llm::LlmError::Provider("UI-TARS screenshot image is unavailable".into())
                 })?;
                 let targets =
-                    crate::ui_tars::select_visual_targets(capture, &state_snapshot, instruction);
+                    crate::ui_tars::select_visual_targets(capture, &state_snapshot, active_instruction);
                 if targets.is_empty() {
                     return Err(crate::llm::LlmError::InvalidJson(
                         "UI-TARS found no numbered visual targets to act on".into(),
                     ));
                 }
-                let prompt = crate::ui_tars::build_action_prompt(instruction, &targets);
+                let prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
                 let response = vlm
                     .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
                     .await?;
@@ -283,15 +377,17 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             } else {
                 let (action_tx, mut action_rx) =
                     tokio::sync::mpsc::unbounded_channel::<Action>();
+                let mut stream_cache = crate::state::StateCache::new();
+                stream_cache.update(state_snapshot.clone());
                 let stream_fut = planner.plan_with_ocr_streaming(
-                    instruction,
+                    active_instruction,
                     state_payload,
+                    &stream_cache,
                     ocr_capture.as_ref(),
                     last_error.as_deref(),
                     action_tx,
                 );
-                let base_steps = steps_taken;
-                let base_replans = replans;
+                let snap_elements = state_snapshot.elements.clone();
                 let consume_fut = async {
                     let mut early_results: Vec<(Action, crate::schema::ActionResult)> = Vec::new();
                     let mut early_outcome: Option<(bool, String)> = None;
@@ -303,7 +399,7 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         if action.action == ActionType::TypeText {
                             if let Some(txt) = action.params.get("text").and_then(|v| v.as_str()) {
                                 let t_low = txt.trim().to_lowercase();
-                                let instr_low = instruction.to_lowercase();
+                                let instr_low = active_instruction.to_lowercase();
                                 let is_placeholder = matches!(
                                     t_low.as_str(),
                                     "your_username"
@@ -353,20 +449,34 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                             early_outcome = Some((true, r));
                             break;
                         }
-                        // Defer actions that need VLM visual_target grounding or OpenApp check to post-stream.
+                        // Defer ObserveUi (escalate/writing_llm), OpenApp, ungrounded MouseClick/Drag,
+                        // and unknown ElementIds to post-stream validation & handling.
                         let needs_grounding = matches!(
                             action.action,
                             ActionType::MouseClick | ActionType::MouseDrag
                         ) && matches!(action.target, ActionTarget::None);
-                        if hit_ungrounded || needs_grounding || action.action == ActionType::OpenApp {
+                        let invalid_element = matches!(
+                            &action.target,
+                            ActionTarget::ElementId { id }
+                                if !snap_elements.iter().any(|e| e.id == *id && e.enabled && (action.action != ActionType::PressElement || e.actions.iter().any(|a| a == "AXPress")))
+                        );
+                        if hit_ungrounded
+                            || needs_grounding
+                            || invalid_element
+                            || matches!(
+                                action.action,
+                                ActionType::OpenApp | ActionType::ObserveUi
+                            )
+                        {
                             hit_ungrounded = true;
                             continue;
                         }
                         exec.interrupts().resume_from_pause();
+                        let is_nav = matches!(action.action, ActionType::OpenApp | ActionType::OpenUrl);
                         let res = exec.execute(action.clone()).await;
                         let ok = res.success && res.verified;
                         early_results.push((action, res));
-                        if !ok {
+                        if !ok || is_nav {
                             break;
                         }
                     }
@@ -377,7 +487,6 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     tokio::join!(stream_fut, consume_fut);
 
                 if let Some((completed, msg)) = early_outcome {
-                    let _ = (base_steps, base_replans);
                     return Ok::<_, crate::llm::LlmError>(if completed {
                         PlannedTurn::Finished(msg)
                     } else {
@@ -387,17 +496,48 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
 
                 let mut plan_out = plan_res_inner?;
                 let already_executed = early_results.len();
+                let mut stream_failed: Option<String> = None;
                 for (act, res) in early_results {
                     steps_taken += 1;
+                    if let Some(path) = &cfg.trace_path {
+                        let entry = TraceEntry {
+                            step: steps_taken,
+                            model: planner.model_name().to_string(),
+                            user_instruction: active_instruction.to_string(),
+                            active_bundle_id: state_snapshot.bundle_id.clone(),
+                            model_prompt: plan_out.prompt_text.clone(),
+                            model_response: plan_out.raw_response.clone(),
+                            action: redact_action(&act),
+                            result: res.clone(),
+                            latency: StepLatency {
+                                ax_observation_ms,
+                                serialization_ms: plan_out.serialization_ms,
+                                inference_ms: plan_out.inference_ms,
+                                execution_ms: res.execution_ms,
+                                verification_ms: res.verification_ms,
+                            },
+                        };
+                        let _ = append_trace(path, &entry);
+                    }
                     if !res.success || !res.verified {
-                        return Err(crate::llm::LlmError::Provider(
+                        stream_failed = Some(
                             res.error
                                 .unwrap_or_else(|| "Streamed action failed verification".into()),
-                        ));
+                        );
+                        break;
                     }
                     executed_actions.push(act);
                 }
-                if already_executed > 0 {
+                if let Some(err_msg) = stream_failed {
+                    return Err(crate::llm::LlmError::Provider(err_msg));
+                }
+                let had_nav_in_early = early_results
+                    .iter()
+                    .any(|(a, _)| matches!(a.action, ActionType::OpenApp | ActionType::OpenUrl));
+                if had_nav_in_early {
+                    // Re-observe newly navigated app/page on the next turn before interacting further.
+                    plan_out.plan.actions.clear();
+                } else if already_executed > 0 {
                     plan_out.plan.actions = plan_out
                         .plan
                         .actions
@@ -466,6 +606,13 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 continue;
             }
             Ok(PlannedTurn::Finished(summary)) => {
+                if let Some(goal) = pending_resume_goal.take() {
+                    cfg.force_visual = false;
+                    last_error = Some(format!(
+                        "Effect: Tier 2 visual steps finished ({summary}); now continue with: {goal}"
+                    ));
+                    continue;
+                }
                 return TaskOutcome {
                     completed: true,
                     summary: if summary.is_empty() {
@@ -487,13 +634,18 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
             }
             Err(e) => {
                 let planner_error = format!("Planner error: {e}");
-                if visual_needed_before_capture {
-                    return TaskOutcome {
-                        completed: false,
-                        summary: format!("UI-TARS visual action failed: {e}"),
-                        steps_taken,
-                        replans,
-                    };
+                if use_vlm_tier2 {
+                    replans += 1;
+                    if last_error.as_deref() == Some(planner_error.as_str()) || replans > cfg.max_replans {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: format!("UI-TARS visual action failed: {e}"),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    last_error = Some(planner_error);
+                    continue;
                 }
                 let unsupported_som = matches!(
                     &e,
@@ -626,15 +778,54 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
         let mut batch_failed = false;
         let action_count = plan_out.plan.actions.len();
         for (idx, action) in plan_out.plan.actions.into_iter().enumerate() {
+            if action.action == ActionType::ObserveUi && action.params.contains_key("writing_llm") {
+                let write_task = action
+                    .params
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(active_instruction);
+                let context = crate::planner::format_compact_snapshot(&state_snapshot);
+                match planner.write_assist(write_task, &context).await {
+                    Ok(generated) => {
+                        last_error = Some(format!("WRITING_LLM_RESULT:\n{generated}"));
+                    }
+                    Err(err) => {
+                        replans += 1;
+                        last_error = Some(format!("writing_llm failed: {err}"));
+                        batch_failed = true;
+                    }
+                }
+                break;
+            }
             if action.action == ActionType::ObserveUi && action.params.contains_key("escalate") {
                 let reason = action
                     .params
                     .get("reason")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Tier 1 requested Tier 2");
-                println!("[Tier1 -> Tier2] Escalating: {reason}");
-                cfg.force_visual = true;
-                last_error = None;
+                    .unwrap_or("Tier 1 requested escalation");
+                let mode = action
+                    .params
+                    .get("escalate_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("vision");
+                if let Some(goal) = action.params.get("resume_goal").and_then(|v| v.as_str()) {
+                    let g = goal.trim();
+                    if !g.is_empty() {
+                        pending_resume_goal = Some(g.to_string());
+                    }
+                }
+                if mode == "text" {
+                    println!("[Tier1 -> PageRead] Refreshing DOM/AX for text decision: {reason}");
+                    let _ = exec.refresh_state(true).await;
+                    cfg.force_visual = false;
+                    last_error = Some(format!(
+                        "Page-reading escalation requested: {reason}. Inspect the refreshed DOM/AX elements and choose the matching target."
+                    ));
+                } else {
+                    println!("[Tier1 -> Tier2] Escalating to vision: {reason}");
+                    cfg.force_visual = true;
+                    last_error = None;
+                }
                 break;
             }
             if idx > 0 {
@@ -672,56 +863,114 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     replans,
                 };
             }
+            let mut action = action;
+            let mut resolved_open_target = false;
             if action.action == ActionType::OpenApp {
+                if let Some(target_raw) = action.params.get("open_target").and_then(|v| v.as_str()).map(str::to_string) {
+                    let matched_bundle = crate::router::cached_list_apps(exec.bridge())
+                        .await
+                        .ok()
+                        .and_then(|apps| crate::router::match_installed_app(&target_raw, &apps))
+                        .map(|app| app.bundle_id);
+                    if let Some(bundle_id) = matched_bundle {
+                        println!("[Open] Matched installed app '{}' -> {}", target_raw, bundle_id);
+                        action.target = ActionTarget::App { bundle_id };
+                        action.params.remove("open_target");
+                        resolved_open_target = true;
+                    } else if let Some(direct_url) = crate::router::extract_web_url(&target_raw) {
+                        println!("[Open] Matched direct URL '{}' -> {}", target_raw, direct_url);
+                        action.action = ActionType::OpenUrl;
+                        action.target = ActionTarget::App { bundle_id: "com.apple.Safari".into() };
+                        action.params.remove("open_target");
+                        action.params.insert("url".into(), serde_json::json!(direct_url));
+                        resolved_open_target = true;
+                    } else {
+                        let encoded: String = target_raw
+                            .bytes()
+                            .flat_map(|b| match b {
+                                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+                                b' ' => vec!['+'],
+                                _ => format!("%{:02X}", b).chars().collect(),
+                            })
+                            .collect();
+                        let search_url = format!("https://www.google.com/search?q={encoded}");
+                        println!("[Open] App '{}' not found -> Google lookup: {}", target_raw, search_url);
+                        let mut p = std::collections::BTreeMap::new();
+                        p.insert("url".into(), serde_json::json!(search_url));
+                        let open_search = Action {
+                            id: format!("{}_google_search", action.id),
+                            action: ActionType::OpenUrl,
+                            target: ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                            params: p,
+                            preconditions: crate::schema::Precondition::default(),
+                            expected_result: crate::schema::ExpectedResult::default(),
+                        };
+                        let search_res = exec.execute(open_search).await;
+                        if !search_res.success || !search_res.verified {
+                            replans += 1;
+                            last_error = Some(format!("Google lookup failed for '{}': {:?}", target_raw, search_res.error));
+                            batch_failed = true;
+                            break;
+                        }
+                        let mut first_result_id: Option<String> = None;
+                        for _ in 0..12 {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            let _ = exec.refresh_state(true).await;
+                            if let Some(snap) = exec.cache().current() {
+                                let ready = snap
+                                    .page_ready_state
+                                    .as_deref()
+                                    .map(|r| r == "complete" || r == "interactive")
+                                    .unwrap_or(false);
+                                let hit = snap
+                                    .elements
+                                    .iter()
+                                    .find(|e| e.role == "DOM:search_result")
+                                    .map(|e| e.id.clone());
+                                if let Some(id) = hit {
+                                    if ready || !snap.elements.is_empty() {
+                                        first_result_id = Some(id);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(id) = first_result_id {
+                            println!("[Open] Pressing first organic search result '{}'", id);
+                            resolved_open_target = true;
+                            action = Action {
+                                id: format!("{}_first_result", action.id),
+                                action: ActionType::PressElement,
+                                target: ActionTarget::ElementId { id },
+                                params: std::collections::BTreeMap::new(),
+                                preconditions: crate::schema::Precondition::default(),
+                                expected_result: crate::schema::ExpectedResult::default(),
+                            };
+                        } else {
+                            replans += 1;
+                            last_error = Some(format!("Opened Google search for '{}', waiting for organic results to load.", target_raw));
+                            batch_failed = true;
+                            break;
+                        }
+                    }
+                }
                 if let ActionTarget::App { bundle_id } = &action.target {
-                    let already_active = exec
+                    let already_active_with_window = exec
                         .cache()
                         .current()
-                        .map(|s| s.bundle_id == *bundle_id)
+                        .map(|s| {
+                            s.bundle_id == *bundle_id
+                                && (s.window_title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                                    || !s.elements.is_empty())
+                        })
                         .unwrap_or(false);
-                    if already_active {
+                    if already_active_with_window {
                         replans += 1;
                         last_error = Some(format!(
                             "App '{bundle_id}' is ALREADY active; do NOT emit open_app. Emit the next UI action on the current screen."
                         ));
                         batch_failed = true;
                         break;
-                    }
-                }
-            }
-            if matches!(action.action, ActionType::PressElement | ActionType::MouseClick) {
-                if let ActionTarget::ElementId { id } = &action.target {
-                    let already_focused_input = exec
-                        .cache()
-                        .current()
-                        .and_then(|s| s.elements.iter().find(|e| e.id == *id))
-                        .map(|e| {
-                            e.focused
-                                && matches!(
-                                    e.role.as_str(),
-                                    "AXTextArea"
-                                        | "AXTextField"
-                                        | "AXComboBox"
-                                        | "AXSearchField"
-                                        | "DOM:input"
-                                        | "DOM:textarea"
-                                        | "DOM:textbox"
-                                        | "DOM:searchbox"
-                                        | "DOM:combobox"
-                                )
-                        })
-                        .unwrap_or(false);
-                    if already_focused_input {
-                        println!("[Loop] Skipping redundant click on already-focused input '{}'", id);
-                        if action_count == 1 {
-                            return TaskOutcome {
-                                completed: true,
-                                summary: format!("Input '{id}' is already focused"),
-                                steps_taken,
-                                replans,
-                            };
-                        }
-                        continue;
                     }
                 }
             }
@@ -786,6 +1035,14 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                 };
                 break;
             } else {
+                if resolved_open_target && plan_out.plan.done && idx + 1 == action_count {
+                    return TaskOutcome {
+                        completed: true,
+                        summary: plan_out.plan.summary,
+                        steps_taken,
+                        replans,
+                    };
+                }
                 let effect = res
                     .observed_value
                     .and_then(|v| v.find("Effect: ").map(|idx| v[idx..].to_string()));
@@ -891,14 +1148,35 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         | ActionType::PressShortcut
                 );
                 let hist_entry = match &action.target {
-                    ActionTarget::ElementId { id } => match target_label.as_deref() {
-                        Some(lbl) => format!("{:?}@{}({lbl:?})", action.action, id),
-                        None => format!("{:?}@{}", action.action, id),
-                    },
+                    ActionTarget::ElementId { id } => {
+                        let typed = action.params.get("text").and_then(|v| v.as_str());
+                        match (target_label.as_deref(), typed) {
+                            (Some(lbl), Some(t))
+                                if matches!(
+                                    action.action,
+                                    ActionType::TypeText
+                                ) =>
+                            {
+                                format!("{:?}@{}({lbl:?}, text={t:?})", action.action, id)
+                            }
+                            (Some(lbl), _) => format!("{:?}@{}({lbl:?})", action.action, id),
+                            (None, Some(t))
+                                if matches!(
+                                    action.action,
+                                    ActionType::TypeText
+                                ) =>
+                            {
+                                format!("{:?}@{}(text={t:?})", action.action, id)
+                            }
+                            _ => format!("{:?}@{}", action.action, id),
+                        }
+                    }
                     _ => format!("{:?}", action.action),
                 };
+                let executed_action_type = action.action;
                 executed_action_history.push(hist_entry);
                 executed_actions.push(action);
+                let action_type_for_nav_check = executed_action_type;
                 let recent_hist: Vec<String> = executed_action_history
                     .iter()
                     .rev()
@@ -908,13 +1186,15 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                     .into_iter()
                     .rev()
                     .collect();
-                last_error = Some(match effect {
+                let last_effect_msg = match effect {
                     Some(e) if e.starts_with("Effect: ") => format!("{} | History: [{}] (do not repeat)", e, recent_hist.join(", ")),
                     Some(e) => format!("Effect: {} | History: [{}] (do not repeat)", e, recent_hist.join(", ")),
                     None => format!("Effect: executed | History: [{}] (do not repeat)", recent_hist.join(", ")),
-                });
-                if should_settle {
-                    let _ = exec.bridge().wait_for_screen_settle(220, 1200).await;
+                };
+                last_error = Some(last_effect_msg);
+                let _ = should_settle;
+                if matches!(action_type_for_nav_check, ActionType::OpenApp | ActionType::OpenUrl) {
+                    break;
                 }
             }
         }
@@ -1076,7 +1356,8 @@ fn instruction_requests_ui_action(instruction: &str) -> bool {
     const ACTION_WORDS: &[&str] = &[
         "click", "press", "tap", "open", "launch", "switch", "focus", "go", "navigate", "type",
         "write", "fill", "enter", "select", "scroll", "drag", "create", "compose", "delete",
-        "send",
+        "send", "log", "login", "sign", "signin", "authenticate", "submit", "search", "find",
+        "upload", "download", "enable", "disable", "turn", "close",
     ];
     instruction
         .split(|c: char| !c.is_alphanumeric())
@@ -1170,6 +1451,7 @@ mod tests {
             elements: vec![],
             from_notification: false,
             visible_windows: vec![],
+            page_ready_state: None,
         };
         assert!(!has_grounding_observation(Some(&snapshot), None));
 

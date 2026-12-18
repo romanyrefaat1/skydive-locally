@@ -121,6 +121,14 @@ impl StreamingActionExtractor {
 
         let trimmed_start = self.buf.trim_start();
         if !self.in_actions_array && !trimmed_start.starts_with('{') && !trimmed_start.starts_with("```") {
+            let trimmed_lower = trimmed_start.to_lowercase();
+            // Do not stream-execute multi-line escalate/writing_llm blocks line-by-line; wait for completion.
+            if trimmed_lower.starts_with("escalate")
+                || trimmed_lower.starts_with("writing_llm")
+                || trimmed_lower.starts_with("delegate")
+            {
+                return out;
+            }
             while let Some(nl_rel) = self.buf[self.scan_pos..].find('\n') {
                 let abs_nl = self.scan_pos + nl_rel;
                 let line = self.buf[self.scan_pos..abs_nl].trim();
@@ -128,7 +136,15 @@ impl StreamingActionExtractor {
                 if line.is_empty() {
                     continue;
                 }
-                if line.eq_ignore_ascii_case("done") || line.to_lowercase().starts_with("done ") {
+                let line_lower = line.to_lowercase();
+                if line_lower.starts_with("escalate")
+                    || line_lower.starts_with("writing_llm")
+                    || line_lower.starts_with("delegate")
+                {
+                    self.finished_array = true;
+                    break;
+                }
+                if line.eq_ignore_ascii_case("done") || line_lower.starts_with("done ") {
                     self.finished_array = true;
                     break;
                 }
@@ -356,10 +372,15 @@ pub struct OpenAiCompatClient {
 
 impl OpenAiCompatClient {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
-            http: reqwest::Client::new(),
+            http,
         }
     }
 }
@@ -408,27 +429,34 @@ impl OpenAiCompatClient {
                 }));
             }
 
-            let user_lower = messages
+            let user_raw = messages
                 .iter()
                 .rev()
                 .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
                 .and_then(|m| m.get("content").and_then(|c| c.as_str()))
-                .unwrap_or("")
-                .to_lowercase();
+                .unwrap_or("");
+            let instr_slice = if let (Some(s), Some(e)) = (
+                user_raw.find("<USER_INSTRUCTION>"),
+                user_raw.find("</USER_INSTRUCTION>"),
+            ) {
+                &user_raw[s..e]
+            } else {
+                user_raw
+            };
+            let instr_lower = instr_slice.to_lowercase();
             let is_write_task = [
-                "write ", "type ", "draft ", "compose ", "reply ", "essay", "story", "email",
-                "message", "note", "post ", "text ",
+                "write ", "type ", "draft ", "compose ", "reply", "essay", "story", "email",
+                "message", "note", "post ", "text ", "fill ",
             ]
             .iter()
-            .any(|kw| user_lower.contains(kw));
-            let max_tokens = if is_write_task { 512 } else { 120 };
+            .any(|kw| instr_lower.contains(kw));
+            let max_tokens = if is_write_task { 512 } else { 160 };
 
             let body = serde_json::json!({
                 "model": self.model,
                 "messages": messages,
                 "temperature": req.temperature,
                 "max_tokens": max_tokens,
-                "repetition_penalty": 1.15,
                 "stream": true,
                 "chat_template_kwargs": { "enable_thinking": false }
             });
@@ -730,16 +758,20 @@ impl VlmClient {
         let model = std::env::var("VLM_MODEL")
             .ok()
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_VLM_MODEL.to_string());
+            .filter(|value| !value.is_empty())?;
         let base_url = std::env::var("OMLX_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8000".into())
             .trim_end_matches('/')
             .to_string();
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Some(Self {
             base_url,
             model,
-            http: reqwest::Client::new(),
+            http,
         })
     }
 
@@ -1327,7 +1359,8 @@ impl CommandSplitter {
             "open", "launch", "go", "visit", "click", "press", "tap", "create",
             "type", "write", "enter", "scroll", "select", "search", "close",
             "minimize", "maximize", "draw", "drag", "fill", "complete", "submit",
-            "sign", "summarize", "rewrite", "edit", "delete", "remove", "clear",
+            "sign", "log", "login", "authenticate", "summarize", "rewrite", "edit",
+            "delete", "remove", "clear", "reply", "check", "find",
         ];
         let all_clauses_start_with_verb = parts.iter().all(|part| {
             part.split_whitespace()
@@ -1415,6 +1448,26 @@ impl CommandSplitter {
                 .next()
                 .unwrap_or("")
                 .to_lowercase();
+            if first == "delegate" {
+                let goal = s["delegate".len()..].trim();
+                if !goal.is_empty() {
+                    steps.push(CommandStep {
+                        instruction: goal.to_string(),
+                        strategy: CommandStepStrategy::Planner,
+                    });
+                }
+                break;
+            }
+            if first == "visual" {
+                let goal = s["visual".len()..].trim();
+                if !goal.is_empty() {
+                    steps.push(CommandStep {
+                        instruction: goal.to_string(),
+                        strategy: CommandStepStrategy::Visual,
+                    });
+                }
+                break;
+            }
             let strategy = if matches!(
                 first.as_str(),
                 "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize"
@@ -1456,7 +1509,7 @@ impl CommandSplitter {
             "messages": [
                 {
                     "role": "system",
-                    "content": "Split a multi-step macOS command into 2 to 5 short atomic steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nKeep exact text to type verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE"
+                    "content": "Split a multi-step macOS command into short steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms only for simple deterministic steps:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nIf the remaining task requires reading page content, searching inside a site, filtering, or choosing between items, do NOT guess clicks/URLs—output it verbatim as the final line:\ndelegate <remaining goal verbatim>\nIf the remaining task requires visual inspection (canvas, drawing, drag, thumbnails, icon-only controls), output it verbatim as the final line:\nvisual <remaining goal verbatim>\nKeep exact text and constraints verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE\n\nExample:\nUser: open amazon and buy the cheapest wireless mouse with 4+ stars\nOutput:\nopen amazon\ndelegate find and buy the cheapest wireless mouse with 4+ stars"
                 },
                 {
                     "role": "user",

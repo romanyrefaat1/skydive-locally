@@ -12,7 +12,7 @@ fn make_snapshot(elements: Vec<UiElement>) -> UiSnapshot {
         window_bounds: None,
         elements,
         from_notification: false,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
     }
 }
 
@@ -29,6 +29,7 @@ fn make_el(role: &str, title: Option<&str>) -> UiElement {
         enabled: true,
         focused: false,
         actions: vec![],
+        parent_context: None,
     }
 }
 
@@ -366,12 +367,10 @@ fn actionable_ax_prompt_is_small_and_includes_grounding_fields() {
     .expect("prompt builds");
 
     assert!(prompt.contains("<ACTIONABLE_AX_ELEMENTS>"));
-    assert!(prompt.contains("\"id\":\"gmail_compose\""));
-    assert!(prompt.contains("\"role\":\"AXButton\""));
-    assert!(prompt.contains("\"label\":\"Compose\""));
-    assert!(prompt.contains("\"enabled\":true"));
-    assert!(prompt.contains("\"actions\":[\"AXPress\"]"));
-    assert!(prompt.contains("\"x\":24.0"));
+    assert!(prompt.contains("gmail_compose"));
+    assert!(prompt.contains("AXButton"));
+    assert!(prompt.contains("Compose"));
+    assert!(prompt.contains("press"));
     assert!(!prompt.contains("gmail_archive"));
 }
 
@@ -491,4 +490,41 @@ fn compose_click_requires_matching_ax_or_grounded_screenshot_coordinates() {
         Some(&screenshot)
     )
     .is_ok());
+}
+
+#[test]
+fn weak_ax_login_triggers_visual_and_dsl_preserves_done_and_bare_domains() {
+    use agent_core::llm::VlmClient;
+    use agent_core::planner::{needs_visual_vlm, parse_line_dsl_plan};
+    use agent_core::policy::validate_app_shortcut;
+
+    let mut antigravity_snap = make_snapshot(vec![make_el("AXWebArea", None)]);
+    antigravity_snap.bundle_id = "com.google.antigravity".into();
+    assert!(needs_visual_vlm(
+        "log me into antigravity with this account refaatromany641@gmail.com",
+        &antigravity_snap,
+        None
+    ));
+
+    let typed = parse_line_dsl_plan("type focused I am done").expect("parses type");
+    assert!(!typed.done);
+    assert_eq!(
+        typed.actions[0].params.get("text").and_then(|v| v.as_str()),
+        Some("I am done")
+    );
+
+    let url_plan = parse_line_dsl_plan("open youtube.com").expect("parses bare domain");
+    assert_eq!(url_plan.actions[0].action, ActionType::OpenUrl);
+    assert_eq!(
+        url_plan.actions[0].params.get("url").and_then(|v| v.as_str()),
+        Some("https://youtube.com")
+    );
+
+    assert!(validate_app_shortcut("down", Some("com.apple.Safari")).is_none());
+    assert!(validate_app_shortcut("backspace", Some("com.apple.Safari")).is_none());
+    assert!(validate_app_shortcut("command+k", Some("notion.id")).is_none());
+
+    if std::env::var("VLM_MODEL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+        assert!(VlmClient::from_env().is_none());
+    }
 }

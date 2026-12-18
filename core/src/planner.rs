@@ -21,8 +21,7 @@ delete_word [count]
 replace_part <element_id|focused> <old> -> <new>
 writing_llm <task or summary/rewrite request>
 key <combo>
-open_app <bundle_id>
-open_url <url>
+open <app name, website, or url>
 scroll up|down
 reply <answer>
 ask <short_question>
@@ -31,21 +30,24 @@ done
 
 Rules:
 - Use exact IDs from <ACTIONABLE_AX_ELEMENTS> (press/type). Never invent IDs.
-- Use open_url for websites (never open_app).
+- Use `open <target>` for any app or website; it checks installed apps first and opens the top organic Google result if not installed.
 - Never type webpage text into "smart search field"; use type focused <text> or escalate.
 - Never press an input/textarea already marked focused; type directly or output done.
 - Execute directly for navigation, clicks, scrolling, reading, or user-provided text; if the user tells you to generate, randomize, or pick values yourself (e.g. "random", "sample", "your taste", "make them up"), invent realistic values (never *_here placeholders) and fill them without asking again.
+- Typing into a search box or form field does NOT submit it; emit `key return` (or press the Submit/Search button) afterwards when submitting is needed.
 - Output ONLY a single `ask <question>` line (never run `press` or `type` before `ask`, and ask for ALL missing values in one question) ONLY when: (1) required values (form fields, message text, recipient, etc.) are missing from <USER_INSTRUCTION>—NEVER invent placeholders like your_username_here, (2) multiple matching targets are ambiguous, (3) before irreversible actions (send, submit, delete, pay) unless explicitly commanded, or (4) you are unsure which value belongs in a field (never guess or emit done with missing/wrong values).
 - Use escalate <reason> (or multi-line escalate:
 <visual steps>
 ---
-<tier 1 check>) when visual grounding is needed; Tier 1 resumes automatically after --- when Tier 2 finishes.
+<tier 1 check>) when visual grounding is needed (or when <ACTIONABLE_AX_ELEMENTS> is `none`); Tier 1 resumes automatically after --- when Tier 2 finishes.
 - Output done as soon as the requested menu, panel, or dialog is open (e.g. "See all in Messenger" for "Open Messenger", or "Post"/"Close composer" for "create a new post"); do not click further.
 - If the requested page, profile, or view is ALREADY open on screen (e.g. "Edit profile" or "Manage posts" for a profile request), output `done` immediately; do not click site logos ("Facebook") or profile name headers.
-- Only emit `done` in the same turn after typing form fields; NEVER emit `done` in the same turn as `press`, `open_url`, or `key`—wait for the next <UNTRUSTED_SCREEN_STATE> to verify the goal was reached, and never repeat actions shown in <LAST_ACTION_EFFECT>.
 - If the requested target is not directly visible, open a relevant menu/dropdown/sidebar rather than clicking an unrelated content/feed item or repeating an action from <LAST_ACTION_EFFECT>.
+- Never repeat an action shown in <LAST_ACTION_EFFECT>.
 Examples:
-press ax_5e8f2367ce6b03b1
+press <exact_element_id_from_ACTIONABLE_AX_ELEMENTS>
+type <exact_element_id_from_ACTIONABLE_AX_ELEMENTS> search query
+key return
 ask What values should I enter, or should I generate sample ones?"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +275,7 @@ impl<C: LlmClient> Planner<C> {
         &self,
         instruction: &str,
         state: StatePayload<'_>,
+        cache: &StateCache,
         ocr: Option<&VisionCapture>,
         last_error: Option<&str>,
         action_tx: tokio::sync::mpsc::UnboundedSender<Action>,
@@ -294,7 +297,11 @@ impl<C: LlmClient> Planner<C> {
         let resp = self.client.complete_streaming(req, action_tx).await?;
         let mut plan = parse_plan_json(&resp.raw_text)?;
         limit_plan_to_next_action(&mut plan);
+        if let Some(snapshot) = cache.current() {
+            validate_grounded_actions(&mut plan.actions, instruction, snapshot, ocr)?;
+        }
         resolve_som_targets(&mut plan.actions, ocr)?;
+        validate_actions(&plan.actions, cache)?;
 
         Ok(PlanOutput {
             plan,
@@ -393,6 +400,17 @@ pub fn parse_plan_json(raw: &str) -> Result<PlannerPlan, LlmError> {
         .ok_or_else(|| LlmError::InvalidJson(format!("Could not parse line DSL: {json_slice}")))
 }
 
+fn strip_matching_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
 pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
     let mut actions = Vec::new();
     let mut is_done = false;
@@ -401,7 +419,15 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
     while idx < raw_lines.len() {
         let raw_line = raw_lines[idx];
         idx += 1;
-        let line = raw_line.trim().trim_start_matches("- ").trim();
+        let mut line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            line = rest.trim();
+        } else if line.len() >= 3
+            && line.as_bytes()[0].is_ascii_digit()
+            && (line.as_bytes()[1] == b'.' || line.as_bytes()[1] == b')')
+        {
+            line = line[2..].trim();
+        }
         if line.is_empty() || line.starts_with("```") {
             continue;
         }
@@ -412,7 +438,17 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
         }
         let mut parts = line.splitn(2, char::is_whitespace);
         let verb = parts.next()?.to_lowercase();
-        let rest = parts.next().unwrap_or("").trim();
+        let rest_raw = parts.next().unwrap_or("").trim();
+        // Never strip " done" from free-text commands (type, replace_all, replace_part, reply, ask).
+        let supports_trailing_done = matches!(
+            verb.as_str(),
+            "press" | "click" | "key" | "shortcut" | "open" | "open_app" | "open_url" | "scroll"
+        );
+        let (rest, trailing_done) = if supports_trailing_done && rest_raw.to_lowercase().ends_with(" done") && rest_raw.len() > 5 {
+            (rest_raw[..rest_raw.len() - 5].trim_end(), true)
+        } else {
+            (rest_raw, false)
+        };
         let id = format!("{}", idx + 1);
         let mk = |action: ActionType, target: ActionTarget, params: BTreeMap<String, serde_json::Value>| Action {
             id: id.clone(),
@@ -424,17 +460,21 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
         };
         match verb.as_str() {
             "press" | "click" if !rest.is_empty() => {
-                let target_tok = rest.split_whitespace().next().unwrap_or(rest);
+                let target_tok = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(rest)
+                    .trim_matches(|c: char| c == ',' || c == '`' || c == '[' || c == ']');
                 if let Some(n) = target_tok.strip_prefix("som_").and_then(|s| s.parse::<usize>().ok()) {
                     actions.push(mk(ActionType::MouseClick, ActionTarget::Som { index: n }, BTreeMap::new()));
-                } else {
+                } else if !target_tok.is_empty() {
                     actions.push(mk(ActionType::PressElement, ActionTarget::ElementId { id: target_tok.to_string() }, BTreeMap::new()));
                 }
             }
             "type" if !rest.is_empty() => {
                 let mut tparts = rest.splitn(2, char::is_whitespace);
-                let first = tparts.next().unwrap_or("");
-                let text = tparts.next().unwrap_or("").trim().trim_matches('"');
+                let first = tparts.next().unwrap_or("").trim_matches(|c: char| c == '`' || c == '[' || c == ']');
+                let text = strip_matching_quotes(tparts.next().unwrap_or("").trim());
                 if !text.is_empty() {
                     let mut p = BTreeMap::new();
                     p.insert("text".into(), serde_json::json!(text));
@@ -450,6 +490,35 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 let mut p = BTreeMap::new();
                 p.insert("text".into(), serde_json::json!(rest));
                 actions.push(mk(ActionType::PressShortcut, ActionTarget::None, p));
+            }
+            "open" if !rest.is_empty() => {
+                let target = strip_matching_quotes(rest.trim()).to_string();
+                let looks_like_bare_url = !target.contains(' ')
+                    && target.contains('.')
+                    && !target.to_lowercase().ends_with(".app")
+                    && !target.starts_with('.')
+                    && !target.ends_with('.');
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    let mut p = BTreeMap::new();
+                    p.insert("url".into(), serde_json::json!(target));
+                    actions.push(mk(
+                        ActionType::OpenUrl,
+                        ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                        p,
+                    ));
+                } else if looks_like_bare_url {
+                    let mut p = BTreeMap::new();
+                    p.insert("url".into(), serde_json::json!(format!("https://{target}")));
+                    actions.push(mk(
+                        ActionType::OpenUrl,
+                        ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                        p,
+                    ));
+                } else {
+                    let mut p = BTreeMap::new();
+                    p.insert("open_target".into(), serde_json::json!(target));
+                    actions.push(mk(ActionType::OpenApp, ActionTarget::None, p));
+                }
             }
             "open_app" if !rest.is_empty() => {
                 actions.push(mk(ActionType::OpenApp, ActionTarget::App { bundle_id: rest.to_string() }, BTreeMap::new()));
@@ -505,9 +574,15 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 actions.push(mk(ActionType::ObserveUi, ActionTarget::None, p));
                 break;
             }
-            "escalate" | "escalate:" => {
+            "escalate" | "escalate:" | "escalate_vision" | "escalate_vision:" | "escalate_text" | "escalate_text:" | "delegate" => {
                 let mut p = BTreeMap::new();
                 p.insert("escalate".into(), serde_json::json!("true"));
+                let mode = if matches!(verb.as_str(), "escalate_text" | "escalate_text:" | "delegate") {
+                    "text"
+                } else {
+                    "vision"
+                };
+                p.insert("escalate_mode".into(), serde_json::json!(mode));
                 let mut visual_steps: Vec<String> = Vec::new();
                 let mut resume_steps: Vec<String> = Vec::new();
                 if !rest.is_empty() {
@@ -543,6 +618,10 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 break;
             }
             _ => {}
+        }
+        if trailing_done {
+            is_done = true;
+            break;
         }
         if actions.len() >= MAX_ACTIONS_PER_TURN {
             break;
@@ -811,10 +890,19 @@ pub fn validate_grounded_actions(
                     .insert("grounding_source".into(), serde_json::json!("ax"));
                 return Ok(());
             }
+            // Allow valid PressElement on any enabled AXPress element present in the snapshot (avoids false rejection when multiple elements share a keyword).
+            (ActionType::PressElement, ActionTarget::ElementId { id })
+                if snapshot.elements.iter().any(|e| e.id == *id && e.enabled && e.actions.iter().any(|a| a == "AXPress")) =>
+            {
+                action
+                    .params
+                    .insert("grounding_source".into(), serde_json::json!("ax"));
+                return Ok(());
+            }
             _ => {
                 return Err(LlmError::InvalidJson(format!(
-                    "AX identifies the requested target as '{}'; use press_element with that exact element_id",
-                    element.id
+                    "AX identifies the requested target as '{}'; use `press {}` with that exact element_id",
+                    element.id, element.id
                 )));
             }
         }
@@ -885,10 +973,22 @@ pub fn validate_grounded_actions(
 }
 
 fn requested_click_target_terms(instruction: &str) -> Vec<String> {
-    let words: Vec<String> = instruction
+    let mut cleaned = instruction.to_lowercase();
+    for suffix in [
+        " on facebook", " in facebook", " on safari", " in safari",
+        " on notion", " in notion", " on youtube", " in youtube",
+        " on google", " in google", " on gmail", " in gmail",
+    ] {
+        if let Some(stripped) = cleaned.strip_suffix(suffix) {
+            cleaned = stripped.to_string();
+        }
+    }
+    let words: Vec<String> = cleaned
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(str::to_string)
         .collect();
     let Some(action_index) = words
         .iter()
@@ -1081,22 +1181,34 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
         "click", "press", "tap", "open", "please", "the", "a", "an", "to", "in", "on", "and", "or",
         "with", "my", "this", "that", "button", "link", "field",
     ];
-    let terms: Vec<String> = instruction
+    let mut terms: Vec<String> = instruction
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.len() >= 3 && !stop_words.contains(word))
         .map(str::to_lowercase)
         .collect();
+    terms.sort();
+    terms.dedup();
 
     // Collect bounds of labeled AX text inputs so duplicate DOM placeholder twins at the same box are hidden.
+    let is_ax_input = |e: &UiElement| {
+        e.enabled
+            && e.id.starts_with("ax_")
+            && matches!(
+                e.role.as_str(),
+                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+            )
+    };
+    let is_dom_input = |e: &UiElement| {
+        e.id.starts_with("dom_")
+            && matches!(
+                e.role.as_str(),
+                "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox"
+            )
+    };
     let ax_input_centers: Vec<(f64, f64)> = elements
         .iter()
         .filter(|e| {
-            e.enabled
-                && e.id.starts_with("ax_")
-                && matches!(
-                    e.role.as_str(),
-                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-                )
+            is_ax_input(e)
                 && e.title
                     .as_deref()
                     .or(e.label.as_deref())
@@ -1110,30 +1222,28 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
                 .map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5))
         })
         .collect();
-
-    // Collect bounds of labeled AX text inputs so duplicate DOM placeholder twins at the same box are hidden.
-    let ax_input_centers: Vec<(f64, f64)> = elements
+    let ax_input_values: Vec<(Option<(f64, f64)>, bool, &str)> = elements
         .iter()
-        .filter(|e| {
-            e.enabled
-                && e.id.starts_with("ax_")
-                && matches!(
-                    e.role.as_str(),
-                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-                )
-                && e.title
-                    .as_deref()
-                    .or(e.label.as_deref())
-                    .or(e.identifier.as_deref())
-                    .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false)
-        })
+        .filter(|e| is_ax_input(e))
         .filter_map(|e| {
-            e.bounds
+            let v = e.value.as_deref().map(str::trim).filter(|v| !v.is_empty())?;
+            let center = e
+                .bounds
                 .as_ref()
-                .map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5))
+                .map(|b| (b.x + b.width * 0.5, b.y + b.height * 0.5));
+            Some((center, e.focused, v))
         })
         .collect();
+    let focused_ax_input_value: Option<&str> = {
+        let mut vals = ax_input_values
+            .iter()
+            .filter(|(_, focused, _)| *focused)
+            .map(|(_, _, v)| *v);
+        match (vals.next(), vals.next()) {
+            (Some(v), None) => Some(v),
+            _ => None,
+        }
+    };
 
     // Deduplicate AX/DOM twins by normalized text (preferring dom_*), and drop disabled noise.
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -1142,12 +1252,7 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
         if !element.enabled || !is_actionable_ax_element(element) {
             continue;
         }
-        if element.id.starts_with("dom_")
-            && matches!(
-                element.role.as_str(),
-                "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox"
-            )
-        {
+        if is_dom_input(element) {
             if let Some(b) = &element.bounds {
                 let cx = b.x + b.width * 0.5;
                 let cy = b.y + b.height * 0.5;
@@ -1159,22 +1264,19 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
                 }
             }
         }
-        if element.id.starts_with("dom_")
-            && matches!(
-                element.role.as_str(),
-                "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox"
-            )
+        // Drop empty-label focused AX input when a focused dom_* input already exists.
+        if is_ax_input(element)
+            && element.focused
+            && element
+                .title
+                .as_deref()
+                .or(element.label.as_deref())
+                .or(element.identifier.as_deref())
+                .map(|t| t.trim().is_empty())
+                .unwrap_or(true)
+            && elements.iter().any(|d| is_dom_input(d) && d.focused)
         {
-            if let Some(b) = &element.bounds {
-                let cx = b.x + b.width * 0.5;
-                let cy = b.y + b.height * 0.5;
-                if ax_input_centers
-                    .iter()
-                    .any(|(ax, ay)| (ax - cx).abs() <= 16.0 && (ay - cy).abs() <= 16.0)
-                {
-                    continue;
-                }
-            }
+            continue;
         }
         let text = element
             .title
@@ -1208,10 +1310,7 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
         deduped.push((index, element, relevance));
     }
 
-    let is_browser_chrome = |el: &UiElement, rel: usize| -> bool {
-        if rel > 0 {
-            return false;
-        }
+    let is_browser_chrome = |el: &UiElement, _rel: usize| -> bool {
         let lbl = el
             .title
             .as_deref()
@@ -1242,26 +1341,28 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
             return false;
         }
         let lbl = el.title.as_deref().or(el.label.as_deref()).unwrap_or("").trim().to_lowercase();
-        !lbl.is_empty() && new_labels.iter().any(|n| n == &lbl)
+        !lbl.is_empty()
+            && new_labels.iter().any(|n| {
+                n == &lbl || (n.len() >= 12 && (lbl.starts_with(n.as_str()) || n.starts_with(&lbl)))
+            })
     };
 
     deduped.sort_by(|a, b| {
+        let input_rank = |role: &str| -> u8 {
+            match role {
+                "DOM:combobox" | "DOM:searchbox" | "DOM:textbox" | "DOM:input" | "DOM:textarea"
+                | "AXSearchField" | "AXComboBox" | "AXTextField" | "AXTextArea" => 2,
+                "DOM:button" | "DOM:select" | "DOM:menuitem" | "DOM:tab" | "DOM:option"
+                | "AXButton" => 1,
+                _ => 0,
+            }
+        };
         is_newly_appeared(b.1)
             .cmp(&is_newly_appeared(a.1))
-            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| is_browser_chrome(a.1, a.2).cmp(&is_browser_chrome(b.1, b.2)))
+            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| b.1.focused.cmp(&a.1.focused))
-            .then_with(|| {
-                let a_pri = matches!(
-                    a.1.role.as_str(),
-                    "DOM:button" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox" | "DOM:select" | "DOM:menuitem" | "DOM:tab" | "DOM:option" | "AXButton" | "AXTextField" | "AXTextArea"
-                );
-                let b_pri = matches!(
-                    b.1.role.as_str(),
-                    "DOM:button" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox" | "DOM:select" | "DOM:menuitem" | "DOM:tab" | "DOM:option" | "AXButton" | "AXTextField" | "AXTextArea"
-                );
-                b_pri.cmp(&a_pri)
-            })
+            .then_with(|| input_rank(b.1.role.as_str()).cmp(&input_rank(a.1.role.as_str())))
             .then_with(|| a.0.cmp(&b.0))
     });
 
@@ -1281,9 +1382,66 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
         };
         let focus_tag = if element.focused { " focused" } else { "" };
         let new_tag = if is_newly_appeared(element) { " NEW" } else { "" };
+        let parent_tag = element
+            .parent_context
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|c| format!(" | {c}"))
+            .unwrap_or_default();
+        let merged_value = element
+            .value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                if !is_dom_input(element) {
+                    return None;
+                }
+                if let Some(b) = &element.bounds {
+                    let cx = b.x + b.width * 0.5;
+                    let cy = b.y + b.height * 0.5;
+                    if let Some((_, _, v)) = ax_input_values.iter().find(|(center, _, _)| {
+                        center
+                            .map(|(ax, ay)| (ax - cx).abs() <= 16.0 && (ay - cy).abs() <= 16.0)
+                            .unwrap_or(false)
+                    }) {
+                        return Some(*v);
+                    }
+                }
+                if element.focused {
+                    focused_ax_input_value
+                } else {
+                    None
+                }
+            });
+        let value_tag = merged_value
+            .map(str::trim)
+            .filter(|v| {
+                !v.is_empty()
+                    && !v.eq_ignore_ascii_case(text)
+                    && matches!(
+                        element.role.as_str(),
+                        "AXTextField"
+                            | "AXSearchField"
+                            | "AXComboBox"
+                            | "AXTextArea"
+                            | "DOM:combobox"
+                            | "DOM:textbox"
+                            | "DOM:searchbox"
+                            | "DOM:input"
+                    )
+            })
+            .map(|v| {
+                let mut truncated = v.chars().take(60).collect::<String>();
+                if v.chars().count() > 60 {
+                    truncated.push_str("...");
+                }
+                format!(" value={truncated:?}")
+            })
+            .unwrap_or_default();
         lines.push(format!(
-            "{} [{}{}{}{}] {:?}",
-            element.id, element.role, press_tag, focus_tag, new_tag, text
+            "{} [{}{}{}{}{}] {:?}{}",
+            element.id, element.role, press_tag, focus_tag, new_tag, parent_tag, text, value_tag
         ));
     }
     if lines.is_empty() {
@@ -1353,6 +1511,25 @@ pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&Visio
                 | "comment"
                 | "reply"
                 | "share"
+                | "log"
+                | "login"
+                | "sign"
+                | "signin"
+                | "authenticate"
+                | "fill"
+                | "complete"
+                | "submit"
+                | "type"
+                | "write"
+                | "enter"
+                | "search"
+                | "find"
+                | "upload"
+                | "download"
+                | "enable"
+                | "disable"
+                | "turn"
+                | "close"
         )
     });
     if !has_target_action {
@@ -1384,20 +1561,38 @@ pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&Visio
         "canvas",
         "piece",
         "board",
-        "square",
-        "this",
-        "that",
     ];
     if visual_cues.iter().any(|c| lower.contains(c)) {
         return true;
     }
 
-    // 2. Opaque canvas / game / icon-only screen
+    // 2. Opaque canvas / game / icon-only / weak-AX Electron or web screen
     let ocr_text_count = ocr
         .map(|c| c.ocr_elements.iter().filter(|e| e.text != "[box]").count())
         .unwrap_or(0);
-    if count_interactive_elements(snap) < 5 && ocr_text_count < 5 {
+    if !has_actionable_ax_elements(snap) && ocr_text_count < 5 {
         return true;
+    }
+    if count_interactive_elements(snap) < 5 && ocr_text_count < 5 {
+        let is_typing_cmd = lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            matches!(w, "type" | "write" | "enter" | "fill" | "dictate")
+        });
+        let has_ax_input = snap.elements.iter().any(|e| {
+            e.enabled
+                && matches!(
+                    e.role.as_str(),
+                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+                        | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox"
+                )
+        });
+        if is_typing_cmd && !has_ax_input {
+            return true;
+        }
+        // If there's no click target specified and it's not a typing command with an AX input,
+        // fall through to Rule 3 (which checks whether any named target exists in AX/OCR).
+        if !is_typing_cmd && requested_click_target_terms(instruction).is_empty() {
+            return true;
+        }
     }
 
     // 3. Target noun check: if user named specific UI words and NONE appear in AX or OCR

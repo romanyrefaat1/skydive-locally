@@ -838,6 +838,9 @@ impl<E: Embedder> SemanticRouter<E> {
             first,
             "type" | "write" | "enter" | "open" | "launch" | "visit" | "scroll"
                 | "minimize" | "maximize" | "close" | "quit" | "draw" | "drag"
+                | "search" | "find" | "fill" | "complete" | "submit" | "sign"
+                | "log" | "login" | "authenticate" | "reply" | "post" | "create"
+                | "send" | "delete" | "remove" | "clear"
         ) {
             return None;
         }
@@ -850,7 +853,10 @@ impl<E: Embedder> SemanticRouter<E> {
         if query_text.is_empty() {
             return None;
         }
-        let vecs = self.embedder.embed(&[query_text]).await.ok()?;
+        let instructed_query = format!(
+            "Instruct: Given a UI element request in any language, retrieve the matching on-screen UI control\nQuery: {query_text}"
+        );
+        let vecs = self.embedder.embed(&[instructed_query]).await.ok()?;
         let qvec = vecs.first()?;
         let (el, sim) = self.match_ax_element(instruction, qvec, elements).await?;
         if sim < 0.68 {
@@ -901,12 +907,16 @@ impl<E: Embedder> SemanticRouter<E> {
         let labels: Vec<String> = candidates
             .iter()
             .map(|e| {
-                e.title
+                let text = e
+                    .title
                     .as_deref()
                     .or(e.label.as_deref())
                     .unwrap_or("")
-                    .trim()
-                    .to_string()
+                    .trim();
+                match e.parent_context.as_deref().filter(|c| !c.is_empty()) {
+                    Some(ctx) => format!("{text} ({ctx})"),
+                    None => text.to_string(),
+                }
             })
             .collect();
 
@@ -1290,6 +1300,7 @@ fn famous_website_url(name: &str) -> Option<&'static str> {
         "gemini" => Some("https://gemini.google.com"),
         "notion" => Some("https://www.notion.so"),
         "figma" => Some("https://www.figma.com"),
+        "excalidraw" => Some("https://excalidraw.com"),
         "spotify" => Some("https://open.spotify.com"),
         "discord" => Some("https://discord.com"),
         "twitch" => Some("https://www.twitch.tv"),
@@ -1762,11 +1773,11 @@ pub async fn try_deterministic_route<B: NativeBridge>(
         }
     }
 
-    // 1. App open/launch/switch: check installed apps first, otherwise use Spotlight
+    // 1. App open/launch/switch: check installed apps first, then well-known websites, otherwise Google search
     if words.len() <= 5
         && words
             .iter()
-            .any(|w| matches!(*w, "open" | "launch" | "start" | "switch"))
+            .any(|w| matches!(*w, "open" | "launch" | "start" | "switch" | "visit" | "go"))
         && !words.iter().any(|w| {
             matches!(
                 *w,
@@ -1807,6 +1818,17 @@ pub async fn try_deterministic_route<B: NativeBridge>(
                     confidence: 0.96,
                 });
             }
+        }
+        if let Some(url) = extract_web_url(instruction) {
+            return Some(RouteMatch {
+                intent: FastIntent::OpenTarget,
+                action: simple_action(
+                    "fast_open_url",
+                    ActionType::OpenUrl,
+                    [("url", url.as_str())],
+                ),
+                confidence: 0.95,
+            });
         }
         if let Some(query) = extract_spotlight_query(instruction) {
             return Some(RouteMatch {
@@ -1945,6 +1967,25 @@ pub async fn try_deterministic_route<B: NativeBridge>(
 /// Extracts `(optional_field_hint, payload_text)` from both imperative commands
 /// ("write hello") and natural phrasing ("I want the subject of the new message to be Hi").
 pub fn extract_write_with_field(instruction: &str) -> Option<(Option<String>, String)> {
+    let trimmed = instruction.trim();
+    let lower = trimmed.to_lowercase();
+    if let Some(idx) = lower.rfind(" to be ") {
+        let head = &lower[..idx];
+        let payload = trimmed[idx + " to be ".len()..]
+            .trim()
+            .trim_end_matches(|c: char| c == '.' || c == '!')
+            .trim();
+        if !payload.is_empty() {
+            let field_hint = [
+                "subject", "title", "body", "message", "recipient", "to", "email", "name",
+                "search", "query", "password", "username", "comment", "note",
+            ]
+            .iter()
+            .find(|&&kw| head.split(|c: char| !c.is_alphanumeric()).any(|w| w == kw))
+            .map(|&s| s.to_string());
+            return Some((field_hint, payload.to_string()));
+        }
+    }
     extract_write_payload(instruction).map(|text| (None, text))
 }
 

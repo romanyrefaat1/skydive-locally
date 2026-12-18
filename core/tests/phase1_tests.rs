@@ -30,6 +30,7 @@ fn sample_element(id: &str, role: &str, value: Option<&str>, x: f64) -> UiElemen
         enabled: true,
         focused: false,
         actions: vec!["AXPress".to_string()],
+        parent_context: None,
     }
 }
 
@@ -43,7 +44,7 @@ fn sample_snapshot(bundle: &str, elements: Vec<UiElement>) -> UiSnapshot {
         window_bounds: None,
         elements,
         from_notification: true,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
     }
 }
 

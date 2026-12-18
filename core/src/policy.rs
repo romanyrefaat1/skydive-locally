@@ -243,13 +243,32 @@ pub fn validate_app_shortcut(shortcut: &str, active_bundle_id: Option<&str>) -> 
             | "command+shift+z"
             | "command+a"
             | "command+f"
+            | "command+enter"
+            | "command+return"
+            | "command+backspace"
             | "return"
             | "enter"
             | "escape"
             | "esc"
             | "tab"
+            | "shift+tab"
             | "space"
+            | "backspace"
+            | "delete"
+            | "forwarddelete"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
     ) {
+        return None;
+    }
+
+    if shortcut == "command+k" && (is_doc_editor || bundle.is_empty()) {
         return None;
     }
 

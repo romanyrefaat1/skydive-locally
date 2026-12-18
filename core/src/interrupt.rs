@@ -68,6 +68,8 @@ impl InterruptController {
     pub fn check(&self) -> Result<(), &'static str> {
         if self.is_emergency_stopped() {
             Err("Emergency stop activated by user")
+        } else if self.cancel_think.load(Ordering::SeqCst) {
+            Err("Interrupted by user")
         } else if self.is_paused() {
             Err("Paused due to physical user keyboard/mouse input")
         } else {

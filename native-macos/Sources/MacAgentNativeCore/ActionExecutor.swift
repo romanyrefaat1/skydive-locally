@@ -77,6 +77,12 @@ public final class NativeActionExecutor {
             }
             _ = sem.wait(timeout: .now() + 5.0)
             if let launchErr { throw launchErr }
+            for _ in 0..<16 {
+                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == targetBundleId {
+                    break
+                }
+                usleep(50_000)
+            }
             return targetBundleId
 
         case "open_url":
@@ -242,23 +248,29 @@ public final class NativeActionExecutor {
                let dto = observer.elementDTO(for: id), let b = dto.bounds, b.width > 1, b.height > 1 {
                 let speed = resolvedMouseSpeed(action.params?["speed"]?.numberValue)
                 try postMouseClick(x: b.x + b.width / 2.0, y: b.y + b.height / 2.0, rightButton: false, clicks: 1, speed: speed)
-                usleep(40_000)
+                usleep(80_000)
             } else if let id = action.target.id, !id.isEmpty, let el = observer.element(for: id) {
                 resolvedEl = el
                 _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                if mode == "append" {
-                    var settable: DarwinBoolean = false
-                    let isSettable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
-                    let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-                    if isSettable && bundleId.hasPrefix("com.apple.") {
-                        if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
-                            return text
-                        }
+                var settable: DarwinBoolean = false
+                let isSettable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+                let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                var currentEmpty = true
+                if isSettable {
+                    var curRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &curRef) == .success,
+                       let curStr = curRef as? String {
+                        currentEmpty = curStr.isEmpty
+                    }
+                }
+                if isSettable && bundleId.hasPrefix("com.apple.") && (mode == "replace_all" || (mode == "append" && currentEmpty)) {
+                    if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                        return text
                     }
                 }
                 if let center = elementCenter(el) {
                     try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
-                    usleep(40_000)
+                    usleep(60_000)
                 }
             } else if let focusedEl = findFocusedOrBestInputElement() {
                 resolvedEl = focusedEl
@@ -488,27 +500,60 @@ public final class NativeActionExecutor {
         guard let src = CGEventSource(stateID: .hidSystemState) else {
             throw NativeActionError.unsupportedAction("Failed to create CGEventSource")
         }
-        let utf16 = Array(text.utf16)
-        // Post in small chunks so macOS/Electron apps process every character reliably
-        var idx = 0
-        while idx < utf16.count {
-            let end = min(idx + 16, utf16.count)
-            var slice = Array(utf16[idx..<end])
-            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
-                throw NativeActionError.unsupportedAction("Failed to allocate keyboard CGEvent")
+        // Split on control characters (\n, \r, \t) so Return/Tab fire real key events.
+        var segment = ""
+        let flushSegment = { (str: String) throws in
+            if str.isEmpty { return }
+            let utf16 = Array(str.utf16)
+            var idx = 0
+            while idx < utf16.count {
+                let end = min(idx + 16, utf16.count)
+                var slice = Array(utf16[idx..<end])
+                guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+                    throw NativeActionError.unsupportedAction("Failed to allocate keyboard CGEvent")
+                }
+                down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+                up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
+                slice.withUnsafeMutableBufferPointer { buf in
+                    down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                    up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                }
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+                usleep(6_000)
+                idx = end
             }
-            down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
-            up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
-            slice.withUnsafeMutableBufferPointer { buf in
-                down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-            }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-            usleep(6_000)
-            idx = end
         }
+        var prevWasCR = false
+        for ch in text {
+            if ch == "\r" {
+                try flushSegment(segment)
+                segment.removeAll(keepingCapacity: true)
+                try postShortcut("return")
+                usleep(12_000)
+                prevWasCR = true
+            } else if ch == "\n" {
+                if prevWasCR {
+                    prevWasCR = false
+                    continue
+                }
+                try flushSegment(segment)
+                segment.removeAll(keepingCapacity: true)
+                try postShortcut("return")
+                usleep(12_000)
+            } else if ch == "\t" {
+                prevWasCR = false
+                try flushSegment(segment)
+                segment.removeAll(keepingCapacity: true)
+                try postShortcut("tab")
+                usleep(12_000)
+            } else {
+                prevWasCR = false
+                segment.append(ch)
+            }
+        }
+        try flushSegment(segment)
     }
 
     private func resolvedMouseSpeed(_ overrideSpeed: Double?) -> Double {
@@ -733,27 +778,62 @@ public final class NativeActionExecutor {
     private func keyCodeFor(_ key: String) -> CGKeyCode? {
         switch key {
         case "a": return CGKeyCode(kVK_ANSI_A)
+        case "b": return CGKeyCode(kVK_ANSI_B)
         case "c": return CGKeyCode(kVK_ANSI_C)
+        case "d": return CGKeyCode(kVK_ANSI_D)
+        case "e": return CGKeyCode(kVK_ANSI_E)
         case "f": return CGKeyCode(kVK_ANSI_F)
+        case "g": return CGKeyCode(kVK_ANSI_G)
+        case "h": return CGKeyCode(kVK_ANSI_H)
+        case "i": return CGKeyCode(kVK_ANSI_I)
+        case "j": return CGKeyCode(kVK_ANSI_J)
+        case "k": return CGKeyCode(kVK_ANSI_K)
         case "l": return CGKeyCode(kVK_ANSI_L)
+        case "m": return CGKeyCode(kVK_ANSI_M)
         case "n": return CGKeyCode(kVK_ANSI_N)
+        case "o": return CGKeyCode(kVK_ANSI_O)
+        case "p": return CGKeyCode(kVK_ANSI_P)
         case "q": return CGKeyCode(kVK_ANSI_Q)
         case "r": return CGKeyCode(kVK_ANSI_R)
         case "s": return CGKeyCode(kVK_ANSI_S)
         case "t": return CGKeyCode(kVK_ANSI_T)
+        case "u": return CGKeyCode(kVK_ANSI_U)
         case "v": return CGKeyCode(kVK_ANSI_V)
         case "w": return CGKeyCode(kVK_ANSI_W)
         case "x": return CGKeyCode(kVK_ANSI_X)
+        case "y": return CGKeyCode(kVK_ANSI_Y)
         case "z": return CGKeyCode(kVK_ANSI_Z)
+        case "0": return CGKeyCode(kVK_ANSI_0)
+        case "1": return CGKeyCode(kVK_ANSI_1)
+        case "2": return CGKeyCode(kVK_ANSI_2)
+        case "3": return CGKeyCode(kVK_ANSI_3)
+        case "4": return CGKeyCode(kVK_ANSI_4)
+        case "5": return CGKeyCode(kVK_ANSI_5)
+        case "6": return CGKeyCode(kVK_ANSI_6)
+        case "7": return CGKeyCode(kVK_ANSI_7)
+        case "8": return CGKeyCode(kVK_ANSI_8)
+        case "9": return CGKeyCode(kVK_ANSI_9)
+        case "[": return CGKeyCode(kVK_ANSI_LeftBracket)
+        case "]": return CGKeyCode(kVK_ANSI_RightBracket)
+        case "-": return CGKeyCode(kVK_ANSI_Minus)
+        case "=", "plus": return CGKeyCode(kVK_ANSI_Equal)
+        case "/": return CGKeyCode(kVK_ANSI_Slash)
+        case ".": return CGKeyCode(kVK_ANSI_Period)
+        case ",": return CGKeyCode(kVK_ANSI_Comma)
         case "tab": return CGKeyCode(kVK_Tab)
         case "space": return CGKeyCode(kVK_Space)
         case "return", "enter": return CGKeyCode(kVK_Return)
         case "esc", "escape": return CGKeyCode(kVK_Escape)
         case "backspace", "delete": return CGKeyCode(kVK_Delete)
+        case "forwarddelete": return CGKeyCode(kVK_ForwardDelete)
         case "left": return CGKeyCode(kVK_LeftArrow)
         case "right": return CGKeyCode(kVK_RightArrow)
         case "up": return CGKeyCode(kVK_UpArrow)
         case "down": return CGKeyCode(kVK_DownArrow)
+        case "pageup": return CGKeyCode(kVK_PageUp)
+        case "pagedown": return CGKeyCode(kVK_PageDown)
+        case "home": return CGKeyCode(kVK_Home)
+        case "end": return CGKeyCode(kVK_End)
         default: return nil
         }
     }

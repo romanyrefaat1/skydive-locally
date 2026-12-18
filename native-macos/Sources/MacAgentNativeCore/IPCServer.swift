@@ -8,6 +8,7 @@ public final class IPCServer {
     private let executor: NativeActionExecutor
     private let appIndex: AppIndex
     private let voiceListener: VoiceListener?
+    private let inputMonitor: InputMonitor?
     private let visionFallback = VisionFallback()
     private let screenDiffMonitor = ScreenDiffMonitor()
     private let captureGate = CaptureSerialGate()
@@ -18,14 +19,17 @@ public final class IPCServer {
     private var acceptSource: DispatchSourceRead?
     private var clientFds: [Int32] = []
     private let clientLock = NSLock()
+    private let writeLock = NSLock()
     private let queue = DispatchQueue(label: "com.macagent.ipc", qos: .userInteractive)
+    private let workQueue = DispatchQueue(label: "com.macagent.ipc.work", qos: .userInteractive, attributes: .concurrent)
 
-    public init(socketPath: String, observer: AccessibilityObserver, executor: NativeActionExecutor, appIndex: AppIndex, voiceListener: VoiceListener? = nil) {
+    public init(socketPath: String, observer: AccessibilityObserver, executor: NativeActionExecutor, appIndex: AppIndex, voiceListener: VoiceListener? = nil, inputMonitor: InputMonitor? = nil) {
         self.socketPath = socketPath
         self.observer = observer
         self.executor = executor
         self.appIndex = appIndex
         self.voiceListener = voiceListener
+        self.inputMonitor = inputMonitor
     }
 
     public func start() throws {
@@ -117,7 +121,27 @@ public final class IPCServer {
 
         let bytes = Array(line.utf8)
         for fd in fds {
-            _ = write(fd, bytes, bytes.count)
+            writeAll(fd: fd, bytes: bytes)
+        }
+    }
+
+    private func writeAll(fd: Int32, bytes: [UInt8]) {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var offset = 0
+        while offset < bytes.count {
+            let written = bytes.withUnsafeBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+            }
+            if written > 0 {
+                offset += written
+            } else if written < 0 && (errno == EINTR || errno == EAGAIN) {
+                usleep(500)
+                continue
+            } else {
+                break
+            }
         }
     }
 
@@ -139,33 +163,51 @@ public final class IPCServer {
             sendEncodableResponse(fd: fd, id: req.id, value: appIndex.list())
 
         case "list_menu_items":
-            sendEncodableResponse(fd: fd, id: req.id, value: observer.listMenuItems())
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                self.sendEncodableResponse(fd: fd, id: req.id, value: self.observer.listMenuItems())
+            }
 
         case "get_snapshot":
-            let snap = observer.getSnapshot(forceRefresh: req.force_refresh ?? false)
-            sendEncodableResponse(fd: fd, id: req.id, value: snap)
+            let forceRefresh = req.force_refresh ?? false
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                let snap = self.observer.getSnapshot(forceRefresh: forceRefresh)
+                self.sendEncodableResponse(fd: fd, id: req.id, value: snap)
+            }
 
         case "execute_native_action":
             guard let action = req.action else {
                 sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "Missing action")
                 return
             }
-            do {
-                let observed = try executor.execute(action)
-                var payload: [String: Any] = [:]
-                if let observed { payload["observed_value"] = observed }
-                sendResponse(fd: fd, id: req.id, ok: true, payload: payload, error: nil)
-            } catch {
-                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: error.localizedDescription)
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    let observed = try self.executor.execute(action)
+                    var payload: [String: Any] = [:]
+                    if let observed { payload["observed_value"] = observed }
+                    self.sendResponse(fd: fd, id: req.id, ok: true, payload: payload, error: nil)
+                } catch {
+                    self.sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: error.localizedDescription)
+                }
             }
 
         case "show_confirmation":
-            let approved = ConfirmationOverlay.prompt(
-                title: req.title ?? "Confirm Action",
-                detail: req.detail ?? "",
-                delayMs: req.delay_ms ?? 1500
-            )
-            sendResponse(fd: fd, id: req.id, ok: true, payload: ["approved": approved], error: nil)
+            let title = req.title ?? "Confirm Action"
+            let detail = req.detail ?? ""
+            let delayMs = req.delay_ms ?? 1500
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                self.inputMonitor?.setSuppressed(true)
+                let approved = ConfirmationOverlay.prompt(
+                    title: title,
+                    detail: detail,
+                    delayMs: delayMs
+                )
+                self.inputMonitor?.setSuppressed(false, graceSeconds: 0.35)
+                self.sendResponse(fd: fd, id: req.id, ok: true, payload: ["approved": approved], error: nil)
+            }
 
         case "set_agent_status":
             sendResponse(fd: fd, id: req.id, ok: true, payload: [:], error: nil)
@@ -328,6 +370,6 @@ public final class IPCServer {
               var line = String(data: data, encoding: .utf8) else { return }
         line.append("\n")
         let bytes = Array(line.utf8)
-        _ = write(fd, bytes, bytes.count)
+        writeAll(fd: fd, bytes: bytes)
     }
 }

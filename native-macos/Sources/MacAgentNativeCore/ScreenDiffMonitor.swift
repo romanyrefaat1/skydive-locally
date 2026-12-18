@@ -35,8 +35,8 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
 
     private let gridWidth = 160
     private let gridHeight = 90
-    private let pixelDeltaThreshold: Int = 10
-    private let diffFractionThreshold: Double = 0.008
+    private let pixelDeltaThreshold: Int = 12
+    private let diffFractionThreshold: Double = 0.015
     private let idleTimeoutMs: UInt64 = 30_000
 
     public override init() {
@@ -114,7 +114,7 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
             let config = SCStreamConfiguration()
             config.width = gridWidth
             config.height = gridHeight
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 4) // 4 FPS
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 8) // 8 FPS (125ms latency)
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = false
             config.queueDepth = 2

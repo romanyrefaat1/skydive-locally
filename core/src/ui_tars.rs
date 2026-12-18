@@ -190,9 +190,32 @@ pub fn parse_ui_tars_response(
     capture: &VisionCapture,
     targets: &[VisualTarget],
 ) -> Result<UiTarsDecision, String> {
-    let response = raw.trim();
-    if response.is_empty() || response.lines().count() != 1 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err("expected exactly one compact action line".into());
+    }
+    let unfenced = if trimmed.starts_with("```") {
+        trimmed
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim()
+    } else {
+        trimmed
+    };
+    let non_empty: Vec<&str> = unfenced
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect();
+    if non_empty.len() != 1 {
+        return Err("expected exactly one compact action line".into());
+    }
+    let mut response = non_empty[0];
+    if let Some(after) = response
+        .strip_prefix("Action:")
+        .or_else(|| response.strip_prefix("action:"))
+    {
+        response = after.trim();
     }
     let mut parts = response.split_whitespace();
     let name = parts
@@ -725,7 +748,7 @@ mod tests {
             window_bounds: None,
             elements: vec![],
             from_notification: false,
-            visible_windows: vec![],
+            visible_windows: vec![], page_ready_state: None,
         }
     }
 

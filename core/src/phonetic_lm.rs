@@ -394,12 +394,11 @@ impl PhoneticLm {
                 .rev()
                 .collect();
 
-            let is_known_verb_or_unigram =
-                CORE_COMMAND_VERBS.contains(&clean.as_str()) || self.unigrams.contains_key(&clean);
+            let is_known_verb = CORE_COMMAND_VERBS.contains(&clean.as_str());
 
             // 0. Snap near-phonetic ASR typos of leading command verbs (e.g. "Tybe" -> "Type")
             let pk = phonetic_key(&clean);
-            if idx <= 1 && !is_known_verb_or_unigram && clean.len() >= 3 && !pk.is_empty() {
+            if idx <= 1 && !is_known_verb && clean.len() >= 3 && !pk.is_empty() {
                 if let Some(&verb) = CORE_COMMAND_VERBS
                     .iter()
                     .find(|&&v| phonetic_key(v) == pk && levenshtein_ascii(&clean, v) <= 1)
@@ -412,9 +411,9 @@ impl PhoneticLm {
             }
 
             // 1. Check live screen-word phonetic match (e.g. "Romani" -> "Romany"),
-            // but never overwrite known command verbs/unigrams (e.g. "Type" -> "Tab")
+            // but never overwrite known command verbs (e.g. "Type" -> "Tab")
             // and require close edit distance so unrelated words don't collide.
-            if !is_known_verb_or_unigram && pk.len() >= 3 {
+            if !is_known_verb && pk.len() >= 3 {
                 if let Some(matches) = screen_by_phonetic.get(&pk) {
                     let max_dist = if clean.len() <= 4 {
                         1

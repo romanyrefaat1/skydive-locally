@@ -335,7 +335,8 @@ impl SpeculativePlanner {
 
         if should_start_plan {
             self.speculation_started = true;
-            let cache_clone = StateCache::new();
+            let mut cache_clone = StateCache::new();
+            cache_clone.update(snap.clone());
             let draft_slot = Arc::clone(&self.draft);
             let partial_owned = partial_text.to_string();
             let normalized_text = norm;
@@ -447,7 +448,65 @@ impl Default for SpeculativePlanner {
     }
 }
 
+pub async fn execute_text_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
+    instruction: &str,
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    router: Option<&SemanticRouter<E>>,
+    loop_cfg: LoopConfig,
+) {
+    execute_instruction_inner(instruction, exec, planner, router, loop_cfg, None, None, false)
+        .await;
+}
+
 pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
+    instruction: &str,
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    router: Option<&SemanticRouter<E>>,
+    loop_cfg: LoopConfig,
+    speculative_hit: Option<PlanOutput>,
+    prewarmed_ocr: Option<VisionCapture>,
+) {
+    execute_instruction_inner(
+        instruction,
+        exec,
+        planner,
+        router,
+        loop_cfg,
+        speculative_hit,
+        prewarmed_ocr,
+        true,
+    )
+    .await;
+}
+
+fn explicit_app_reference(instruction: &str, app_name: &str) -> bool {
+    let lower = instruction.to_lowercase();
+    let app_l = app_name.trim().to_lowercase();
+    if app_l.is_empty() {
+        return false;
+    }
+    for prefix in [
+        "open ", "launch ", "start ", "switch to ", "in ", "on ", "use ", "using ", "into ",
+    ] {
+        let pat = format!("{prefix}{app_l}");
+        if let Some(pos) = lower.find(&pat) {
+            let after = &lower[pos + pat.len()..];
+            let boundary_ok = after
+                .chars()
+                .next()
+                .map(|c| !c.is_alphanumeric())
+                .unwrap_or(true);
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     instruction: &str,
     exec: &mut AgentExecutor<B>,
     planner: &Planner<C>,
@@ -455,45 +514,50 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
     loop_cfg: LoopConfig,
     mut speculative_hit: Option<PlanOutput>,
     mut prewarmed_ocr: Option<VisionCapture>,
+    is_voice: bool,
 ) {
     let task_timing = TimingScope::new(
         "voice_instruction",
-        serde_json::json!({"source": "voice_or_audio"}),
+        serde_json::json!({"source": if is_voice { "voice_or_audio" } else { "text_task" }}),
     );
     let task_id = task_timing.task_id();
-    let screen_words: Vec<String> = exec
-        .cache()
-        .current()
-        .map(|s| {
-            let mut w = Vec::new();
-            if let Some(wt) = s.window_title.as_deref() {
-                w.push(wt.to_string());
-            }
-            for el in s.elements.iter().take(20) {
-                if let Some(t) = el.title.as_deref() {
-                    w.push(t.to_string());
+    let normalized_instr = if is_voice {
+        let screen_words: Vec<String> = exec
+            .cache()
+            .current()
+            .map(|s| {
+                let mut w = Vec::new();
+                if let Some(wt) = s.window_title.as_deref() {
+                    w.push(wt.to_string());
                 }
-                if let Some(l) = el.label.as_deref() {
-                    w.push(l.to_string());
+                for el in s.elements.iter().take(20) {
+                    if let Some(t) = el.title.as_deref() {
+                        w.push(t.to_string());
+                    }
+                    if let Some(l) = el.label.as_deref() {
+                        w.push(l.to_string());
+                    }
                 }
-            }
-            w
-        })
-        .unwrap_or_default();
-    let normalized_instr = {
+                w
+            })
+            .unwrap_or_default();
         let _timing = TimingSpan::start(
             Some(task_id),
             "voice.command_normalization",
             serde_json::json!({"screen_terms": screen_words.len()}),
         );
         normalize_asr_command_with_screen(instruction, &screen_words)
+    } else {
+        instruction.trim().to_string()
     };
     exec.policy_mut().reset_task();
     let mut instruction_owned = normalized_instr.clone();
     let instruction = instruction_owned.as_str();
     // 1. Run zero-snapshot deterministic fast-path first (handles any OpenApp, OpenUrl,
     //    Shortcut, or Scroll in <5ms without forcing an AX tree refresh).
-    let use_fastpath = std::env::var("ENABLE_FASTPATH").is_ok_and(|v| v == "1");
+    let use_fastpath = std::env::var("ENABLE_FASTPATH")
+        .map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true);
     let initial_route = if !use_fastpath { None } else {
         let _timing = TimingSpan::start(
             Some(task_id),
@@ -515,12 +579,12 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         }
     }
 
-    // 2. Target-app awareness: if the user names an app (e.g. "in Notion, write ...") that isn't frontmost,
+    // 2. Target-app awareness: if the user explicitly references an app (e.g. "in Notion, write ..."),
     //    activate it before running field-write fast-path or planning.
     let mut focused_target_app = false;
     if let Ok(apps) = cached_list_apps(exec.bridge()).await {
         if let Some(target_app) = match_installed_app(instruction, &apps)
-            .filter(|app| instruction.to_lowercase().contains(&app.name.to_lowercase()))
+            .filter(|app| explicit_app_reference(instruction, &app.name))
         {
             focused_target_app = true;
             let current_bundle = exec
@@ -766,8 +830,9 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
             return;
         }
 
-        // Optional ultra-fast tiny-LLM ASR cleanup when FastPath misses and a sub-2B model is available.
+        // Optional ultra-fast tiny-LLM ASR cleanup when FastPath misses in voice mode.
         let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
+        if is_voice {
         if let Some(corrector) = AsrCorrector::discover_omlx(&base_url).await {
             let (active_app, screen_labels) = exec
                 .cache()
@@ -807,6 +872,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                         fixed
                     );
                     instruction_owned = fixed;
+                    if use_fastpath {
                     if let Some(route) = router
                         .try_route(instruction_owned.as_str(), exec.bridge())
                         .await
@@ -820,8 +886,10 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                         println!("[FastPath] Result: {:?}", res);
                         return;
                     }
+                    }
                 }
             }
+        }
         }
     }
     let instruction = instruction_owned.as_str();
@@ -882,8 +950,14 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
                 );
                 let mut prewarm_usable = true;
                 for (idx, step) in steps.iter().enumerate() {
+                    if let Err(reason) = exec.interrupts().check() {
+                        println!("[Splitter] Stopped before step {}/{}: {reason}", idx + 1, steps.len());
+                        return;
+                    }
                     let step_instruction = step.instruction.as_str();
-                    let route = if let Some(route) =
+                    let route = if !use_fastpath {
+                        None
+                    } else if let Some(route) =
                         try_deterministic_route(step_instruction, exec.bridge()).await
                     {
                         Some(route)
@@ -1125,6 +1199,9 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
             if macro_ok {
                 println!("[Voice] Completed via MacroCache.");
                 return;
+            } else {
+                println!("[MacroCache] Replay failed partway; refreshing UI and falling back to planner.");
+                let _ = exec.refresh_state(true).await;
             }
         }
     }
@@ -1216,6 +1293,13 @@ pub fn match_visible_window<'a>(
                 | "minimize"
                 | "maximize"
                 | "tile"
+                | "draw"
+                | "drag"
+                | "click"
+                | "press"
+                | "type"
+                | "write"
+                | "scroll"
                 | "in"
                 | "on"
         )
@@ -1473,11 +1557,15 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                         let stabilized = !partial_norm.is_empty() && partial_norm == prev_partial_norm;
                         prev_partial_norm = partial_norm.clone();
                         if early_executed.is_none()
-                            && ((stabilized && duration_ms >= 900) || duration_ms >= 1_300)
+                            && stabilized
+                            && duration_ms >= 1_300
                         {
                             if let Some(route) = try_deterministic_route(&text, exec.bridge()).await {
-                                if matches!(route.intent, FastIntent::OpenTarget | FastIntent::OpenFolder) {
-                                    println!("[Voice][Early] Executing safe route during speech: {:?}", route.intent);
+                                if route.intent == FastIntent::OpenTarget
+                                    && route.action.action == ActionType::OpenApp
+                                {
+                                    println!("[Voice][Early] Executing installed app launch during speech: {:?}", route.intent);
+                                    exec.interrupts().reset_all();
                                     let res = exec.execute(route.action).await;
                                     if res.success {
                                         early_executed = Some(partial_norm);

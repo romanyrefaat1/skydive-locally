@@ -28,6 +28,8 @@ public final class VoiceListener {
     private var chunksSincePartial = 0
     private var partialTaskInFlight = false
     private var lastPartialText = ""
+    private var chunkContinuation: AsyncStream<[Float]>.Continuation?
+    private var vadWorkerTask: Task<Void, Never>?
 
     private let chunkSize = 4096 // 256 ms at 16 kHz
     private let sampleRate: Double = 16000.0
@@ -92,6 +94,19 @@ public final class VoiceListener {
         resetUtteranceState()
         isListening = true
 
+        let (stream, continuation) = AsyncStream<[Float]>.makeStream(bufferingPolicy: .unbounded)
+        stateQueue.sync {
+            chunkContinuation = continuation
+        }
+        vadWorkerTask?.cancel()
+        vadWorkerTask = Task { [weak self] in
+            guard let self else { return }
+            for await chunk in stream {
+                if Task.isCancelled { break }
+                await self.processVadChunk(chunk)
+            }
+        }
+
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
             guard let self, self.isListening else { return }
@@ -127,6 +142,12 @@ public final class VoiceListener {
         isListening = false
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
+        stateQueue.sync {
+            chunkContinuation?.finish()
+            chunkContinuation = nil
+        }
+        vadWorkerTask?.cancel()
+        vadWorkerTask = nil
         resetUtteranceState()
         onStatus?("stopped", "Microphone stopped")
     }
@@ -177,6 +198,7 @@ public final class VoiceListener {
     }
 
     private func enqueueSamples(_ samples: [Float]) {
+        var continuation: AsyncStream<[Float]>.Continuation?
         var chunksToProcess: [[Float]] = []
         stateQueue.sync {
             pendingSamples.append(contentsOf: samples)
@@ -185,13 +207,10 @@ public final class VoiceListener {
                 pendingSamples.removeFirst(chunkSize)
                 chunksToProcess.append(chunk)
             }
+            continuation = chunkContinuation
         }
-        guard !chunksToProcess.isEmpty else { return }
-        Task { [weak self] in
-            guard let self else { return }
-            for chunk in chunksToProcess {
-                await self.processVadChunk(chunk)
-            }
+        for chunk in chunksToProcess {
+            continuation?.yield(chunk)
         }
     }
 
@@ -237,10 +256,12 @@ public final class VoiceListener {
                 if speechBuffer.count >= maxSpeechSamples {
                     await finalizeUtterance()
                 } else if chunksSincePartial >= partialIntervalChunks,
-                          speechBuffer.count >= 8000,
-                          !partialTaskInFlight {
-                    chunksSincePartial = 0
-                    await emitPartialIfChanged()
+                          speechBuffer.count >= 8000 {
+                    let busy = stateQueue.sync { partialTaskInFlight }
+                    if !busy {
+                        chunksSincePartial = 0
+                        schedulePartialTranscription(snapshot: speechBuffer)
+                    }
                 }
             } else if inSpeech {
                 speechBuffer.append(contentsOf: chunk)
@@ -257,27 +278,42 @@ public final class VoiceListener {
         }
     }
 
-    private func emitPartialIfChanged() async {
-        guard let asr = asrManager, !partialTaskInFlight else { return }
-        partialTaskInFlight = true
-        let snapshot = speechBuffer
+    private func schedulePartialTranscription(snapshot: [Float]) {
+        guard let asr = asrManager else { return }
+        let alreadyBusy = stateQueue.sync { () -> Bool in
+            if partialTaskInFlight { return true }
+            partialTaskInFlight = true
+            return false
+        }
+        if alreadyBusy { return }
         let durationMs = UInt64((Double(snapshot.count) / sampleRate) * 1000.0)
-        defer { partialTaskInFlight = false }
-        let timing = TimingLogger.start(
-            "voice.asr_partial",
-            details: ["sample_count": snapshot.count, "audio_duration_ms": durationMs]
-        )
-        defer { timing.finish() }
-        do {
-            var decoderState = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
-            let res = try await asr.transcribe(snapshot, decoderState: &decoderState)
-            let text = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty && text != lastPartialText {
-                lastPartialText = text
-                onPartialTranscript?(text, durationMs)
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateQueue.sync { self.partialTaskInFlight = false }
             }
-        } catch {
-            // Ignore transient partial transcription errors
+            let timing = TimingLogger.start(
+                "voice.asr_partial",
+                details: ["sample_count": snapshot.count, "audio_duration_ms": durationMs]
+            )
+            defer { timing.finish() }
+            do {
+                var decoderState = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+                let res = try await asr.transcribe(snapshot, decoderState: &decoderState)
+                let text = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shouldEmit = self.stateQueue.sync { () -> Bool in
+                    guard self.isListening, !text.isEmpty, text != self.lastPartialText else {
+                        return false
+                    }
+                    self.lastPartialText = text
+                    return true
+                }
+                if shouldEmit {
+                    self.onPartialTranscript?(text, durationMs)
+                }
+            } catch {
+                // Ignore transient partial transcription errors
+            }
         }
     }
 
@@ -287,7 +323,7 @@ public final class VoiceListener {
         inSpeech = false
         silenceChunks = 0
         chunksSincePartial = 0
-        lastPartialText = ""
+        stateQueue.sync { lastPartialText = "" }
 
         guard utterance.count >= 4000, let asr = asrManager else { return }
         let durationMs = UInt64((Double(utterance.count) / sampleRate) * 1000.0)

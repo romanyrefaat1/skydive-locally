@@ -9,12 +9,14 @@ import Foundation
 public final class AccessibilityObserver {
     private var currentObserver: AXObserver?
     private var observedPid: pid_t = 0
+    private var manualAxEnabledPids: Set<pid_t> = []
     private var elementCache: [String: AXUIElement] = [:]
     private var lastSnapshot: UiSnapshotDTO?
     private let lock = NSLock()
+    private let captureLock = NSLock()
     private var pendingDebounce: DispatchWorkItem?
-    private let maxDepth = 16
-    private let maxElements = 60
+    private let maxDepth = 28
+    private let maxElements = 80
 
     public var onSnapshotChanged: ((UiSnapshotDTO) -> Void)?
 
@@ -86,10 +88,12 @@ public final class AccessibilityObserver {
             let refcon = Unmanaged.passUnretained(self).toOpaque()
             let notifications: [CFString] = [
                 kAXFocusedWindowChangedNotification as CFString,
+                kAXFocusedUIElementChangedNotification as CFString,
                 kAXWindowCreatedNotification as CFString,
                 kAXUIElementDestroyedNotification as CFString,
                 kAXValueChangedNotification as CFString,
                 kAXTitleChangedNotification as CFString,
+                kAXLayoutChangedNotification as CFString,
             ]
             for notif in notifications {
                 AXObserverAddNotification(observer, appElement, notif, refcon)
@@ -125,6 +129,8 @@ public final class AccessibilityObserver {
     }
 
     public func captureSnapshot(fromNotification: Bool) -> UiSnapshotDTO {
+        captureLock.lock()
+        defer { captureLock.unlock() }
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         guard let app = NSWorkspace.shared.frontmostApplication else {
             return UiSnapshotDTO(
@@ -141,13 +147,24 @@ public final class AccessibilityObserver {
 
         let pid = app.processIdentifier
         let appEl = AXUIElementCreateApplication(pid)
+        let isFirstAttachForPid = !manualAxEnabledPids.contains(pid)
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        if isFirstAttachForPid {
+            manualAxEnabledPids.insert(pid)
+            if !(app.bundleIdentifier ?? "").hasPrefix("com.apple.") {
+                // Give Electron/Chromium apps a brief window to hydrate their AX tree after enabling manual AX.
+                usleep(120_000)
+            }
+        }
         let focusedWin: AXUIElement? = copyAttr(appEl, kAXFocusedWindowAttribute as CFString)
+            ?? copyAttr(appEl, kAXMainWindowAttribute as CFString)
+            ?? (copyAttr(appEl, kAXWindowsAttribute as CFString) as [AXUIElement]?)?.first
         var windowTitle: String? = focusedWin.flatMap { copyAttr($0, kAXTitleAttribute as CFString) }
 
         let winBounds = focusedWin.flatMap { extractBounds($0) }
         var webAreaBounds: RectDTO? = nil
+        var pageReadyState: String? = nil
         var collected: [UiElementDTO] = []
         var newMap: [String: AXUIElement] = [:]
 
@@ -157,42 +174,43 @@ public final class AccessibilityObserver {
             if let webArea = findFocusedWebArea(in: win, depth: 0, winBounds: winBounds) {
                 let webBounds = extractBounds(webArea) ?? winBounds
                 webAreaBounds = webBounds
-                // 1. Collect compact chrome controls (max 12) outside AXWebArea (tabs, address bar, toolbar)
+                var loadedRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(webArea, "AXLoaded" as CFString, &loadedRef) == .success,
+                   let isLoaded = loadedRef as? Bool {
+                    pageReadyState = isLoaded ? "complete" : "loading"
+                }
+                // 1. Collect compact chrome controls (max 14) outside AXWebArea (tabs, address bar, toolbar)
                 traverse(
                     element: win,
                     pid: pid,
                     path: "0",
                     depth: 0,
                     maxTraverseDepth: 6,
-                    maxCollect: 12,
+                    maxCollect: 14,
                     winBounds: winBounds,
                     skipWebAreas: true,
                     collected: &collected,
                     map: &newMap
                 )
-                // 2. Traverse active AXWebArea starting at depth 0 so deep DOMs aren't starved
-                traverse(
-                    element: webArea,
+                // 2. Breadth-first traverse active AXWebArea so deep Electron/DOMs aren't starved by sidebars.
+                traverseBfs(
+                    root: webArea,
                     pid: pid,
-                    path: "web",
-                    depth: 0,
+                    rootPath: "web",
                     maxTraverseDepth: maxDepth,
                     maxCollect: maxElements,
                     winBounds: webBounds,
-                    skipWebAreas: false,
                     collected: &collected,
                     map: &newMap
                 )
             } else {
-                traverse(
-                    element: win,
+                traverseBfs(
+                    root: win,
                     pid: pid,
-                    path: "0",
-                    depth: 0,
+                    rootPath: "0",
                     maxTraverseDepth: maxDepth,
                     maxCollect: maxElements,
                     winBounds: winBounds,
-                    skipWebAreas: false,
                     collected: &collected,
                     map: &newMap
                 )
@@ -201,6 +219,9 @@ public final class AccessibilityObserver {
 
         if (app.bundleIdentifier ?? "") == "com.apple.Safari" {
             let safariDom = captureSafariDom(webAreaBounds: webAreaBounds, winBounds: winBounds)
+            if !safariDom.readyState.isEmpty {
+                pageReadyState = safariDom.readyState
+            }
             if let docTitle = safariDom.title,
                !docTitle.isEmpty,
                (windowTitle == nil || windowTitle?.isEmpty == true || windowTitle == "Untitled") {
@@ -233,7 +254,8 @@ public final class AccessibilityObserver {
             window_bounds: winBounds,
             elements: collected,
             from_notification: fromNotification,
-            visible_windows: visibleWindows
+            visible_windows: visibleWindows,
+            page_ready_state: pageReadyState
         )
 
         lock.lock()
@@ -323,6 +345,7 @@ public final class AccessibilityObserver {
         maxCollect: Int,
         winBounds: RectDTO?,
         skipWebAreas: Bool,
+        parentContext: String? = nil,
         collected: inout [UiElementDTO],
         map: inout [String: AXUIElement]
     ) {
@@ -335,7 +358,17 @@ public final class AccessibilityObserver {
         }
 
         let elBounds = extractBounds(element)
-        if depth > 0 && !isVisible(elBounds, within: winBounds) { return }
+        let isContainerRole = role == "AXGroup"
+            || role == "AXGenericElement"
+            || role == "AXWebArea"
+            || role == "AXScrollArea"
+            || role == "AXSplitGroup"
+            || role == "AXLayoutArea"
+            || role == "AXSection"
+            || role == "AXList"
+            || role == "AXTable"
+        let visible = depth == 0 || isVisible(elBounds, within: winBounds)
+        if !visible && !isContainerRole { return }
 
         let subrole: String? = copyAttr(element, kAXSubroleAttribute as CFString)
         let title = clampText(copyAttr(element, kAXTitleAttribute as CFString))
@@ -365,7 +398,7 @@ public final class AccessibilityObserver {
                 || role == "AXTab"
             ) && (hasDescriptor || role == "AXButton"))
 
-        if isRelevant {
+        if isRelevant && visible {
             let id = StableId.make(
                 pid: pid,
                 role: role,
@@ -384,11 +417,32 @@ public final class AccessibilityObserver {
                 bounds: elBounds,
                 enabled: enabled,
                 focused: focused,
-                actions: actions
+                actions: actions,
+                parent_context: parentContext
             )
             collected.append(dto)
             map[id] = element
         }
+
+        let semanticContainer: String? = {
+            let baseName: String?
+            switch role {
+            case "AXWebArea": baseName = "webpage"
+            case "AXToolbar": baseName = "toolbar"
+            case "AXMenu", "AXMenuBar": baseName = "menu"
+            case "AXSheet", "AXDialog": baseName = "dialog"
+            case "AXOutline": baseName = "sidebar"
+            case "AXTable", "AXList": baseName = "list"
+            case "AXTabGroup": baseName = "tabs"
+            default: baseName = nil
+            }
+            guard let base = baseName else { return nil }
+            if let ctxTitle = title ?? label, !ctxTitle.isEmpty, ctxTitle.count <= 32 {
+                return "\(base): \(ctxTitle)"
+            }
+            return base
+        }()
+        let nextParentContext = semanticContainer ?? parentContext
 
         if let children: [AXUIElement] = copyAttr(element, kAXChildrenAttribute as CFString) {
             for (idx, child) in children.enumerated() {
@@ -402,9 +456,132 @@ public final class AccessibilityObserver {
                     maxCollect: maxCollect,
                     winBounds: winBounds,
                     skipWebAreas: skipWebAreas,
+                    parentContext: nextParentContext,
                     collected: &collected,
                     map: &map
                 )
+            }
+        }
+    }
+
+    private func traverseBfs(
+        root: AXUIElement,
+        pid: pid_t,
+        rootPath: String,
+        maxTraverseDepth: Int,
+        maxCollect: Int,
+        winBounds: RectDTO?,
+        collected: inout [UiElementDTO],
+        map: inout [String: AXUIElement]
+    ) {
+        var queue: [(element: AXUIElement, path: String, depth: Int, parentContext: String?)] = [
+            (root, rootPath, 0, nil)
+        ]
+        var cursor = 0
+        let maxVisitedNodes = 800
+        while cursor < queue.count && collected.count < maxCollect && cursor < maxVisitedNodes {
+            let item = queue[cursor]
+            cursor += 1
+            if item.depth > maxTraverseDepth { continue }
+
+            let role: String = copyAttr(item.element, kAXRoleAttribute as CFString) ?? "AXUnknown"
+            if role == "AXRulerMarker" || role == "AXGrowArea" || role == "AXScrollBar" || role == "AXSplitter" || role == "AXBusyIndicator" {
+                continue
+            }
+
+            let elBounds = extractBounds(item.element)
+            let isContainerRole = role == "AXGroup"
+                || role == "AXGenericElement"
+                || role == "AXWebArea"
+                || role == "AXScrollArea"
+                || role == "AXSplitGroup"
+                || role == "AXLayoutArea"
+                || role == "AXSection"
+                || role == "AXList"
+                || role == "AXTable"
+            let visible = item.depth == 0 || isVisible(elBounds, within: winBounds)
+            if !visible && !isContainerRole { continue }
+
+            let subrole: String? = copyAttr(item.element, kAXSubroleAttribute as CFString)
+            let title = clampText(copyAttr(item.element, kAXTitleAttribute as CFString))
+            let label = clampText(copyAttr(item.element, kAXDescriptionAttribute as CFString))
+            let identifier: String? = copyAttr(item.element, kAXIdentifierAttribute as CFString)
+            let enabled: Bool = copyAttr(item.element, kAXEnabledAttribute as CFString) ?? true
+            let focused: Bool = copyAttr(item.element, kAXFocusedAttribute as CFString) ?? false
+            let valueStr = clampText(extractValue(item.element))
+            let actions = extractActions(item.element)
+
+            let isTextInput = role == "AXTextField"
+                || role == "AXTextArea"
+                || role == "AXComboBox"
+                || role == "AXSearchField"
+            let hasDescriptor = title != nil || label != nil || valueStr != nil || (identifier != nil && !(identifier?.isEmpty ?? true))
+
+            let isRelevant = focused
+                || isTextInput
+                || (enabled && (
+                    actions.contains("AXPress")
+                    || role == "AXButton"
+                    || role == "AXMenuItem"
+                    || role == "AXCheckBox"
+                    || role == "AXRadioButton"
+                    || role == "AXPopUpButton"
+                    || role == "AXLink"
+                    || role == "AXTab"
+                ) && (hasDescriptor || role == "AXButton"))
+
+            if isRelevant && visible {
+                let id = StableId.make(
+                    pid: pid,
+                    role: role,
+                    identifier: identifier,
+                    title: title,
+                    path: item.path
+                )
+                let dto = UiElementDTO(
+                    id: id,
+                    role: role,
+                    subrole: subrole,
+                    title: title,
+                    label: label,
+                    value: valueStr,
+                    identifier: identifier,
+                    bounds: elBounds,
+                    enabled: enabled,
+                    focused: focused,
+                    actions: actions,
+                    parent_context: item.parentContext
+                )
+                collected.append(dto)
+                map[id] = item.element
+            }
+
+            let semanticContainer: String? = {
+                let baseName: String?
+                switch role {
+                case "AXWebArea": baseName = "webpage"
+                case "AXToolbar": baseName = "toolbar"
+                case "AXMenu", "AXMenuBar": baseName = "menu"
+                case "AXSheet", "AXDialog": baseName = "dialog"
+                case "AXOutline": baseName = "sidebar"
+                case "AXTable", "AXList": baseName = "list"
+                case "AXTabGroup": baseName = "tabs"
+                default: baseName = nil
+                }
+                guard let base = baseName else { return nil }
+                if let ctxTitle = title ?? label, !ctxTitle.isEmpty, ctxTitle.count <= 32 {
+                    return "\(base): \(ctxTitle)"
+                }
+                return base
+            }()
+            let nextParentContext = semanticContainer ?? item.parentContext
+
+            if item.depth < maxTraverseDepth,
+               let children: [AXUIElement] = copyAttr(item.element, kAXChildrenAttribute as CFString) {
+                for (idx, child) in children.enumerated() {
+                    if queue.count >= maxVisitedNodes { break }
+                    queue.append((child, "\(item.path).\(idx)", item.depth + 1, nextParentContext))
+                }
             }
         }
     }
@@ -510,14 +687,29 @@ public final class AccessibilityObserver {
           var vh = window.innerHeight || 900;
           var vw = window.innerWidth || 1440;
           if (window.location.hostname.indexOf('google.') !== -1 && window.location.pathname === '/search') {
-            var h3s = document.querySelectorAll('#search a h3, #rso a h3');
+            var h3s = document.querySelectorAll('#rso a h3, #search a h3');
+            var seenHref = new Set();
             for (var j = 0; j < h3s.length && out.length < 5; j++) {
               var a = h3s[j].closest('a');
               if (!a) continue;
+              if (a.closest('#tads, #bottomads, #taw, #rhs, [data-text-ad], [data-ad-slot], .uEierd, .commercial-unit-desktop-top, .commercial-unit-desktop-rhs')) continue;
+              var href = (a.getAttribute('href') || '').toLowerCase();
+              if (!href || href.indexOf('/aclk') !== -1 || href.indexOf('googleadservices.com') !== -1 || href.indexOf('adurl=') !== -1 || seenHref.has(href)) continue;
+              var card = a.closest('div[data-hveid], div.g, div.MjjYud') || a.parentElement;
+              if (card) {
+                var badges = card.querySelectorAll('span, div[role="text"]');
+                var isAd = false;
+                for (var b = 0; b < badges.length; b++) {
+                  var bt = (badges[b].innerText || '').trim();
+                  if (bt === 'Sponsored' || bt === 'Ad' || bt === 'Ads') { isAd = true; break; }
+                }
+                if (isAd) continue;
+              }
               var rr = a.getBoundingClientRect();
               if (rr.width < 6 || rr.height < 6 || rr.bottom <= 0 || rr.top >= vh) continue;
               var title = (h3s[j].innerText || '').replace(/\s+/g, ' ').trim();
               if (!title) continue;
+              seenHref.add(href);
               out.push({ role: 'search_result', label: title.slice(0, 80), x: Math.round(rr.left), y: Math.round(rr.top), w: Math.round(rr.width), h: Math.round(rr.height), focused: false });
             }
           }
@@ -561,14 +753,41 @@ public final class AccessibilityObserver {
             if (tag === 'select' || el.getAttribute('aria-haspopup')) {
               if (!rawRole) role = (tag === 'select') ? 'select' : 'combobox';
             }
+            var valStr = '';
+            if (tag === 'input' || tag === 'textarea') {
+              var itype = (el.getAttribute('type') || '').toLowerCase();
+              if (itype !== 'password' && typeof el.value === 'string' && el.value.length > 0) {
+                valStr = el.value.slice(0, 120);
+              }
+            } else if (el.isContentEditable) {
+              var ce = (el.innerText || '').replace(/\s+/g, ' ').trim();
+              if (ce.length > 0 && ce !== label) valStr = ce.slice(0, 120);
+            }
             out.push({
               role: role,
               label: label,
+              value: valStr,
               x: Math.round(r.left),
               y: Math.round(r.top),
               w: Math.round(r.width),
               h: Math.round(r.height),
-              focused: isFocused
+              focused: isFocused,
+              parentContext: (function(node){
+                var cur = node.parentElement;
+                var landmarkTags = { form: 'form', nav: 'nav', header: 'header', footer: 'footer', main: 'main', aside: 'aside', dialog: 'dialog' };
+                var landmarkRoles = { search: 'search', navigation: 'nav', dialog: 'dialog', toolbar: 'toolbar', menu: 'menu', banner: 'header', main: 'main', complementary: 'sidebar' };
+                while (cur && cur.tagName && cur.tagName.toLowerCase() !== 'body') {
+                  var lr = (cur.getAttribute('role') || '').toLowerCase();
+                  var lt = cur.tagName.toLowerCase();
+                  var found = landmarkRoles[lr] || landmarkTags[lt] || '';
+                  if (found) {
+                    var al = (cur.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                    return al && al.length <= 32 ? ('webpage > ' + found + ': ' + al) : ('webpage > ' + found);
+                  }
+                  cur = cur.parentElement;
+                }
+                return 'webpage';
+              })(el)
             });
           }
           var ch = Math.max(0, (window.outerHeight || 0) - vh); return JSON.stringify({ readyState: document.readyState || '', title: document.title || '', vw: vw, chromeH: ch, elements: out });
@@ -611,7 +830,8 @@ public final class AccessibilityObserver {
         let scale = min(max(rawScale, 0.4), 3.0)
         let rawEls = (obj["elements"] as? [[String: Any]]) ?? []
         var dtos: [UiElementDTO] = []
-        for (idx, item) in rawEls.enumerated() {
+        var domOccurrence: [String: Int] = [:]
+        for item in rawEls {
             guard let label = item["label"] as? String,
                   let x = item["x"] as? Double,
                   let y = item["y"] as? Double,
@@ -619,13 +839,21 @@ public final class AccessibilityObserver {
                   let h = item["h"] as? Double else { continue }
             let role = (item["role"] as? String) ?? "dom"
             let focused = (item["focused"] as? Bool) ?? false
+            let parentCtx = (item["parentContext"] as? String) ?? "webpage"
+            let rawVal = (item["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = (rawVal?.isEmpty == false) ? rawVal : nil
+            let fullRole = "DOM:\(role)"
+            let occKey = "\(fullRole)|\(label.lowercased())|\(parentCtx.lowercased())"
+            let occ = domOccurrence[occKey, default: 0]
+            domOccurrence[occKey] = occ + 1
+            let domId = StableId.makeDom(role: fullRole, label: label, parentContext: parentCtx, occurrence: occ)
             dtos.append(UiElementDTO(
-                id: "dom_\(idx)",
-                role: "DOM:\(role)",
+                id: domId,
+                role: fullRole,
                 subrole: nil,
                 title: label,
                 label: label,
-                value: nil,
+                value: val,
                 identifier: nil,
                 bounds: RectDTO(
                     x: webOrigin.x + x * scale,
@@ -635,7 +863,8 @@ public final class AccessibilityObserver {
                 ),
                 enabled: true,
                 focused: focused,
-                actions: ["AXPress"]
+                actions: ["AXPress"],
+                parent_context: parentCtx
             ))
         }
         return (readyState, docTitle, dtos)

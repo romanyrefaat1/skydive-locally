@@ -11,7 +11,7 @@ use agent_core::schema::{
     UiElement, UiSnapshot,
 };
 use agent_core::trace::TimingSpan;
-use agent_core::voice::{execute_instruction, run_voice_loop};
+use agent_core::voice::{execute_instruction, execute_text_instruction, run_voice_loop};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -69,6 +69,7 @@ impl NativeBridge for MockTextEditBridge {
                     enabled: true,
                     focused: true,
                     actions: vec!["AXConfirm".to_string()],
+                    parent_context: None,
                 }]
             } else {
                 vec![]
@@ -86,7 +87,7 @@ impl NativeBridge for MockTextEditBridge {
                 window_bounds: None,
                 elements,
                 from_notification: true,
-                visible_windows: vec![],
+                visible_windows: vec![], page_ready_state: None,
             })
         })
     }
@@ -259,26 +260,22 @@ async fn main() {
         println!("[Phase 2] Running planner ({provider}: {model}) for task: {instruction}");
         if provider == "omlx" {
             let planner = Planner::new(OpenAiCompatClient::new(&omlx_base, &model));
-            execute_instruction(
+            execute_text_instruction(
                 &instruction,
                 &mut exec,
                 &planner,
                 router.as_ref(),
                 loop_cfg,
-                None,
-                None,
             )
             .await;
         } else {
             let planner = Planner::new(OllamaClient::new(&ollama_base, &model));
-            execute_instruction(
+            execute_text_instruction(
                 &instruction,
                 &mut exec,
                 &planner,
                 router.as_ref(),
                 loop_cfg,
-                None,
-                None,
             )
             .await;
         }

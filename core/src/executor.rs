@@ -198,6 +198,8 @@ impl<B: NativeBridge> AgentExecutor<B> {
                         error: Some("User declined sensitive action confirmation".to_string()),
                     };
                 }
+                // Clicking "Approve" on ConfirmationOverlay fires InputMonitor; clear transient pause.
+                self.interrupts.resume_from_pause();
             }
             PolicyDecision::Allow => {}
         }
@@ -324,14 +326,31 @@ impl<B: NativeBridge> AgentExecutor<B> {
             action.action,
             ActionType::PressElement | ActionType::MouseClick | ActionType::MouseDrag
         );
+        let should_settle = matches!(
+            action.action,
+            ActionType::PressElement
+                | ActionType::MouseClick
+                | ActionType::OpenUrl
+                | ActionType::PressShortcut
+        );
+        if should_settle {
+            let _ = self.bridge.wait_for_screen_settle(160, 650).await;
+        }
         let needs_explicit = !is_click_or_drag
             && (action.action == ActionType::OpenApp || !is_empty_expected(&action.expected_result));
-        let max_attempts = if needs_explicit { 2 } else { 1 };
+        let max_attempts = if action.action == ActionType::OpenApp {
+            8
+        } else if needs_explicit {
+            3
+        } else {
+            1
+        };
 
-        // Refresh up to 2 times to catch async UI updates without arbitrary long sleeps.
+        // Refresh iteratively to catch async app launches / UI updates without arbitrary long sleeps.
         for attempt in 0..max_attempts {
             if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let wait_ms = if action.action == ActionType::OpenApp { 100 } else { 60 };
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             }
             if let Err(e) = self.refresh_state(true).await {
                 return (false, Some(format!("Verification refresh failed: {e}")), None);
@@ -478,6 +497,8 @@ fn summarize_ui_diff(before: Option<&UiSnapshot>, after: Option<&UiSnapshot>) ->
 
     let before_ids: std::collections::HashSet<&str> =
         b.elements.iter().map(|e| e.id.as_str()).collect();
+    let after_ids: std::collections::HashSet<&str> =
+        a.elements.iter().map(|e| e.id.as_str()).collect();
     let mut added_names: Vec<String> = a
         .elements
         .iter()
@@ -489,6 +510,25 @@ fn summarize_ui_diff(before: Option<&UiSnapshot>, after: Option<&UiSnapshot>) ->
         let total = added_names.len();
         added_names.truncate(6);
         parts.push(format!("{total} new UI elements appeared: {:?}", added_names));
+    }
+    let removed_count = b
+        .elements
+        .iter()
+        .filter(|e| !after_ids.contains(e.id.as_str()))
+        .count();
+    if removed_count > 0 && added_names.is_empty() {
+        parts.push(format!("{removed_count} UI element(s) disappeared"));
+    }
+    for ae in &a.elements {
+        if let Some(be) = b.elements.iter().find(|e| e.id == ae.id) {
+            if be.value != ae.value {
+                let lbl = element_display_name(ae).unwrap_or_else(|| ae.role.clone());
+                let new_val = ae.value.as_deref().unwrap_or("");
+                let short: String = new_val.chars().take(40).collect();
+                parts.push(format!("value of {:?} changed to {:?}", lbl, short));
+                break;
+            }
+        }
     }
 
     if parts.is_empty() {

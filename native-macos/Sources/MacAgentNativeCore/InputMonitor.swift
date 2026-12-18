@@ -7,11 +7,26 @@ import Foundation
 public final class InputMonitor {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private let suppressLock = NSLock()
+    private var suppressUntil: Date = .distantPast
 
     public var onUserInput: ((String) -> Void)?
     public var onEmergencyStop: (() -> Void)?
 
     public init() {}
+
+    public func setSuppressed(_ suppressed: Bool, graceSeconds: TimeInterval = 0.25) {
+        suppressLock.lock()
+        suppressUntil = suppressed ? .distantFuture : Date().addingTimeInterval(graceSeconds)
+        suppressLock.unlock()
+    }
+
+    private func isSuppressed() -> Bool {
+        suppressLock.lock()
+        let active = Date() < suppressUntil
+        suppressLock.unlock()
+        return active
+    }
 
     deinit {
         stop()
@@ -42,9 +57,13 @@ public final class InputMonitor {
                     monitor.onEmergencyStop?()
                     return Unmanaged.passUnretained(event)
                 }
-                monitor.onUserInput?("keyboard")
+                if !monitor.isSuppressed() {
+                    monitor.onUserInput?("keyboard")
+                }
             } else if type == .leftMouseDown || type == .rightMouseDown {
-                monitor.onUserInput?("mouse")
+                if !monitor.isSuppressed() {
+                    monitor.onUserInput?("mouse")
+                }
             }
 
             return Unmanaged.passUnretained(event)

@@ -47,6 +47,9 @@ pub struct UiElement {
     pub focused: bool,
     #[serde(default)]
     pub actions: Vec<String>,
+    /// Nearest meaningful semantic parent/landmark (e.g. "toolbar", "sidebar", "webpage > search").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_context: Option<String>,
 }
 
 /// Summary of another visible on-screen window (e.g. tiled beside the focused app).
@@ -76,6 +79,9 @@ pub struct UiSnapshot {
     /// Other visible on-screen windows (from CGWindowListCopyWindowInfo).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_windows: Vec<VisibleWindow>,
+    /// Native browser load state ("loading", "interactive", "complete") from AXLoaded / document.readyState.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_ready_state: Option<String>,
 }
 
 /// Incremental state difference between two snapshots.

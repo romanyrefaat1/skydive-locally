@@ -11,8 +11,8 @@ let appIndex = AppIndex()
 let voiceListener = VoiceListener()
 let observer = AccessibilityObserver()
 let executor = NativeActionExecutor(observer: observer, appIndex: appIndex)
-let server = IPCServer(socketPath: socketPath, observer: observer, executor: executor, appIndex: appIndex, voiceListener: voiceListener)
 let inputMonitor = InputMonitor()
+let server = IPCServer(socketPath: socketPath, observer: observer, executor: executor, appIndex: appIndex, voiceListener: voiceListener, inputMonitor: inputMonitor)
 
 observer.onSnapshotChanged = { snap in
     guard let data = try? JSONEncoder().encode(snap),
