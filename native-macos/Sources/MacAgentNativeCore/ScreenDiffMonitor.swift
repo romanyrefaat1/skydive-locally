@@ -83,22 +83,29 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
     public func waitForChange(timeoutMs: UInt64) async -> Bool {
         let startMs = Self.nowMs()
         touchQueryTimestamp(startMs)
-        lock.lock()
-        let baseline = changeGeneration
-        lock.unlock()
+        let baseline = currentChangeGeneration()
         await ensureStarted()
 
         while Self.nowMs() - startMs < max(timeoutMs, 100) {
-            lock.lock()
-            let changed = changeGeneration > baseline
-            lock.unlock()
-            if changed {
+            if hasScreenChanged(since: baseline) {
                 touchQueryTimestamp(Self.nowMs())
                 return true
             }
             try? await Task.sleep(nanoseconds: 80_000_000)
         }
         return false
+    }
+
+    private func currentChangeGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return changeGeneration
+    }
+
+    private func hasScreenChanged(since baseline: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return changeGeneration > baseline
     }
 
     private func touchQueryTimestamp(_ now: UInt64) {
