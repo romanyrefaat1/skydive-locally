@@ -70,6 +70,8 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
     let mut last_error: Option<String> = None;
     let mut last_no_change_sig: Option<String> = None;
     let mut recent_click_sigs: Vec<String> = Vec::new();
+    let mut recent_click_label_sigs: Vec<String> = Vec::new();
+    let mut executed_action_history: Vec<String> = Vec::new();
     let mut steps_taken = 0usize;
     let mut replans = 0usize;
     let mut consecutive_waits = 0usize;
@@ -817,15 +819,31 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         replans,
                     };
                 }
+                let target_label = match &action.target {
+                    ActionTarget::ElementId { id } => prev_snap
+                        .as_ref()
+                        .and_then(|s| s.elements.iter().find(|e| e.id == *id))
+                        .and_then(|e| {
+                            e.title
+                                .as_deref()
+                                .or(e.label.as_deref())
+                                .or(e.identifier.as_deref())
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(48).collect::<String>()),
+                    _ => action
+                        .params
+                        .get("visual_target")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(48).collect::<String>()),
+                };
                 if matches!(action.action, ActionType::MouseClick | ActionType::PressElement) {
                     let target_desc = match &action.target {
                         ActionTarget::ElementId { id } => id.clone(),
-                        _ => action
-                            .params
-                            .get("visual_target")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
+                        _ => target_label.clone().unwrap_or_default(),
                     };
                     let sig = format!("{:?}:{}", action.action, target_desc);
                     recent_click_sigs.push(sig);
@@ -842,6 +860,27 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                             replans,
                         };
                     }
+                    if let Some(lbl) = target_label.as_deref() {
+                        let label_sig = format!("{:?}:{}", action.action, lbl.to_lowercase());
+                        recent_click_label_sigs.push(label_sig.clone());
+                        let ln = recent_click_label_sigs.len();
+                        let alternating_label_loop = ln >= 4
+                            && recent_click_label_sigs[ln - 1] == recent_click_label_sigs[ln - 3]
+                            && recent_click_label_sigs[ln - 2] == recent_click_label_sigs[ln - 4]
+                            && recent_click_label_sigs[ln - 1] != recent_click_label_sigs[ln - 2];
+                        let repeated_label_count = recent_click_label_sigs
+                            .iter()
+                            .filter(|s| *s == &label_sig)
+                            .count();
+                        if alternating_label_loop || repeated_label_count >= 3 {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: format!("Stopped after detecting navigation loop on {lbl:?}"),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                    }
                 }
                 last_no_change_sig = action_sig;
                 let should_settle = matches!(
@@ -851,21 +890,23 @@ pub async fn run_task_loop_with_ocr<B: NativeBridge, C: LlmClient>(
                         | ActionType::OpenUrl
                         | ActionType::PressShortcut
                 );
+                let hist_entry = match &action.target {
+                    ActionTarget::ElementId { id } => match target_label.as_deref() {
+                        Some(lbl) => format!("{:?}@{}({lbl:?})", action.action, id),
+                        None => format!("{:?}@{}", action.action, id),
+                    },
+                    _ => format!("{:?}", action.action),
+                };
+                executed_action_history.push(hist_entry);
                 executed_actions.push(action);
-                let recent_hist: Vec<String> = executed_actions
+                let recent_hist: Vec<String> = executed_action_history
                     .iter()
                     .rev()
                     .take(5)
+                    .cloned()
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
-                    .map(|a| {
-                        let tgt = match &a.target {
-                            ActionTarget::ElementId { id } => format!("@{}", id),
-                            _ => String::new(),
-                        };
-                        format!("{:?}{}", a.action, tgt)
-                    })
                     .collect();
                 last_error = Some(match effect {
                     Some(e) if e.starts_with("Effect: ") => format!("{} | History: [{}] (do not repeat)", e, recent_hist.join(", ")),

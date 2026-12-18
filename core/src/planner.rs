@@ -41,6 +41,7 @@ Rules:
 ---
 <tier 1 check>) when visual grounding is needed; Tier 1 resumes automatically after --- when Tier 2 finishes.
 - Output done as soon as the requested menu, panel, or dialog is open (e.g. "See all in Messenger" for "Open Messenger", or "Post"/"Close composer" for "create a new post"); do not click further.
+- If the requested page, profile, or view is ALREADY open on screen (e.g. "Edit profile" or "Manage posts" for a profile request), output `done` immediately; do not click site logos ("Facebook") or profile name headers.
 - Only emit `done` in the same turn after typing form fields; NEVER emit `done` in the same turn as `press`, `open_url`, or `key`—wait for the next <UNTRUSTED_SCREEN_STATE> to verify the goal was reached, and never repeat actions shown in <LAST_ACTION_EFFECT>.
 - If the requested target is not directly visible, open a relevant menu/dropdown/sidebar rather than clicking an unrelated content/feed item or repeating an action from <LAST_ACTION_EFFECT>.
 Examples:
@@ -999,12 +1000,38 @@ fn format_compact_snapshot_for_instruction(snap: &UiSnapshot, instruction: &str)
 
 fn format_compact_snapshot_for_instruction_with_effect(snap: &UiSnapshot, instruction: &str, last_error: Option<&str>) -> String {
     let mut out = String::with_capacity(256);
-    out.push_str(&format!(
-        "app={} ({}) win={:?}\n",
-        snap.app_name,
-        snap.bundle_id,
-        snap.window_title.as_deref().unwrap_or("")
-    ));
+    let browser_url = snap
+        .elements
+        .iter()
+        .find(|e| {
+            let label = e
+                .title
+                .as_deref()
+                .or(e.label.as_deref())
+                .unwrap_or("")
+                .trim();
+            label.eq_ignore_ascii_case("smart search field")
+                || e.identifier.as_deref() == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
+        })
+        .and_then(|e| e.value.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some(url) = browser_url {
+        out.push_str(&format!(
+            "app={} ({}) win={:?} url={:?}\n",
+            snap.app_name,
+            snap.bundle_id,
+            snap.window_title.as_deref().unwrap_or(""),
+            url
+        ));
+    } else {
+        out.push_str(&format!(
+            "app={} ({}) win={:?}\n",
+            snap.app_name,
+            snap.bundle_id,
+            snap.window_title.as_deref().unwrap_or("")
+        ));
+    }
     if let Some(el) = snap.elements.iter().find(|e| e.focused) {
         out.push_str("focused=");
         out.push_str(&el.id);
