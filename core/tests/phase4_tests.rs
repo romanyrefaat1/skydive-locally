@@ -12,7 +12,8 @@ fn make_snapshot(elements: Vec<UiElement>) -> UiSnapshot {
         window_bounds: None,
         elements,
         from_notification: false,
-                visible_windows: vec![], page_ready_state: None,
+        visible_windows: vec![],
+        page_ready_state: None,
     }
 }
 
@@ -516,7 +517,10 @@ fn weak_ax_login_triggers_visual_and_dsl_preserves_done_and_bare_domains() {
     let url_plan = parse_line_dsl_plan("open youtube.com").expect("parses bare domain");
     assert_eq!(url_plan.actions[0].action, ActionType::OpenUrl);
     assert_eq!(
-        url_plan.actions[0].params.get("url").and_then(|v| v.as_str()),
+        url_plan.actions[0]
+            .params
+            .get("url")
+            .and_then(|v| v.as_str()),
         Some("https://youtube.com")
     );
 
@@ -524,7 +528,10 @@ fn weak_ax_login_triggers_visual_and_dsl_preserves_done_and_bare_domains() {
     assert!(validate_app_shortcut("backspace", Some("com.apple.Safari")).is_none());
     assert!(validate_app_shortcut("command+k", Some("notion.id")).is_none());
 
-    if std::env::var("VLM_MODEL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+    if std::env::var("VLM_MODEL")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
         assert!(VlmClient::from_env().is_none());
     }
 }

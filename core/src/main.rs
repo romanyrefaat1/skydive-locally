@@ -398,7 +398,6 @@ async fn run_phase1_demo<B: NativeBridge>(
     println!("Step 2 (Type & Verify): {:?}", type_res);
 }
 
-
 /// Runs text tasks in one live process so the native daemon, UI cache, and recent
 /// conversation context survive between user turns.
 async fn run_text_session<B, C, E>(
@@ -408,8 +407,7 @@ async fn run_text_session<B, C, E>(
     loop_cfg: LoopConfig,
     first_instruction: Option<String>,
     keep_open: bool,
-)
-where
+) where
     B: NativeBridge,
     C: LlmClient,
     E: Embedder,
@@ -431,8 +429,7 @@ where
                     Ok(0) => break,
                     Ok(_) => {
                         let line = line.trim().to_string();
-                        if line.eq_ignore_ascii_case("/exit")
-                            || line.eq_ignore_ascii_case("/quit")
+                        if line.eq_ignore_ascii_case("/exit") || line.eq_ignore_ascii_case("/quit")
                         {
                             println!("[TextSession] Exiting text session.");
                             break;

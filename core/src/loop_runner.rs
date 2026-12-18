@@ -459,7 +459,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                     ));
                 }
                 let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
-                if let Some(history) = cfg.session_history.as_deref().filter(|value| !value.trim().is_empty()) {
+                if let Some(history) = cfg
+                    .session_history
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                {
                     prompt = format!(
                         "<SESSION_HISTORY>\n{history}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{prompt}\n</CURRENT_REQUEST>"
                     );

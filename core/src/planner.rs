@@ -12,7 +12,10 @@ use std::time::Instant;
 pub const MAX_ACTIONS_PER_TURN: usize = 12;
 
 fn add_session_history(prompt: String, session_history: Option<&str>) -> String {
-    let Some(history) = session_history.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(history) = session_history
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return prompt;
     };
     format!(
@@ -299,7 +302,13 @@ impl<C: LlmClient> Planner<C> {
         action_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     ) -> Result<PlanOutput, LlmError> {
         self.plan_with_ocr_streaming_and_history(
-            instruction, state, cache, ocr, last_error, None, action_tx,
+            instruction,
+            state,
+            cache,
+            ocr,
+            last_error,
+            None,
+            action_tx,
         )
         .await
     }

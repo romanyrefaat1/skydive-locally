@@ -44,7 +44,8 @@ fn sample_snapshot(bundle: &str, elements: Vec<UiElement>) -> UiSnapshot {
         window_bounds: None,
         elements,
         from_notification: true,
-                visible_windows: vec![], page_ready_state: None,
+        visible_windows: vec![],
+        page_ready_state: None,
     }
 }
 

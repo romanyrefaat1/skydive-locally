@@ -125,7 +125,9 @@ const MAX_VOICE_HISTORY_CHARS: usize = 6_000;
 
 fn push_voice_history(history: &mut std::collections::VecDeque<String>, utterance: &str) {
     let clean = utterance.trim();
-    if clean.is_empty() { return; }
+    if clean.is_empty() {
+        return;
+    }
     history.push_back(clean.chars().take(1_500).collect());
     while history.len() > MAX_VOICE_HISTORY_TURNS {
         history.pop_front();
@@ -138,10 +140,17 @@ fn push_voice_history(history: &mut std::collections::VecDeque<String>, utteranc
 }
 
 fn voice_history_prompt(history: &std::collections::VecDeque<String>) -> Option<String> {
-    if history.is_empty() { return None; }
-    Some(history.iter().enumerate()
-        .map(|(i, turn)| format!("Turn {}: {}", i + 1, turn))
-        .collect::<Vec<_>>().join("\\n"))
+    if history.is_empty() {
+        return None;
+    }
+    Some(
+        history
+            .iter()
+            .enumerate()
+            .map(|(i, turn)| format!("Turn {}: {}", i + 1, turn))
+            .collect::<Vec<_>>()
+            .join("\\n"),
+    )
 }
 
 const SPECULATIVE_DRAFT_SETTLE_MS: u64 = 2_500;
@@ -1940,8 +1949,8 @@ mod tests {
         push_voice_history, speculative_planning_enabled, voice_history_prompt,
         MAX_VOICE_HISTORY_CHARS, MAX_VOICE_HISTORY_TURNS,
     };
-    use std::collections::VecDeque;
     use crate::schema::VisibleWindow;
+    use std::collections::VecDeque;
 
     #[test]
     fn voice_history_is_bounded_and_keeps_the_latest_turns() {

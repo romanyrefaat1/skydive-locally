@@ -470,7 +470,11 @@ impl NativeBridge for UdsNativeBridge {
             let val = self
                 .send_request_with_timeout(
                     id.clone(),
-                    IpcRequest::CaptureOcr { id, include_image, target_pid },
+                    IpcRequest::CaptureOcr {
+                        id,
+                        include_image,
+                        target_pid,
+                    },
                     timeout,
                 )
                 .await?

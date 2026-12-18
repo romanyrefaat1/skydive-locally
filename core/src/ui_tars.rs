@@ -235,7 +235,9 @@ pub fn parse_ui_tars_response(
         if text.is_empty() {
             return Err("ask action is missing question text".into());
         }
-        return Ok(UiTarsDecision::Finished(format!("Clarification needed: {text}")));
+        return Ok(UiTarsDecision::Finished(format!(
+            "Clarification needed: {text}"
+        )));
     }
     if name == "reply" {
         let text = response
@@ -289,7 +291,9 @@ pub fn parse_ui_tars_response(
                 params.insert("end_x".into(), json!(end_x));
                 params.insert("end_y".into(), json!(end_y));
             } else {
-                return Err("drag expects 2 target numbers or 4 normalized coordinates (0..1000)".into());
+                return Err(
+                    "drag expects 2 target numbers or 4 normalized coordinates (0..1000)".into(),
+                );
             }
             ActionType::MouseDrag
         }
@@ -748,7 +752,8 @@ mod tests {
             window_bounds: None,
             elements: vec![],
             from_notification: false,
-            visible_windows: vec![], page_ready_state: None,
+            visible_windows: vec![],
+            page_ready_state: None,
         }
     }
 

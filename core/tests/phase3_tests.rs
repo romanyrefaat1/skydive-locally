@@ -55,7 +55,8 @@ impl NativeBridge for CountingMockBridge {
                 window_bounds: None,
                 elements: vec![],
                 from_notification: false,
-                visible_windows: vec![], page_ready_state: None,
+                visible_windows: vec![],
+                page_ready_state: None,
             })
         })
     }
@@ -224,8 +225,14 @@ async fn speculative_planning_never_executes_actions_on_partials() {
     assert_eq!(plan.plan.actions.len(), 1);
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 
-    spec.on_partial("click the visible button", 6100, &mut exec, planner.clone(), true)
-        .await;
+    spec.on_partial(
+        "click the visible button",
+        6100,
+        &mut exec,
+        planner.clone(),
+        true,
+    )
+    .await;
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     assert_eq!(llm_calls.load(Ordering::SeqCst), 2);
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1);

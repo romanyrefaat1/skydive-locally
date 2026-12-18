@@ -69,9 +69,7 @@ fn log_llm_error(task: &str, model: &str, error: impl std::fmt::Display) {
 /// Keep it at the very beginning of the first/system prompt for this exact model.
 fn prefix_qwen3_no_think(model: &str, prompt: &str) -> String {
     let normalized = model.to_ascii_lowercase().replace('_', "-");
-    if normalized.contains("qwen3-1.7b-mlx-4bit")
-        && !prompt.trim_start().starts_with("/no_think")
-    {
+    if normalized.contains("qwen3-1.7b-mlx-4bit") && !prompt.trim_start().starts_with("/no_think") {
         format!("/no_think\n{prompt}")
     } else {
         prompt.to_string()
@@ -902,7 +900,7 @@ impl VlmClient {
             "llm.visual_grounding",
             serde_json::json!({"provider": "openai-compatible", "model": self.model}),
         );
-        let system_prompt = prefix_qwen3_no_think(&self.model, system_prompt);
+        let system_prompt = prefix_qwen3_no_think(&self.model, &system_prompt);
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
@@ -984,7 +982,7 @@ impl VlmClient {
             "llm.ui_tars_action",
             serde_json::json!({"provider": "openai-compatible", "model": self.model}),
         );
-        let system_prompt = prefix_qwen3_no_think(&self.model, system_prompt);
+        let system_prompt = prefix_qwen3_no_think(&self.model, &system_prompt);
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
@@ -1584,7 +1582,11 @@ impl CommandSplitter {
             &self.model,
             "Split a multi-step macOS command into short steps, one per line (NO JSON, NO numbering, NO explanation).\nUse direct forms only for simple deterministic steps:\nopen <app or website>\nclick <button or element>\ntype <exact text>\npress <shortcut or key>\nscroll up|down\nIf the remaining task requires reading page content, searching inside a site, filtering, or choosing between items, do NOT guess clicks/URLs—output it verbatim as the final line:\ndelegate <remaining goal verbatim>\nIf the remaining task requires visual inspection (canvas, drawing, drag, thumbnails, icon-only controls), output it verbatim as the final line:\nvisual <remaining goal verbatim>\nKeep exact text and constraints verbatim. If already 1 step or unsafe to split, output ONLY: SINGLE\n\nExample:\nUser: open amazon and buy the cheapest wireless mouse with 4+ stars\nOutput:\nopen amazon\ndelegate find and buy the cheapest wireless mouse with 4+ stars",
         );
-        log_llm_request("command-splitting", &self.model, &format!("system:\n{system_prompt}\nuser:\n{instruction}"));
+        log_llm_request(
+            "command-splitting",
+            &self.model,
+            &format!("system:\n{system_prompt}\nuser:\n{instruction}"),
+        );
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
