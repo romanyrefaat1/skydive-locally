@@ -141,7 +141,11 @@ impl<C: LlmClient> Planner<C> {
         let state_json = match state {
             StatePayload::Full(snap) => {
                 let redacted = redact_snapshot(snap);
-                format_compact_snapshot_for_instruction_with_effect(&redacted, instruction, last_error)
+                format_compact_snapshot_for_instruction_with_effect(
+                    &redacted,
+                    instruction,
+                    last_error,
+                )
             }
             StatePayload::Delta(diff) => {
                 let focused_line = diff
@@ -219,7 +223,10 @@ impl<C: LlmClient> Planner<C> {
                     .filter(|(_, el)| el.text != "[box]" && !el.text.trim().is_empty())
                     .map(|(idx, el)| {
                         let lower_txt = el.text.to_lowercase();
-                        let score = instr_terms.iter().filter(|t| lower_txt.contains(t.as_str())).count();
+                        let score = instr_terms
+                            .iter()
+                            .filter(|t| lower_txt.contains(t.as_str()))
+                            .count();
                         (score, idx, el)
                     })
                     .collect();
@@ -445,7 +452,10 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             verb.as_str(),
             "press" | "click" | "key" | "shortcut" | "open" | "open_app" | "open_url" | "scroll"
         );
-        let (rest, trailing_done) = if supports_trailing_done && rest_raw.to_lowercase().ends_with(" done") && rest_raw.len() > 5 {
+        let (rest, trailing_done) = if supports_trailing_done
+            && rest_raw.to_lowercase().ends_with(" done")
+            && rest_raw.len() > 5
+        {
             (rest_raw[..rest_raw.len() - 5].trim_end(), true)
         } else {
             (rest_raw, false)
@@ -498,7 +508,9 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             }
             body.trim_end_matches('\n').to_string()
         }
-        let mk = |action: ActionType, target: ActionTarget, params: BTreeMap<String, serde_json::Value>| Action {
+        let mk = |action: ActionType,
+                  target: ActionTarget,
+                  params: BTreeMap<String, serde_json::Value>| Action {
             id: id.clone(),
             action,
             target,
@@ -508,20 +520,37 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
         };
         match verb.as_str() {
             "press" | "click" if !rest.is_empty() => {
-                let target_tok = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(rest)
-                    .trim_matches(|c: char| c == ',' || c == '`' || c == '[' || c == ']' || c == '<' || c == '>');
-                if let Some(n) = target_tok.strip_prefix("som_").and_then(|s| s.parse::<usize>().ok()) {
-                    actions.push(mk(ActionType::MouseClick, ActionTarget::Som { index: n }, BTreeMap::new()));
+                let target_tok =
+                    rest.split_whitespace()
+                        .next()
+                        .unwrap_or(rest)
+                        .trim_matches(|c: char| {
+                            c == ',' || c == '`' || c == '[' || c == ']' || c == '<' || c == '>'
+                        });
+                if let Some(n) = target_tok
+                    .strip_prefix("som_")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    actions.push(mk(
+                        ActionType::MouseClick,
+                        ActionTarget::Som { index: n },
+                        BTreeMap::new(),
+                    ));
                 } else if !target_tok.is_empty() {
-                    actions.push(mk(ActionType::PressElement, ActionTarget::ElementId { id: target_tok.to_string() }, BTreeMap::new()));
+                    actions.push(mk(
+                        ActionType::PressElement,
+                        ActionTarget::ElementId {
+                            id: target_tok.to_string(),
+                        },
+                        BTreeMap::new(),
+                    ));
                 }
             }
             "type" if !rest.is_empty() => {
                 let mut tparts = rest.splitn(2, char::is_whitespace);
-                let first = tparts.next().unwrap_or("").trim_matches(|c: char| c == '`' || c == '[' || c == ']' || c == '<' || c == '>');
+                let first = tparts.next().unwrap_or("").trim_matches(|c: char| {
+                    c == '`' || c == '[' || c == ']' || c == '<' || c == '>'
+                });
                 let first_line_text = strip_matching_quotes(tparts.next().unwrap_or("").trim());
                 let full_text = collect_multiline(first_line_text, &raw_lines, &mut idx);
                 let text = full_text.trim();
@@ -531,7 +560,9 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                     let target = if first.eq_ignore_ascii_case("focused") {
                         ActionTarget::None
                     } else {
-                        ActionTarget::ElementId { id: first.to_string() }
+                        ActionTarget::ElementId {
+                            id: first.to_string(),
+                        }
                     };
                     actions.push(mk(ActionType::TypeText, target, p));
                 }
@@ -553,7 +584,9 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                     p.insert("url".into(), serde_json::json!(target));
                     actions.push(mk(
                         ActionType::OpenUrl,
-                        ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                        ActionTarget::App {
+                            bundle_id: "com.apple.Safari".into(),
+                        },
                         p,
                     ));
                 } else if looks_like_bare_url {
@@ -561,7 +594,9 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                     p.insert("url".into(), serde_json::json!(format!("https://{target}")));
                     actions.push(mk(
                         ActionType::OpenUrl,
-                        ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                        ActionTarget::App {
+                            bundle_id: "com.apple.Safari".into(),
+                        },
                         p,
                     ));
                 } else {
@@ -571,7 +606,13 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 }
             }
             "open_app" if !rest.is_empty() => {
-                actions.push(mk(ActionType::OpenApp, ActionTarget::App { bundle_id: rest.to_string() }, BTreeMap::new()));
+                actions.push(mk(
+                    ActionType::OpenApp,
+                    ActionTarget::App {
+                        bundle_id: rest.to_string(),
+                    },
+                    BTreeMap::new(),
+                ));
             }
             "open_url" if !rest.is_empty() => {
                 let mut p = BTreeMap::new();
@@ -580,7 +621,11 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             }
             "scroll" => {
                 let mut p = BTreeMap::new();
-                let dy = if rest.to_lowercase().contains("up") { "5" } else { "-5" };
+                let dy = if rest.to_lowercase().contains("up") {
+                    "5"
+                } else {
+                    "-5"
+                };
                 p.insert("dy".into(), serde_json::json!(dy));
                 actions.push(mk(ActionType::Scroll, ActionTarget::None, p));
             }
@@ -596,7 +641,9 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             }
             "replace_all" | "replace_part" => {
                 let mut sp = rest.splitn(2, char::is_whitespace);
-                let tgt_tok = sp.next().unwrap_or("").trim_matches(|c: char| c == '`' || c == '[' || c == ']' || c == '<' || c == '>');
+                let tgt_tok = sp.next().unwrap_or("").trim_matches(|c: char| {
+                    c == '`' || c == '[' || c == ']' || c == '<' || c == '>'
+                });
                 let first_line_txt = sp.next().unwrap_or("").trim().trim_matches('"');
                 let full_txt = collect_multiline(first_line_txt, &raw_lines, &mut idx);
                 let txt = full_txt.trim();
@@ -604,10 +651,14 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                     let mut p = BTreeMap::new();
                     p.insert("text".into(), serde_json::json!(txt));
                     p.insert("mode".into(), serde_json::json!(verb));
-                    let target = if tgt_tok.eq_ignore_ascii_case("focused") || tgt_tok.eq_ignore_ascii_case("none") {
+                    let target = if tgt_tok.eq_ignore_ascii_case("focused")
+                        || tgt_tok.eq_ignore_ascii_case("none")
+                    {
                         ActionTarget::None
                     } else {
-                        ActionTarget::ElementId { id: tgt_tok.to_string() }
+                        ActionTarget::ElementId {
+                            id: tgt_tok.to_string(),
+                        }
                     };
                     actions.push(mk(ActionType::TypeText, target, p));
                 }
@@ -626,10 +677,14 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 actions.push(mk(ActionType::ObserveUi, ActionTarget::None, p));
                 break;
             }
-            "escalate" | "escalate:" | "escalate_vision" | "escalate_vision:" | "escalate_text" | "escalate_text:" | "delegate" => {
+            "escalate" | "escalate:" | "escalate_vision" | "escalate_vision:" | "escalate_text"
+            | "escalate_text:" | "delegate" => {
                 let mut p = BTreeMap::new();
                 p.insert("escalate".into(), serde_json::json!("true"));
-                let mode = if matches!(verb.as_str(), "escalate_text" | "escalate_text:" | "delegate") {
+                let mode = if matches!(
+                    verb.as_str(),
+                    "escalate_text" | "escalate_text:" | "delegate"
+                ) {
                     "text"
                 } else {
                     "vision"
@@ -664,7 +719,10 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                 };
                 p.insert("reason".into(), serde_json::json!(reason));
                 if !resume_steps.is_empty() {
-                    p.insert("resume_goal".into(), serde_json::json!(resume_steps.join("; ")));
+                    p.insert(
+                        "resume_goal".into(),
+                        serde_json::json!(resume_steps.join("; ")),
+                    );
                 }
                 actions.push(mk(ActionType::ObserveUi, ActionTarget::None, p));
                 break;
@@ -682,7 +740,11 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
     if is_done || !actions.is_empty() {
         Some(PlannerPlan {
             done: is_done,
-            summary: if is_done { "Done".into() } else { "Line DSL step".into() },
+            summary: if is_done {
+                "Done".into()
+            } else {
+                "Line DSL step".into()
+            },
             actions,
         })
     } else {
@@ -847,7 +909,9 @@ pub fn validate_actions(actions: &[Action], cache: &StateCache) -> Result<(), Ll
             let Some(element) = cache.find_element(id) else {
                 let is_placeholder = matches!(
                     id.to_ascii_lowercase().as_str(),
-                    "element_id" | "element_id|focused" | "exact_element_id_from_actionable_ax_elements"
+                    "element_id"
+                        | "element_id|focused"
+                        | "exact_element_id_from_actionable_ax_elements"
                 );
                 let msg = if is_placeholder {
                     format!(
@@ -915,7 +979,10 @@ pub fn validate_grounded_actions(
     }
     if matches!(
         (&action.action, &action.target),
-        (ActionType::MouseClick | ActionType::MouseDrag, ActionTarget::None)
+        (
+            ActionType::MouseClick | ActionType::MouseDrag,
+            ActionTarget::None
+        )
     ) && action
         .params
         .get("visual_target")
@@ -955,7 +1022,9 @@ pub fn validate_grounded_actions(
             }
             // Allow valid PressElement on any enabled AXPress element present in the snapshot (avoids false rejection when multiple elements share a keyword).
             (ActionType::PressElement, ActionTarget::ElementId { id })
-                if snapshot.elements.iter().any(|e| e.id == *id && e.enabled && e.actions.iter().any(|a| a == "AXPress")) =>
+                if snapshot.elements.iter().any(|e| {
+                    e.id == *id && e.enabled && e.actions.iter().any(|a| a == "AXPress")
+                }) =>
             {
                 action
                     .params
@@ -1038,9 +1107,18 @@ pub fn validate_grounded_actions(
 fn requested_click_target_terms(instruction: &str) -> Vec<String> {
     let mut cleaned = instruction.to_lowercase();
     for suffix in [
-        " on facebook", " in facebook", " on safari", " in safari",
-        " on notion", " in notion", " on youtube", " in youtube",
-        " on google", " in google", " on gmail", " in gmail",
+        " on facebook",
+        " in facebook",
+        " on safari",
+        " in safari",
+        " on notion",
+        " in notion",
+        " on youtube",
+        " in youtube",
+        " on google",
+        " in google",
+        " on gmail",
+        " in gmail",
     ] {
         if let Some(stripped) = cleaned.strip_suffix(suffix) {
             cleaned = stripped.to_string();
@@ -1183,10 +1261,16 @@ pub fn format_full_page_context(snap: &UiSnapshot) -> String {
 }
 
 fn extract_new_labels_from_effect(last_error: Option<&str>) -> Vec<String> {
-    let Some(err) = last_error else { return Vec::new(); };
-    let Some(idx) = err.find("new UI elements appeared: [") else { return Vec::new(); };
+    let Some(err) = last_error else {
+        return Vec::new();
+    };
+    let Some(idx) = err.find("new UI elements appeared: [") else {
+        return Vec::new();
+    };
     let after = &err[idx + "new UI elements appeared: [".len()..];
-    let Some(end) = after.find(']') else { return Vec::new(); };
+    let Some(end) = after.find(']') else {
+        return Vec::new();
+    };
     serde_json::from_str::<Vec<String>>(&format!("[{}]", &after[..end]))
         .unwrap_or_default()
         .into_iter()
@@ -1199,7 +1283,11 @@ fn format_compact_snapshot_for_instruction(snap: &UiSnapshot, instruction: &str)
     format_compact_snapshot_for_instruction_with_effect(snap, instruction, None)
 }
 
-fn format_compact_snapshot_for_instruction_with_effect(snap: &UiSnapshot, instruction: &str, last_error: Option<&str>) -> String {
+fn format_compact_snapshot_for_instruction_with_effect(
+    snap: &UiSnapshot,
+    instruction: &str,
+    last_error: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(256);
     let browser_url = snap
         .elements
@@ -1268,7 +1356,11 @@ fn format_compact_snapshot_for_instruction_with_effect(snap: &UiSnapshot, instru
     }
     out.push_str("\n<ACTIONABLE_AX_ELEMENTS>\n");
     let new_labels = extract_new_labels_from_effect(last_error);
-    out.push_str(&format_actionable_elements_with_new(&snap.elements, instruction, &new_labels));
+    out.push_str(&format_actionable_elements_with_new(
+        &snap.elements,
+        instruction,
+        &new_labels,
+    ));
     out.push_str("\n</ACTIONABLE_AX_ELEMENTS>\n");
     out
 }
@@ -1277,7 +1369,11 @@ fn format_actionable_elements(elements: &[UiElement], instruction: &str) -> Stri
     format_actionable_elements_with_new(elements, instruction, &[])
 }
 
-fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str, new_labels: &[String]) -> String {
+fn format_actionable_elements_with_new(
+    elements: &[UiElement],
+    instruction: &str,
+    new_labels: &[String],
+) -> String {
     let stop_words = [
         "click", "press", "tap", "open", "please", "the", "a", "an", "to", "in", "on", "and", "or",
         "with", "my", "this", "that", "button", "link", "field",
@@ -1327,7 +1423,11 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
         .iter()
         .filter(|e| is_ax_input(e))
         .filter_map(|e| {
-            let v = e.value.as_deref().map(str::trim).filter(|v| !v.is_empty())?;
+            let v = e
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())?;
             let center = e
                 .bounds
                 .as_ref()
@@ -1441,7 +1541,13 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
         if new_labels.is_empty() {
             return false;
         }
-        let lbl = el.title.as_deref().or(el.label.as_deref()).unwrap_or("").trim().to_lowercase();
+        let lbl = el
+            .title
+            .as_deref()
+            .or(el.label.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
         !lbl.is_empty()
             && new_labels.iter().any(|n| {
                 n == &lbl || (n.len() >= 12 && (lbl.starts_with(n.as_str()) || n.starts_with(&lbl)))
@@ -1491,7 +1597,11 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
             ""
         };
         let focus_tag = if element.focused { " focused" } else { "" };
-        let new_tag = if is_newly_appeared(element) { " NEW" } else { "" };
+        let new_tag = if is_newly_appeared(element) {
+            " NEW"
+        } else {
+            ""
+        };
         let parent_tag = element
             .parent_context
             .as_deref()
@@ -1562,7 +1672,10 @@ fn format_actionable_elements_with_new(elements: &[UiElement], instruction: &str
 }
 
 fn is_actionable_ax_element(element: &UiElement) -> bool {
-    if matches!(element.role.as_str(), "AXWebArea" | "AXScrollArea" | "AXSplitGroup" | "AXWindow") {
+    if matches!(
+        element.role.as_str(),
+        "AXWebArea" | "AXScrollArea" | "AXSplitGroup" | "AXWindow"
+    ) {
         return false;
     }
     if matches!(
@@ -1684,15 +1797,22 @@ pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&Visio
         return true;
     }
     if count_interactive_elements(snap) < 5 && ocr_text_count < 5 {
-        let is_typing_cmd = lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
-            matches!(w, "type" | "write" | "enter" | "fill" | "dictate")
-        });
+        let is_typing_cmd = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "type" | "write" | "enter" | "fill" | "dictate"));
         let has_ax_input = snap.elements.iter().any(|e| {
             e.enabled
                 && matches!(
                     e.role.as_str(),
-                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-                        | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox"
+                    "AXTextField"
+                        | "AXTextArea"
+                        | "AXComboBox"
+                        | "AXSearchField"
+                        | "DOM:input"
+                        | "DOM:textarea"
+                        | "DOM:textbox"
+                        | "DOM:searchbox"
+                        | "DOM:combobox"
                 )
         });
         if is_typing_cmd && !has_ax_input {

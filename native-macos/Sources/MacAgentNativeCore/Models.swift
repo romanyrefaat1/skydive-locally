@@ -181,6 +181,7 @@ public struct IpcRequestDTO: Codable {
     public let detail: String?
     public let delay_ms: UInt64?
     public let status: String?
+    public let question: String?
     public let audio_path: String?
     public let include_image: Bool?
     public let request_id: String?

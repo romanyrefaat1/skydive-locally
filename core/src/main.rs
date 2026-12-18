@@ -87,7 +87,8 @@ impl NativeBridge for MockTextEditBridge {
                 window_bounds: None,
                 elements,
                 from_notification: true,
-                visible_windows: vec![], page_ready_state: None,
+                visible_windows: vec![],
+                page_ready_state: None,
             })
         })
     }
@@ -192,7 +193,8 @@ async fn main() {
     let ollama_base =
         std::env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
 
-    let normalizer_prewarm = tokio::task::spawn_blocking(agent_core::router::prewarm_command_normalizer);
+    let normalizer_prewarm =
+        tokio::task::spawn_blocking(agent_core::router::prewarm_command_normalizer);
     let router = build_semantic_router(&omlx_base, &ollama_base).await;
     let _ = normalizer_prewarm.await;
     let loop_cfg = LoopConfig {
@@ -260,24 +262,12 @@ async fn main() {
         println!("[Phase 2] Running planner ({provider}: {model}) for task: {instruction}");
         if provider == "omlx" {
             let planner = Planner::new(OpenAiCompatClient::new(&omlx_base, &model));
-            execute_text_instruction(
-                &instruction,
-                &mut exec,
-                &planner,
-                router.as_ref(),
-                loop_cfg,
-            )
-            .await;
+            execute_text_instruction(&instruction, &mut exec, &planner, router.as_ref(), loop_cfg)
+                .await;
         } else {
             let planner = Planner::new(OllamaClient::new(&ollama_base, &model));
-            execute_text_instruction(
-                &instruction,
-                &mut exec,
-                &planner,
-                router.as_ref(),
-                loop_cfg,
-            )
-            .await;
+            execute_text_instruction(&instruction, &mut exec, &planner, router.as_ref(), loop_cfg)
+                .await;
         }
     } else {
         println!("[Phase 1] Connected to Swift native daemon. Running hardcoded TextEdit demo...");

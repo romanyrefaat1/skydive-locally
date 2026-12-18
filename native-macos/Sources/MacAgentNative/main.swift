@@ -12,7 +12,21 @@ let voiceListener = VoiceListener()
 let observer = AccessibilityObserver()
 let executor = NativeActionExecutor(observer: observer, appIndex: appIndex)
 let inputMonitor = InputMonitor()
-let server = IPCServer(socketPath: socketPath, observer: observer, executor: executor, appIndex: appIndex, voiceListener: voiceListener, inputMonitor: inputMonitor)
+let outputLogPath = ProcessInfo.processInfo.environment["MAC_AGENT_OUTPUT_LOG"] ?? "/tmp/mac-agent-output.log"
+let monitor = AgentMonitorController(logPath: outputLogPath)
+monitor.show()
+let server = IPCServer(
+    socketPath: socketPath,
+    observer: observer,
+    executor: executor,
+    appIndex: appIndex,
+    voiceListener: voiceListener,
+    inputMonitor: inputMonitor,
+    onAgentStatus: { monitor.updateStatus($0) },
+    onUserInputRequest: { question, completion in
+        monitor.requestInput(for: question, completion: completion)
+    }
+)
 
 observer.onSnapshotChanged = { snap in
     guard let data = try? JSONEncoder().encode(snap),
@@ -58,6 +72,7 @@ voiceListener.onFinalTranscript = { text, durationMs in
 }
 
 voiceListener.onStatus = { state, detail in
+    monitor.updateStatus("working|\(detail ?? state)")
     var payload: [String: Any] = [
         "kind": "voice_status",
         "state": state,

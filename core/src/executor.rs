@@ -1,4 +1,4 @@
-use crate::bridge::NativeBridge;
+use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::interrupt::InterruptController;
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::schema::{Action, ActionResult, ActionTarget, ActionType, ExpectedResult, UiSnapshot};
@@ -81,6 +81,49 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 error: Some(reason.to_string()),
             };
         }
+
+        let target = match &action.target {
+            ActionTarget::ElementId { id } => self
+                .cache
+                .current()
+                .and_then(|snapshot| snapshot.elements.iter().find(|element| element.id == *id))
+                .and_then(|element| element.title.as_deref().or(element.label.as_deref()))
+                .unwrap_or("the selected item")
+                .to_string(),
+            ActionTarget::App { bundle_id } => bundle_id.clone(),
+            ActionTarget::MenuPath { path } => path.join(" > "),
+            ActionTarget::Shortcut { keys } => keys.join(" + "),
+            ActionTarget::Som { index } => format!("target {index}"),
+            ActionTarget::Coordinates { .. } => "the selected position".into(),
+            ActionTarget::None => "the current screen".into(),
+        };
+        let activity = match action.action {
+            ActionType::OpenApp => format!(
+                "Opening {}",
+                action
+                    .params
+                    .get("open_target")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(&target)
+            ),
+            ActionType::OpenUrl => format!(
+                "Opening {}",
+                action
+                    .params
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(&target)
+            ),
+            ActionType::MouseClick | ActionType::PressElement => format!("Clicking {target}"),
+            ActionType::TypeText | ActionType::CredentialInput => {
+                format!("Typing into {target}")
+            }
+            ActionType::Scroll => "Scrolling the current screen".into(),
+            ActionType::PressShortcut => format!("Pressing {target}"),
+            ActionType::SelectMenuItem => format!("Opening {target}"),
+            _ => format!("Performing {:?}", action.action),
+        };
+        publish_agent_status(&self.bridge, "working", &activity).await;
 
         if let ActionTarget::ElementId { id } = &action.target {
             if let Err(error) = self.refresh_state(true).await {
@@ -266,7 +309,8 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 "action.verify_postconditions",
                 serde_json::json!({"action_id": action.id}),
             );
-            self.verify_postconditions(&action, before_snap.as_ref()).await
+            self.verify_postconditions(&action, before_snap.as_ref())
+                .await
         };
         let verification_ms = verify_start.elapsed().as_millis() as u64;
         let final_observed = match (observed_value, diff_summary) {
@@ -337,7 +381,8 @@ impl<B: NativeBridge> AgentExecutor<B> {
             let _ = self.bridge.wait_for_screen_settle(160, 650).await;
         }
         let needs_explicit = !is_click_or_drag
-            && (action.action == ActionType::OpenApp || !is_empty_expected(&action.expected_result));
+            && (action.action == ActionType::OpenApp
+                || !is_empty_expected(&action.expected_result));
         let max_attempts = if action.action == ActionType::OpenApp {
             8
         } else if needs_explicit {
@@ -349,11 +394,19 @@ impl<B: NativeBridge> AgentExecutor<B> {
         // Refresh iteratively to catch async app launches / UI updates without arbitrary long sleeps.
         for attempt in 0..max_attempts {
             if attempt > 0 {
-                let wait_ms = if action.action == ActionType::OpenApp { 100 } else { 60 };
+                let wait_ms = if action.action == ActionType::OpenApp {
+                    100
+                } else {
+                    60
+                };
                 tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             }
             if let Err(e) = self.refresh_state(true).await {
-                return (false, Some(format!("Verification refresh failed: {e}")), None);
+                return (
+                    false,
+                    Some(format!("Verification refresh failed: {e}")),
+                    None,
+                );
             }
             if needs_explicit {
                 if let Some(snap) = self.cache.current() {
@@ -373,7 +426,9 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 } else {
                     match matches_expected(snap, action) {
                         Ok(()) => (true, None, diff),
-                        Err(reason) => (false, Some(format!("Postcondition failed: {reason}")), diff),
+                        Err(reason) => {
+                            (false, Some(format!("Postcondition failed: {reason}")), diff)
+                        }
                     }
                 }
             }
@@ -478,7 +533,10 @@ fn summarize_ui_diff(before: Option<&UiSnapshot>, after: Option<&UiSnapshot>) ->
     };
     let mut parts: Vec<String> = Vec::new();
     if b.bundle_id != a.bundle_id {
-        parts.push(format!("active app changed to {} ({})", a.app_name, a.bundle_id));
+        parts.push(format!(
+            "active app changed to {} ({})",
+            a.app_name, a.bundle_id
+        ));
     } else if b.window_title != a.window_title {
         parts.push(format!(
             "window title changed to {:?}",
@@ -509,7 +567,10 @@ fn summarize_ui_diff(before: Option<&UiSnapshot>, after: Option<&UiSnapshot>) ->
     if !added_names.is_empty() {
         let total = added_names.len();
         added_names.truncate(6);
-        parts.push(format!("{total} new UI elements appeared: {:?}", added_names));
+        parts.push(format!(
+            "{total} new UI elements appeared: {:?}",
+            added_names
+        ));
     }
     let removed_count = b
         .elements

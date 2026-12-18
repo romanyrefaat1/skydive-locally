@@ -749,11 +749,37 @@ impl<E: Embedder> SemanticRouter<E> {
                         w.len() >= 3
                             && !matches!(
                                 *w,
-                                "click" | "press" | "tap" | "hit" | "select" | "choose" | "open"
-                                    | "the" | "and" | "for" | "with" | "from" | "into" | "button"
-                                    | "link" | "icon" | "tab" | "what" | "your" | "this" | "that"
-                                    | "facebook" | "safari" | "notion" | "youtube" | "google"
-                                    | "gmail" | "chrome" | "finder" | "page" | "site"
+                                "click"
+                                    | "press"
+                                    | "tap"
+                                    | "hit"
+                                    | "select"
+                                    | "choose"
+                                    | "open"
+                                    | "the"
+                                    | "and"
+                                    | "for"
+                                    | "with"
+                                    | "from"
+                                    | "into"
+                                    | "button"
+                                    | "link"
+                                    | "icon"
+                                    | "tab"
+                                    | "what"
+                                    | "your"
+                                    | "this"
+                                    | "that"
+                                    | "facebook"
+                                    | "safari"
+                                    | "notion"
+                                    | "youtube"
+                                    | "google"
+                                    | "gmail"
+                                    | "chrome"
+                                    | "finder"
+                                    | "page"
+                                    | "site"
                             )
                     })
                     .collect();
@@ -836,11 +862,35 @@ impl<E: Embedder> SemanticRouter<E> {
         let first = lower.split_whitespace().next().unwrap_or("");
         if matches!(
             first,
-            "type" | "write" | "enter" | "open" | "launch" | "visit" | "scroll"
-                | "minimize" | "maximize" | "close" | "quit" | "draw" | "drag"
-                | "search" | "find" | "fill" | "complete" | "submit" | "sign"
-                | "log" | "login" | "authenticate" | "reply" | "post" | "create"
-                | "send" | "delete" | "remove" | "clear"
+            "type"
+                | "write"
+                | "enter"
+                | "open"
+                | "launch"
+                | "visit"
+                | "scroll"
+                | "minimize"
+                | "maximize"
+                | "close"
+                | "quit"
+                | "draw"
+                | "drag"
+                | "search"
+                | "find"
+                | "fill"
+                | "complete"
+                | "submit"
+                | "sign"
+                | "log"
+                | "login"
+                | "authenticate"
+                | "reply"
+                | "post"
+                | "create"
+                | "send"
+                | "delete"
+                | "remove"
+                | "clear"
         ) {
             return None;
         }
@@ -858,7 +908,9 @@ impl<E: Embedder> SemanticRouter<E> {
         );
         let vecs = self.embedder.embed(&[instructed_query]).await.ok()?;
         let qvec = vecs.first()?;
-        let (el, sim) = self.match_ax_element(instruction, qvec, elements, true).await?;
+        let (el, sim) = self
+            .match_ax_element(instruction, qvec, elements, true)
+            .await?;
         if sim < 0.68 {
             return None;
         }
@@ -883,7 +935,12 @@ impl<E: Embedder> SemanticRouter<E> {
             if !el.enabled || !el.actions.iter().any(|a| a == "AXPress") {
                 continue;
             }
-            let raw = el.title.as_deref().or(el.label.as_deref()).unwrap_or("").trim();
+            let raw = el
+                .title
+                .as_deref()
+                .or(el.label.as_deref())
+                .unwrap_or("")
+                .trim();
             if raw.is_empty() {
                 continue;
             }
@@ -923,7 +980,9 @@ impl<E: Embedder> SemanticRouter<E> {
 
         // Collect uncached labels + cleaned query into a single batched embed() call
         let mut to_embed: Vec<String> = Vec::new();
-        let need_clean_query = !use_provided_query_vec && !clean_query.is_empty() && !clean_query.eq_ignore_ascii_case(instruction);
+        let need_clean_query = !use_provided_query_vec
+            && !clean_query.is_empty()
+            && !clean_query.eq_ignore_ascii_case(instruction);
         if need_clean_query {
             to_embed.push(clean_query.clone());
         }
@@ -950,7 +1009,10 @@ impl<E: Embedder> SemanticRouter<E> {
             if cache.len() > 512 {
                 cache.clear();
             }
-            for (lbl, vec) in uncached_labels.into_iter().zip(vecs.into_iter().skip(idx_offset)) {
+            for (lbl, vec) in uncached_labels
+                .into_iter()
+                .zip(vecs.into_iter().skip(idx_offset))
+            {
                 cache.insert(lbl, vec);
             }
         }
@@ -981,7 +1043,19 @@ impl<E: Embedder> SemanticRouter<E> {
                 if wants_compose
                     && matches!(
                         el.role.as_str(),
-                        "AXButton" | "DOM:button" | "DOM:menuitem" | "DOM:tab" | "DOM:select" | "DOM:combobox" | "DOM:option" | "AXTextField" | "AXTextArea" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox"
+                        "AXButton"
+                            | "DOM:button"
+                            | "DOM:menuitem"
+                            | "DOM:tab"
+                            | "DOM:select"
+                            | "DOM:combobox"
+                            | "DOM:option"
+                            | "AXTextField"
+                            | "AXTextArea"
+                            | "DOM:input"
+                            | "DOM:textarea"
+                            | "DOM:textbox"
+                            | "DOM:searchbox"
                     )
                 {
                     sim += 0.04;
@@ -1020,7 +1094,11 @@ impl<E: Embedder> SemanticRouter<E> {
         }
 
         fn elem_label(e: &UiElement) -> &str {
-            e.title.as_deref().or(e.label.as_deref()).unwrap_or("").trim()
+            e.title
+                .as_deref()
+                .or(e.label.as_deref())
+                .unwrap_or("")
+                .trim()
         }
         let is_input_role = |role: &str| -> bool {
             matches!(
@@ -1038,7 +1116,11 @@ impl<E: Embedder> SemanticRouter<E> {
         };
         let is_browser_chrome = |e: &UiElement| -> bool {
             let lbl = elem_label(e).to_ascii_lowercase();
-            let ctx = e.parent_context.as_deref().unwrap_or("").to_ascii_lowercase();
+            let ctx = e
+                .parent_context
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             lbl == "smart search field"
                 || e.identifier.as_deref() == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
                 || ctx == "toolbar"
@@ -1046,7 +1128,11 @@ impl<E: Embedder> SemanticRouter<E> {
                 || ctx.starts_with("toolbar ")
         };
         let is_webpage_control = |e: &UiElement| -> bool {
-            let ctx = e.parent_context.as_deref().unwrap_or("").to_ascii_lowercase();
+            let ctx = e
+                .parent_context
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             e.id.starts_with("dom_") || ctx.contains("webpage")
         };
 
@@ -1115,11 +1201,19 @@ impl<E: Embedder> SemanticRouter<E> {
         let has_webpage = pool.iter().any(|e| is_webpage_control(e));
         let (mut scoped_pool, scope_label, scope_filtered_selected) = if has_chrome && has_webpage {
             if wants_chrome {
-                let filtered: Vec<&UiElement> = pool.iter().copied().filter(|e| is_browser_chrome(e)).collect();
+                let filtered: Vec<&UiElement> = pool
+                    .iter()
+                    .copied()
+                    .filter(|e| is_browser_chrome(e))
+                    .collect();
                 let filtered_out_sel = !filtered.iter().any(|e| e.id == selected_id);
                 (filtered, "browser chrome", filtered_out_sel)
             } else {
-                let filtered: Vec<&UiElement> = pool.iter().copied().filter(|e| is_webpage_control(e)).collect();
+                let filtered: Vec<&UiElement> = pool
+                    .iter()
+                    .copied()
+                    .filter(|e| is_webpage_control(e))
+                    .collect();
                 let filtered_out_sel = !filtered.iter().any(|e| e.id == selected_id);
                 (filtered, "webpage content", filtered_out_sel)
             }
@@ -1258,25 +1352,56 @@ impl<E: Embedder> SemanticRouter<E> {
 fn clean_click_query(instruction: &str) -> String {
     let mut s = instruction.trim().to_lowercase();
     for suffix in [
-        " on facebook", " in facebook", " on safari", " in safari",
-        " on notion", " in notion", " on youtube", " in youtube",
-        " on google", " in google", " on gmail", " in gmail",
+        " on facebook",
+        " in facebook",
+        " on safari",
+        " in safari",
+        " on notion",
+        " in notion",
+        " on youtube",
+        " in youtube",
+        " on google",
+        " in google",
+        " on gmail",
+        " in gmail",
     ] {
         if let Some(stripped) = s.strip_suffix(suffix) {
             s = stripped.to_string();
         } else if let Some(idx) = s.find(suffix) {
             let after = &s[idx + suffix.len()..];
-            if after.trim().trim_matches(|c: char| !c.is_alphanumeric()).is_empty() {
+            if after
+                .trim()
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .is_empty()
+            {
                 s = s[..idx].to_string();
             }
         }
     }
     for prefix in [
-        "please ", "can you ", "let's ", "lets ", "i want you to ",
-        "click on the ", "click on ", "click the ", "click ",
-        "press on the ", "press on ", "press the ", "press ",
-        "tap on the ", "tap on ", "tap the ", "tap ",
-        "hit the ", "hit ", "select the ", "select ", "choose the ", "choose ",
+        "please ",
+        "can you ",
+        "let's ",
+        "lets ",
+        "i want you to ",
+        "click on the ",
+        "click on ",
+        "click the ",
+        "click ",
+        "press on the ",
+        "press on ",
+        "press the ",
+        "press ",
+        "tap on the ",
+        "tap on ",
+        "tap the ",
+        "tap ",
+        "hit the ",
+        "hit ",
+        "select the ",
+        "select ",
+        "choose the ",
+        "choose ",
     ] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest.to_string();
@@ -1558,9 +1683,12 @@ pub fn extract_explicit_url(instruction: &str) -> Option<String> {
 pub fn extract_spotlight_query(instruction: &str) -> Option<String> {
     let lower = instruction.trim().to_lowercase();
     let padded = format!(" {lower} ");
-    if [" and ", " then ", " after ", " before ", " in ", " on ", " for ", " from ", " inside ", " of ", " the "]
-        .iter()
-        .any(|sep| padded.contains(sep))
+    if [
+        " and ", " then ", " after ", " before ", " in ", " on ", " for ", " from ", " inside ",
+        " of ", " the ",
+    ]
+    .iter()
+    .any(|sep| padded.contains(sep))
     {
         return None;
     }
@@ -1649,7 +1777,10 @@ pub fn extract_safari_search_query(instruction: &str) -> Option<String> {
         .filter(|w| !w.is_empty())
         .collect();
     let first = *words.first()?;
-    if !matches!(first, "open" | "launch" | "switch" | "go" | "visit" | "start") {
+    if !matches!(
+        first,
+        "open" | "launch" | "switch" | "go" | "visit" | "start"
+    ) {
         return None;
     }
     if extract_web_url(instruction).is_some() {
@@ -1661,8 +1792,20 @@ pub fn extract_safari_search_query(instruction: &str) -> Option<String> {
         .filter(|w| {
             !matches!(
                 *w,
-                "open" | "launch" | "switch" | "go" | "to" | "visit" | "start" | "the" | "app"
-                    | "website" | "site" | "page" | "in" | "safari"
+                "open"
+                    | "launch"
+                    | "switch"
+                    | "go"
+                    | "to"
+                    | "visit"
+                    | "start"
+                    | "the"
+                    | "app"
+                    | "website"
+                    | "site"
+                    | "page"
+                    | "in"
+                    | "safari"
             )
         })
         .collect();
@@ -1771,15 +1914,28 @@ pub fn try_ax_dom_click_route(
 
     let mut cleaned_lower = lower.replace("'s", "").replace("’s", "");
     for suffix in [
-        " on facebook", " in facebook", " on safari", " in safari",
-        " on notion", " in notion", " on youtube", " in youtube",
-        " on google", " in google", " on gmail", " in gmail",
+        " on facebook",
+        " in facebook",
+        " on safari",
+        " in safari",
+        " on notion",
+        " in notion",
+        " on youtube",
+        " in youtube",
+        " on google",
+        " in google",
+        " on gmail",
+        " in gmail",
     ] {
         if let Some(stripped) = cleaned_lower.strip_suffix(suffix) {
             cleaned_lower = stripped.to_string();
         } else if let Some(idx) = cleaned_lower.find(suffix) {
             let after = &cleaned_lower[idx + suffix.len()..];
-            if after.trim().trim_matches(|c: char| !c.is_alphanumeric()).is_empty() {
+            if after
+                .trim()
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .is_empty()
+            {
                 cleaned_lower = cleaned_lower[..idx].to_string();
             }
         }
@@ -1799,9 +1955,28 @@ pub fn try_ax_dom_click_route(
         let first_word = words.first().map(|s| s.as_str()).unwrap_or("");
         let is_non_click_verb = matches!(
             first_word,
-            "open" | "launch" | "visit" | "go" | "type" | "write" | "enter" | "scroll"
-                | "search" | "find" | "close" | "quit" | "minimize" | "maximize"
-                | "draw" | "drag" | "copy" | "paste" | "undo" | "save" | "reply" | "ask"
+            "open"
+                | "launch"
+                | "visit"
+                | "go"
+                | "type"
+                | "write"
+                | "enter"
+                | "scroll"
+                | "search"
+                | "find"
+                | "close"
+                | "quit"
+                | "minimize"
+                | "maximize"
+                | "draw"
+                | "drag"
+                | "copy"
+                | "paste"
+                | "undo"
+                | "save"
+                | "reply"
+                | "ask"
         );
         if is_non_click_verb || words.len() > 6 {
             return None;
@@ -1814,10 +1989,37 @@ pub fn try_ax_dom_click_route(
             w.len() >= 2
                 && !matches!(
                     w.as_str(),
-                    "click" | "press" | "tap" | "hit" | "select" | "choose" | "on" | "the"
-                        | "a" | "an" | "to" | "in" | "at" | "my" | "your" | "button" | "link"
-                        | "icon" | "field" | "box" | "bar" | "left" | "right" | "top" | "bottom"
-                        | "sidebar" | "toolbar" | "panel" | "window" | "screen" | "page"
+                    "click"
+                        | "press"
+                        | "tap"
+                        | "hit"
+                        | "select"
+                        | "choose"
+                        | "on"
+                        | "the"
+                        | "a"
+                        | "an"
+                        | "to"
+                        | "in"
+                        | "at"
+                        | "my"
+                        | "your"
+                        | "button"
+                        | "link"
+                        | "icon"
+                        | "field"
+                        | "box"
+                        | "bar"
+                        | "left"
+                        | "right"
+                        | "top"
+                        | "bottom"
+                        | "sidebar"
+                        | "toolbar"
+                        | "panel"
+                        | "window"
+                        | "screen"
+                        | "page"
                 )
         })
         .cloned()
@@ -1868,7 +2070,9 @@ pub fn try_ax_dom_click_route(
             if target_words.len() == 1 && matched == 0 {
                 continue;
             }
-            if target_words.len() >= 2 && (matched < 2 || (matched as f32 / target_words.len() as f32) < 0.65) {
+            if target_words.len() >= 2
+                && (matched < 2 || (matched as f32 / target_words.len() as f32) < 0.65)
+            {
                 continue;
             }
         }
@@ -1969,7 +2173,10 @@ pub async fn try_deterministic_route<B: NativeBridge>(
     // -1. Fast window tiling ("tile left", "tilt right", "snap window left", "tilt")
     if words.len() <= 5
         && words.iter().any(|w| matches!(*w, "tile" | "tilt" | "snap"))
-        && (words.iter().any(|w| matches!(*w, "left" | "right" | "window")) || words.len() == 1)
+        && (words
+            .iter()
+            .any(|w| matches!(*w, "left" | "right" | "window"))
+            || words.len() == 1)
     {
         let is_right = words.iter().any(|w| *w == "right");
         let (intent, id, op) = if is_right {
@@ -2102,12 +2309,20 @@ pub async fn try_deterministic_route<B: NativeBridge>(
                     })
                 })
         } else {
-            snap.elements
-                .iter()
-                .find(|e| {
-                    e.focused
-                        && matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox")
-                })
+            snap.elements.iter().find(|e| {
+                e.focused
+                    && matches!(
+                        e.role.as_str(),
+                        "AXTextArea"
+                            | "AXTextField"
+                            | "AXComboBox"
+                            | "DOM:input"
+                            | "DOM:textarea"
+                            | "DOM:textbox"
+                            | "DOM:searchbox"
+                            | "DOM:combobox"
+                    )
+            })
         };
         if target.is_none() {
             return None;
@@ -2152,7 +2367,10 @@ pub async fn try_deterministic_route<B: NativeBridge>(
     }
 
     // 3. Common shortcuts & scroll
-    if (lower.contains("new tab") || lower.contains("open a new tab") || lower.contains("open new tab") || lower.contains("create tab"))
+    if (lower.contains("new tab")
+        || lower.contains("open a new tab")
+        || lower.contains("open new tab")
+        || lower.contains("create tab"))
         && !lower.contains("close")
     {
         return Some(RouteMatch {
@@ -2207,8 +2425,20 @@ pub fn extract_write_with_field(instruction: &str) -> Option<(Option<String>, St
             .trim();
         if !payload.is_empty() {
             let field_hint = [
-                "subject", "title", "body", "message", "recipient", "to", "email", "name",
-                "search", "query", "password", "username", "comment", "note",
+                "subject",
+                "title",
+                "body",
+                "message",
+                "recipient",
+                "to",
+                "email",
+                "name",
+                "search",
+                "query",
+                "password",
+                "username",
+                "comment",
+                "note",
             ]
             .iter()
             .find(|&&kw| head.split(|c: char| !c.is_alphanumeric()).any(|w| w == kw))

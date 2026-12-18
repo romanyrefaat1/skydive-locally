@@ -1,4 +1,4 @@
-use crate::bridge::NativeBridge;
+use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::executor::AgentExecutor;
 use crate::llm::{LlmClient, VlmClient};
 use crate::macro_cache::MacroCache;
@@ -88,6 +88,7 @@ pub async fn run_task_loop_with_ocr_and_router<
 ) -> TaskOutcome {
     let task_timing = TimingScope::new("agent_task", serde_json::json!({"source": "task_loop"}));
     let task_id = task_timing.task_id();
+    publish_agent_status(exec.bridge(), "working", "Summarizing the screen").await;
     exec.policy_mut().reset_task();
     exec.interrupts().reset_all();
     let mut last_error: Option<String> = None;
@@ -113,6 +114,12 @@ pub async fn run_task_loop_with_ocr_and_router<
     let vlm_client = VlmClient::discover_omlx(&base_url).await;
 
     for turn in 0..cfg.max_turns {
+        publish_agent_status(
+            exec.bridge(),
+            "working",
+            "Summarizing the screen and planning the next step",
+        )
+        .await;
         if let Err(reason) = exec.interrupts().check() {
             return TaskOutcome {
                 completed: false,
@@ -178,7 +185,8 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 .unwrap_or("")
                                 .trim();
                             label.eq_ignore_ascii_case("smart search field")
-                                || e.identifier.as_deref() == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
+                                || e.identifier.as_deref()
+                                    == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
                         })
                         .and_then(|e| e.value.as_deref())
                         .map(str::trim)
@@ -194,11 +202,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                         s.elements
                             .iter()
                             .map(|e| {
-                                let label = e
-                                    .title
-                                    .as_deref()
-                                    .or(e.label.as_deref())
-                                    .unwrap_or("");
+                                let label = e.title.as_deref().or(e.label.as_deref()).unwrap_or("");
                                 format!("{}|{}|{}", e.role, label, e.value.as_deref().unwrap_or(""))
                             })
                             .collect::<Vec<_>>()
@@ -236,9 +240,9 @@ pub async fn run_task_loop_with_ocr_and_router<
             && navigation_precedes_interaction(active_instruction)
             && !exec.cache().current().is_some_and(|s| {
                 !has_actionable_ax_elements(s)
-                    && last_error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("ALREADY active") || e.contains("does not support AXPress"))
+                    && last_error.as_deref().is_some_and(|e| {
+                        e.contains("ALREADY active") || e.contains("does not support AXPress")
+                    })
             });
         let target_needs_visual = exec
             .cache()
@@ -402,10 +406,8 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     generated.len()
                                 ));
                             } else {
-                                last_error = Some(format!(
-                                    "writing_llm inject failed: {:?}",
-                                    res.error
-                                ));
+                                last_error =
+                                    Some(format!("writing_llm inject failed: {:?}", res.error));
                             }
                         }
                         Ok(Ok(_)) => {
@@ -441,8 +443,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let image = capture.image_base64.as_deref().ok_or_else(|| {
                     crate::llm::LlmError::Provider("UI-TARS screenshot image is unavailable".into())
                 })?;
-                let targets =
-                    crate::ui_tars::select_visual_targets(capture, &state_snapshot, active_instruction);
+                let targets = crate::ui_tars::select_visual_targets(
+                    capture,
+                    &state_snapshot,
+                    active_instruction,
+                );
                 if targets.is_empty() {
                     return Err(crate::llm::LlmError::InvalidJson(
                         "UI-TARS found no numbered visual targets to act on".into(),
@@ -452,24 +457,36 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let response = vlm
                     .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
                     .await?;
-                let parsed = match crate::ui_tars::parse_ui_tars_response(&response.raw_text, capture, &targets) {
+                let parsed = match crate::ui_tars::parse_ui_tars_response(
+                    &response.raw_text,
+                    capture,
+                    &targets,
+                ) {
                     Ok(decision) => decision,
                     Err(err) if err.contains("not in the supplied target list") => {
-                        let valid_ids: Vec<String> = targets.iter().map(|t| t.index.to_string()).collect();
+                        let valid_ids: Vec<String> =
+                            targets.iter().map(|t| t.index.to_string()).collect();
                         let retry_prompt = format!(
                             "{prompt}\nPREVIOUS ERROR: {err}. Pick ONLY from these valid target numbers: {} (or output done/wait/scroll).",
                             valid_ids.join(", ")
                         );
                         let retry_resp = vlm
-                            .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &retry_prompt, image)
+                            .complete_ui_tars_action(
+                                crate::ui_tars::SYSTEM_PROMPT,
+                                &retry_prompt,
+                                image,
+                            )
                             .await?;
-                        crate::ui_tars::parse_ui_tars_response(&retry_resp.raw_text, capture, &targets)
-                            .map_err(crate::llm::LlmError::InvalidJson)?
+                        crate::ui_tars::parse_ui_tars_response(
+                            &retry_resp.raw_text,
+                            capture,
+                            &targets,
+                        )
+                        .map_err(crate::llm::LlmError::InvalidJson)?
                     }
                     Err(err) => return Err(crate::llm::LlmError::InvalidJson(err)),
                 };
-                match parsed
-                {
+                match parsed {
                     crate::ui_tars::UiTarsDecision::Finished(summary) => {
                         Ok(PlannedTurn::Finished(summary))
                     }
@@ -492,8 +509,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     )),
                 }
             } else {
-                let (action_tx, mut action_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<Action>();
+                let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
                 let mut stream_cache = crate::state::StateCache::new();
                 stream_cache.update(state_snapshot.clone());
                 let stream_fut = planner.plan_with_ocr_streaming(
@@ -580,16 +596,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                         if hit_ungrounded
                             || needs_grounding
                             || invalid_element
-                            || matches!(
-                                action.action,
-                                ActionType::OpenApp | ActionType::ObserveUi
-                            )
+                            || matches!(action.action, ActionType::OpenApp | ActionType::ObserveUi)
                         {
                             hit_ungrounded = true;
                             continue;
                         }
                         exec.interrupts().resume_from_pause();
-                        let is_nav = matches!(action.action, ActionType::OpenApp | ActionType::OpenUrl);
+                        let is_nav =
+                            matches!(action.action, ActionType::OpenApp | ActionType::OpenUrl);
                         let res = exec.execute(action.clone()).await;
                         let ok = res.success && res.verified;
                         early_results.push((action, res));
@@ -712,7 +726,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                 if consecutive_waits >= MAX_CONSECUTIVE_WAITS && already_settled {
                     return TaskOutcome {
                         completed: false,
-                        summary: "Stopped: screen is settled and model repeatedly waited without acting".into(),
+                        summary:
+                            "Stopped: screen is settled and model repeatedly waited without acting"
+                                .into(),
                         steps_taken,
                         replans,
                     };
@@ -730,13 +746,15 @@ pub async fn run_task_loop_with_ocr_and_router<
                     ));
                     continue;
                 }
+                let summary = if summary.is_empty() {
+                    "UI-TARS reported the task complete".into()
+                } else {
+                    summary
+                };
+                publish_agent_status(exec.bridge(), "reply", &summary).await;
                 return TaskOutcome {
                     completed: true,
-                    summary: if summary.is_empty() {
-                        "UI-TARS reported the task complete".into()
-                    } else {
-                        summary
-                    },
+                    summary,
                     steps_taken,
                     replans,
                 };
@@ -753,7 +771,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let planner_error = format!("Planner error: {e}");
                 if use_vlm_tier2 {
                     replans += 1;
-                    if last_error.as_deref() == Some(planner_error.as_str()) || replans > cfg.max_replans {
+                    if last_error.as_deref() == Some(planner_error.as_str())
+                        || replans > cfg.max_replans
+                    {
                         return TaskOutcome {
                             completed: false,
                             summary: format!("UI-TARS visual action failed: {e}"),
@@ -822,18 +842,20 @@ pub async fn run_task_loop_with_ocr_and_router<
         }
 
         let turn_had_nav_or_click = executed_actions.len() > executed_actions_before_turn
-            && executed_actions[executed_actions_before_turn..].iter().any(|a| {
-                matches!(
-                    a.action,
-                    ActionType::PressElement
-                        | ActionType::OpenUrl
-                        | ActionType::OpenApp
-                        | ActionType::PressShortcut
-                        | ActionType::SelectMenuItem
-                        | ActionType::MouseClick
-                        | ActionType::SubmitForm
-                )
-            });
+            && executed_actions[executed_actions_before_turn..]
+                .iter()
+                .any(|a| {
+                    matches!(
+                        a.action,
+                        ActionType::PressElement
+                            | ActionType::OpenUrl
+                            | ActionType::OpenApp
+                            | ActionType::PressShortcut
+                            | ActionType::SelectMenuItem
+                            | ActionType::MouseClick
+                            | ActionType::SubmitForm
+                    )
+                });
         if (!plan_out.plan.done || turn_had_nav_or_click)
             && plan_out.plan.actions.is_empty()
             && executed_actions.len() > executed_actions_before_turn
@@ -856,7 +878,10 @@ pub async fn run_task_loop_with_ocr_and_router<
             let same_as_prev_noop = executed_actions.len() >= 2
                 && executed_actions[executed_actions.len() - 1].target
                     == executed_actions[executed_actions.len() - 2].target
-                && matches!(executed_actions.last().map(|a| a.action), Some(ActionType::PressElement));
+                && matches!(
+                    executed_actions.last().map(|a| a.action),
+                    Some(ActionType::PressElement)
+                );
             if same_as_prev_noop {
                 last_error = Some(format!(
                     "You ALREADY pressed {} and the screen did not change. Do NOT press it again; pick a DIFFERENT element (e.g. a menu, AXPopUpButton, or sidebar button).",
@@ -1001,7 +1026,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                 break;
             }
             if let Some(r) = router {
-                if matches!(action.action, ActionType::TypeText | ActionType::PressElement) {
+                if matches!(
+                    action.action,
+                    ActionType::TypeText | ActionType::PressElement
+                ) {
                     if let ActionTarget::ElementId { id } = &action.target {
                         let text_payload = action.params.get("text").and_then(|v| v.as_str());
                         if let Some(better) = r
@@ -1022,7 +1050,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 .find(|e| e.id == *id)
                                 .and_then(|e| e.title.as_deref().or(e.label.as_deref()))
                                 .unwrap_or("");
-                            let new_lbl = better.title.as_deref().or(better.label.as_deref()).unwrap_or("");
+                            let new_lbl = better
+                                .title
+                                .as_deref()
+                                .or(better.label.as_deref())
+                                .unwrap_or("");
                             println!(
                                 "[ScopeEmbed] Rerouted {:?} {} ({:?}) -> {} ({:?})",
                                 action.action, id, old_lbl, better.id, new_lbl
@@ -1056,17 +1088,16 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 let is_addr = label.eq_ignore_ascii_case("smart search field")
                                     || e.identifier.as_deref()
                                         == Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD");
-                                let is_search_input = matches!(
-                                    e.role.as_str(),
-                                    "AXSearchField" | "DOM:searchbox"
-                                ) || (matches!(
-                                    e.role.as_str(),
-                                    "AXTextField"
-                                        | "AXComboBox"
-                                        | "DOM:combobox"
-                                        | "DOM:input"
-                                        | "DOM:textbox"
-                                ) && label_lower.contains("search"));
+                                let is_search_input =
+                                    matches!(e.role.as_str(), "AXSearchField" | "DOM:searchbox")
+                                        || (matches!(
+                                            e.role.as_str(),
+                                            "AXTextField"
+                                                | "AXComboBox"
+                                                | "DOM:combobox"
+                                                | "DOM:input"
+                                                | "DOM:textbox"
+                                        ) && label_lower.contains("search"));
                                 let has_value = e
                                     .value
                                     .as_deref()
@@ -1109,7 +1140,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     bundle_id: state_snapshot.bundle_id.clone(),
                                 };
                                 action.params.clear();
-                                action.params.insert("url".into(), serde_json::json!(url_str));
+                                action
+                                    .params
+                                    .insert("url".into(), serde_json::json!(url_str));
                             } else {
                                 action
                                     .params
@@ -1131,6 +1164,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     .filter(|s| !s.is_empty())
                     .unwrap_or(plan_out.plan.summary.as_str())
                     .to_string();
+                publish_agent_status(exec.bridge(), "question", &question).await;
                 return TaskOutcome {
                     completed: false,
                     summary: format!("Clarification needed: {question}"),
@@ -1147,6 +1181,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     .filter(|s| !s.is_empty())
                     .unwrap_or(plan_out.plan.summary.as_str())
                     .to_string();
+                publish_agent_status(exec.bridge(), "reply", &reply_text).await;
                 return TaskOutcome {
                     completed: true,
                     summary: reply_text,
@@ -1157,41 +1192,67 @@ pub async fn run_task_loop_with_ocr_and_router<
             let mut action = action;
             let mut resolved_open_target = false;
             if action.action == ActionType::OpenApp {
-                if let Some(target_raw) = action.params.get("open_target").and_then(|v| v.as_str()).map(str::to_string) {
+                if let Some(target_raw) = action
+                    .params
+                    .get("open_target")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
                     let matched_bundle = crate::router::cached_list_apps(exec.bridge())
                         .await
                         .ok()
                         .and_then(|apps| crate::router::match_installed_app(&target_raw, &apps))
                         .map(|app| app.bundle_id);
                     if let Some(bundle_id) = matched_bundle {
-                        println!("[Open] Matched installed app '{}' -> {}", target_raw, bundle_id);
+                        println!(
+                            "[Open] Matched installed app '{}' -> {}",
+                            target_raw, bundle_id
+                        );
                         action.target = ActionTarget::App { bundle_id };
                         action.params.remove("open_target");
                         resolved_open_target = true;
                     } else if let Some(direct_url) = crate::router::extract_web_url(&target_raw) {
-                        println!("[Open] Matched direct URL '{}' -> {}", target_raw, direct_url);
+                        println!(
+                            "[Open] Matched direct URL '{}' -> {}",
+                            target_raw, direct_url
+                        );
                         action.action = ActionType::OpenUrl;
-                        action.target = ActionTarget::App { bundle_id: "com.apple.Safari".into() };
+                        action.target = ActionTarget::App {
+                            bundle_id: "com.apple.Safari".into(),
+                        };
                         action.params.remove("open_target");
-                        action.params.insert("url".into(), serde_json::json!(direct_url));
+                        action
+                            .params
+                            .insert("url".into(), serde_json::json!(direct_url));
                         resolved_open_target = true;
                     } else {
                         let encoded: String = target_raw
                             .bytes()
                             .flat_map(|b| match b {
-                                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+                                b'A'..=b'Z'
+                                | b'a'..=b'z'
+                                | b'0'..=b'9'
+                                | b'-'
+                                | b'_'
+                                | b'.'
+                                | b'~' => vec![b as char],
                                 b' ' => vec!['+'],
                                 _ => format!("%{:02X}", b).chars().collect(),
                             })
                             .collect();
                         let search_url = format!("https://www.google.com/search?q={encoded}");
-                        println!("[Open] App '{}' not found -> Google lookup: {}", target_raw, search_url);
+                        println!(
+                            "[Open] App '{}' not found -> Google lookup: {}",
+                            target_raw, search_url
+                        );
                         let mut p = std::collections::BTreeMap::new();
                         p.insert("url".into(), serde_json::json!(search_url));
                         let open_search = Action {
                             id: format!("{}_google_search", action.id),
                             action: ActionType::OpenUrl,
-                            target: ActionTarget::App { bundle_id: "com.apple.Safari".into() },
+                            target: ActionTarget::App {
+                                bundle_id: "com.apple.Safari".into(),
+                            },
                             params: p,
                             preconditions: crate::schema::Precondition::default(),
                             expected_result: crate::schema::ExpectedResult::default(),
@@ -1199,7 +1260,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                         let search_res = exec.execute(open_search).await;
                         if !search_res.success || !search_res.verified {
                             replans += 1;
-                            last_error = Some(format!("Google lookup failed for '{}': {:?}", target_raw, search_res.error));
+                            last_error = Some(format!(
+                                "Google lookup failed for '{}': {:?}",
+                                target_raw, search_res.error
+                            ));
                             batch_failed = true;
                             break;
                         }
@@ -1251,7 +1315,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                         .current()
                         .map(|s| {
                             s.bundle_id == *bundle_id
-                                && (s.window_title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                                && (s
+                                    .window_title
+                                    .as_deref()
+                                    .is_some_and(|t| !t.trim().is_empty())
                                     || !s.elements.is_empty())
                         })
                         .unwrap_or(false);
@@ -1392,7 +1459,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                         .filter(|s| !s.is_empty())
                         .map(|s| s.chars().take(48).collect::<String>()),
                 };
-                if matches!(action.action, ActionType::MouseClick | ActionType::PressElement) {
+                if matches!(
+                    action.action,
+                    ActionType::MouseClick | ActionType::PressElement
+                ) {
                     let target_desc = match &action.target {
                         ActionTarget::ElementId { id } => id.clone(),
                         _ => target_label.clone().unwrap_or_default(),
@@ -1427,7 +1497,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                         if alternating_label_loop || repeated_label_count >= 3 {
                             return TaskOutcome {
                                 completed: false,
-                                summary: format!("Stopped after detecting navigation loop on {lbl:?}"),
+                                summary: format!(
+                                    "Stopped after detecting navigation loop on {lbl:?}"
+                                ),
                                 steps_taken,
                                 replans,
                             };
@@ -1447,20 +1519,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                         let typed = action.params.get("text").and_then(|v| v.as_str());
                         match (target_label.as_deref(), typed) {
                             (Some(lbl), Some(t))
-                                if matches!(
-                                    action.action,
-                                    ActionType::TypeText
-                                ) =>
+                                if matches!(action.action, ActionType::TypeText) =>
                             {
                                 format!("{:?}@{}({lbl:?}, text={t:?})", action.action, id)
                             }
                             (Some(lbl), _) => format!("{:?}@{}({lbl:?})", action.action, id),
-                            (None, Some(t))
-                                if matches!(
-                                    action.action,
-                                    ActionType::TypeText
-                                ) =>
-                            {
+                            (None, Some(t)) if matches!(action.action, ActionType::TypeText) => {
                                 format!("{:?}@{}(text={t:?})", action.action, id)
                             }
                             _ => format!("{:?}@{}", action.action, id),
@@ -1482,13 +1546,27 @@ pub async fn run_task_loop_with_ocr_and_router<
                     .rev()
                     .collect();
                 let last_effect_msg = match effect {
-                    Some(e) if e.starts_with("Effect: ") => format!("{} | History: [{}] (do not repeat)", e, recent_hist.join(", ")),
-                    Some(e) => format!("Effect: {} | History: [{}] (do not repeat)", e, recent_hist.join(", ")),
-                    None => format!("Effect: executed | History: [{}] (do not repeat)", recent_hist.join(", ")),
+                    Some(e) if e.starts_with("Effect: ") => format!(
+                        "{} | History: [{}] (do not repeat)",
+                        e,
+                        recent_hist.join(", ")
+                    ),
+                    Some(e) => format!(
+                        "Effect: {} | History: [{}] (do not repeat)",
+                        e,
+                        recent_hist.join(", ")
+                    ),
+                    None => format!(
+                        "Effect: executed | History: [{}] (do not repeat)",
+                        recent_hist.join(", ")
+                    ),
                 };
                 last_error = Some(last_effect_msg);
                 let _ = should_settle;
-                if matches!(action_type_for_nav_check, ActionType::OpenApp | ActionType::OpenUrl) {
+                if matches!(
+                    action_type_for_nav_check,
+                    ActionType::OpenApp | ActionType::OpenUrl
+                ) {
                     break;
                 }
             }
@@ -1545,8 +1623,10 @@ async fn ground_visual_targets_if_needed<B: NativeBridge>(
         }
     }
     let needs_point_grounding = plan_out.plan.actions.iter().any(|action| {
-        matches!(action.action, ActionType::MouseClick | ActionType::MouseDrag)
-            && matches!(action.target, ActionTarget::None)
+        matches!(
+            action.action,
+            ActionType::MouseClick | ActionType::MouseDrag
+        ) && matches!(action.target, ActionTarget::None)
             && action
                 .params
                 .get("visual_target")
@@ -1595,7 +1675,10 @@ async fn ground_visual_targets_if_needed<B: NativeBridge>(
     };
 
     for action in plan_out.plan.actions.iter_mut() {
-        if !matches!(action.action, ActionType::MouseClick | ActionType::MouseDrag) {
+        if !matches!(
+            action.action,
+            ActionType::MouseClick | ActionType::MouseDrag
+        ) {
             continue;
         }
         let Some(desc) = action
@@ -1649,10 +1732,40 @@ async fn ground_visual_targets_if_needed<B: NativeBridge>(
 
 fn instruction_requests_ui_action(instruction: &str) -> bool {
     const ACTION_WORDS: &[&str] = &[
-        "click", "press", "tap", "open", "launch", "switch", "focus", "go", "navigate", "type",
-        "write", "fill", "enter", "select", "scroll", "drag", "create", "compose", "delete",
-        "send", "log", "login", "sign", "signin", "authenticate", "submit", "search", "find",
-        "upload", "download", "enable", "disable", "turn", "close",
+        "click",
+        "press",
+        "tap",
+        "open",
+        "launch",
+        "switch",
+        "focus",
+        "go",
+        "navigate",
+        "type",
+        "write",
+        "fill",
+        "enter",
+        "select",
+        "scroll",
+        "drag",
+        "create",
+        "compose",
+        "delete",
+        "send",
+        "log",
+        "login",
+        "sign",
+        "signin",
+        "authenticate",
+        "submit",
+        "search",
+        "find",
+        "upload",
+        "download",
+        "enable",
+        "disable",
+        "turn",
+        "close",
     ];
     instruction
         .split(|c: char| !c.is_alphanumeric())

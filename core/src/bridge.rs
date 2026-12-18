@@ -55,6 +55,16 @@ pub trait NativeBridge: Send + Sync {
         delay_ms: u64,
     ) -> BoxFuture<'_, Result<bool, BridgeError>>;
     fn set_agent_status(&self, status: String) -> BoxFuture<'_, Result<(), BridgeError>>;
+    fn request_user_input(
+        &self,
+        _question: String,
+    ) -> BoxFuture<'_, Result<Option<String>, BridgeError>> {
+        Box::pin(async {
+            Err(BridgeError::Remote(
+                "Text input is not supported by this bridge".into(),
+            ))
+        })
+    }
     fn start_voice(&self) -> BoxFuture<'_, Result<(), BridgeError>> {
         Box::pin(async {
             Err(BridgeError::Remote(
@@ -109,6 +119,13 @@ pub trait NativeBridge: Send + Sync {
                 elapsed_ms: 0,
             })
         })
+    }
+}
+
+pub async fn publish_agent_status<B: NativeBridge>(bridge: &B, state: &str, detail: &str) {
+    let status = format!("{state}|{detail}");
+    if let Err(error) = bridge.set_agent_status(status).await {
+        eprintln!("[Monitor] Failed to update activity: {error}");
     }
 }
 
@@ -358,6 +375,31 @@ impl NativeBridge for UdsNativeBridge {
             self.send_request(id.clone(), IpcRequest::SetAgentStatus { id, status })
                 .await?;
             Ok(())
+        })
+    }
+
+    fn request_user_input(
+        &self,
+        question: String,
+    ) -> BoxFuture<'_, Result<Option<String>, BridgeError>> {
+        Box::pin(async move {
+            let id = self.alloc_id();
+            let payload = self
+                .send_request(id.clone(), IpcRequest::RequestUserInput { id, question })
+                .await?
+                .ok_or_else(|| BridgeError::Remote("Missing user input response".into()))?;
+            if payload
+                .get("cancelled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Ok(None);
+            }
+            payload
+                .get("answer")
+                .and_then(serde_json::Value::as_str)
+                .map(|answer| Some(answer.to_string()))
+                .ok_or_else(|| BridgeError::Remote("Missing user answer".into()))
         })
     }
 

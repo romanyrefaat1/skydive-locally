@@ -120,7 +120,10 @@ impl StreamingActionExtractor {
         self.buf.push_str(delta);
 
         let trimmed_start = self.buf.trim_start();
-        if !self.in_actions_array && !trimmed_start.starts_with('{') && !trimmed_start.starts_with("```") {
+        if !self.in_actions_array
+            && !trimmed_start.starts_with('{')
+            && !trimmed_start.starts_with("```")
+        {
             let trimmed_lower = trimmed_start.to_lowercase();
             // Do not stream-execute multi-line escalate/writing_llm blocks line-by-line; wait for completion.
             if trimmed_lower.starts_with("escalate")
@@ -206,7 +209,9 @@ impl StreamingActionExtractor {
                         if self.depth == 0 {
                             if let Some(start) = self.obj_start.take() {
                                 let slice = &self.buf[start..=abs_idx];
-                                if let Ok(action) = serde_json::from_str::<crate::schema::Action>(slice) {
+                                if let Ok(action) =
+                                    serde_json::from_str::<crate::schema::Action>(slice)
+                                {
                                     out.push(action);
                                 }
                             }
@@ -543,7 +548,8 @@ impl OpenAiCompatClient {
                             .and_then(|c| c.as_str())
                         {
                             raw_text.push_str(delta);
-                            if let (Some(ext), Some(tx)) = (extractor.as_mut(), action_tx.as_ref()) {
+                            if let (Some(ext), Some(tx)) = (extractor.as_mut(), action_tx.as_ref())
+                            {
                                 for action in ext.push(delta) {
                                     let _ = tx.send(action);
                                 }
@@ -566,7 +572,9 @@ impl OpenAiCompatClient {
                                 .and_then(|c| c.as_str())
                             {
                                 raw_text.push_str(delta);
-                                if let (Some(ext), Some(tx)) = (extractor.as_mut(), action_tx.as_ref()) {
+                                if let (Some(ext), Some(tx)) =
+                                    (extractor.as_mut(), action_tx.as_ref())
+                                {
                                     for action in ext.push(delta) {
                                         let _ = tx.send(action);
                                     }
@@ -840,7 +848,10 @@ impl VlmClient {
                     } else {
                         1
                     }
-                } else if l.contains("qwen3.5") || l.contains("qwen3-vl") || l.contains("qwen2.5-vl") {
+                } else if l.contains("qwen3.5")
+                    || l.contains("qwen3-vl")
+                    || l.contains("qwen2.5-vl")
+                {
                     0
                 } else if l.contains("ui-tars") || l.contains("ui_tars") || l.contains("showui") {
                     2
@@ -1076,7 +1087,10 @@ impl VlmClient {
         log_llm_request(
             "visual-grounding-point",
             &self.model,
-            &format!("target={target_description:?} [image {} bytes]", image_base64.len()),
+            &format!(
+                "target={target_description:?} [image {} bytes]",
+                image_base64.len()
+            ),
         );
         let start = Instant::now();
         let mut req = self
@@ -1111,7 +1125,12 @@ impl VlmClient {
                 LlmError::InvalidJson("Missing choices[0].message.content in VLM response".into())
             })?
             .to_string();
-        log_llm_response("visual-grounding-point", &self.model, &raw_text, inference_ms);
+        log_llm_response(
+            "visual-grounding-point",
+            &self.model,
+            &raw_text,
+            inference_ms,
+        );
         let (x, y) = parse_point_response(&raw_text).ok_or_else(|| {
             LlmError::InvalidJson(format!(
                 "VLM point grounding returned unparseable coordinates: {raw_text}"
@@ -1365,11 +1384,41 @@ impl CommandSplitter {
             return None;
         }
         let action_verbs = [
-            "open", "launch", "go", "visit", "click", "press", "tap", "create",
-            "type", "write", "enter", "scroll", "select", "search", "close",
-            "minimize", "maximize", "draw", "drag", "fill", "complete", "submit",
-            "sign", "log", "login", "authenticate", "summarize", "rewrite", "edit",
-            "delete", "remove", "clear", "reply", "check", "find",
+            "open",
+            "launch",
+            "go",
+            "visit",
+            "click",
+            "press",
+            "tap",
+            "create",
+            "type",
+            "write",
+            "enter",
+            "scroll",
+            "select",
+            "search",
+            "close",
+            "minimize",
+            "maximize",
+            "draw",
+            "drag",
+            "fill",
+            "complete",
+            "submit",
+            "sign",
+            "log",
+            "login",
+            "authenticate",
+            "summarize",
+            "rewrite",
+            "edit",
+            "delete",
+            "remove",
+            "clear",
+            "reply",
+            "check",
+            "find",
         ];
         let all_clauses_start_with_verb = parts.iter().all(|part| {
             part.split_whitespace()
@@ -1403,12 +1452,11 @@ impl CommandSplitter {
         let steps = parts
             .into_iter()
             .map(|part| {
-                let first = part
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_lowercase();
-                let strategy = if matches!(first.as_str(), "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize") {
+                let first = part.split_whitespace().next().unwrap_or("").to_lowercase();
+                let strategy = if matches!(
+                    first.as_str(),
+                    "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize"
+                ) {
                     CommandStepStrategy::Function
                 } else {
                     CommandStepStrategy::Planner
@@ -1437,10 +1485,7 @@ impl CommandSplitter {
                 continue;
             }
             // Strip optional list prefixes like "1. ", "1) ", "- ", "* "
-            if let Some(rest) = s
-                .strip_prefix("- ")
-                .or_else(|| s.strip_prefix("* "))
-            {
+            if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
                 s = rest.trim();
             } else if s.len() >= 3
                 && s.as_bytes()[0].is_ascii_digit()
@@ -1452,11 +1497,7 @@ impl CommandSplitter {
             if s.is_empty() || s.eq_ignore_ascii_case("SINGLE") {
                 continue;
             }
-            let first = s
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_lowercase();
+            let first = s.split_whitespace().next().unwrap_or("").to_lowercase();
             if first == "delegate" {
                 let goal = s["delegate".len()..].trim();
                 if !goal.is_empty() {
@@ -1504,7 +1545,10 @@ impl CommandSplitter {
 
     pub async fn split_plan(&self, instruction: &str) -> Option<Vec<CommandStep>> {
         if let Some(steps) = Self::deterministic_split_clauses(instruction) {
-            println!("[Splitter] Deterministic clause split into {} steps", steps.len());
+            println!(
+                "[Splitter] Deterministic clause split into {} steps",
+                steps.len()
+            );
             return Some(steps);
         }
         let _timing = TimingSpan::start(

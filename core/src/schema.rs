@@ -245,6 +245,10 @@ pub enum IpcRequest {
         id: String,
         status: String,
     },
+    RequestUserInput {
+        id: String,
+        question: String,
+    },
     StartVoice {
         id: String,
     },

@@ -1,4 +1,4 @@
-use crate::bridge::NativeBridge;
+use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::executor::AgentExecutor;
 use crate::llm::{AsrCorrector, CommandSplitter, CommandStepStrategy, LlmClient};
 use crate::loop_runner::LoopConfig;
@@ -8,12 +8,13 @@ use crate::planner::{
     Planner, StatePayload,
 };
 use crate::router::{
-    cached_list_apps, match_installed_app, normalize_asr_command_with_screen,
-    extract_safari_search_query, try_ax_dom_click_route, try_deterministic_route, Embedder, FastIntent, SemanticRouter,
+    cached_list_apps, extract_safari_search_query, match_installed_app,
+    normalize_asr_command_with_screen, try_ax_dom_click_route, try_deterministic_route, Embedder,
+    FastIntent, SemanticRouter,
 };
 use crate::schema::{
-    Action, ActionTarget, ActionType, ExpectedResult, NativeEvent, Precondition, VisionCapture,
-    VisibleWindow,
+    Action, ActionTarget, ActionType, ExpectedResult, NativeEvent, Precondition, VisibleWindow,
+    VisionCapture,
 };
 use crate::state::StateCache;
 use crate::trace::{TimingScope, TimingSpan};
@@ -42,22 +43,17 @@ impl Drop for VoiceLoopGuard {
     }
 }
 
-async fn prompt_text_clarification(question: &str) -> Option<String> {
-    use std::io::{self, Write};
+async fn prompt_text_clarification<B: NativeBridge>(bridge: &B, question: &str) -> Option<String> {
     println!("\n[Agent Question] {question}");
-    print!("> ");
-    let _ = io::stdout().flush();
-    let line = tokio::task::spawn_blocking(|| {
-        let mut buf = String::new();
-        match io::stdin().read_line(&mut buf) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(buf),
+    let answer = match bridge.request_user_input(question.to_string()).await {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return None,
+        Err(error) => {
+            eprintln!("[Agent Question] Could not request text input: {error}");
+            return None;
         }
-    })
-    .await
-    .ok()
-    .flatten()?;
-    let trimmed = line.trim().to_string();
+    };
+    let trimmed = answer.trim().to_string();
     if trimmed.is_empty() || is_voice_stop_phrase(&trimmed) {
         None
     } else {
@@ -73,7 +69,12 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
     router: Option<&SemanticRouter<E>>,
     loop_cfg: LoopConfig,
 ) {
-    let resumed_instruction = format!("{} (Agent asked: {} | User answered: {})", pending.paused_step, pending.paused_question, answer.trim());
+    let resumed_instruction = format!(
+        "{} (Agent asked: {} | User answered: {})",
+        pending.paused_step,
+        pending.paused_question,
+        answer.trim()
+    );
     println!("[Voice] Resuming paused step: {resumed_instruction}");
     exec.interrupts().reset_all();
     let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
@@ -295,9 +296,8 @@ impl SpeculativePlanner {
             .as_ref()
             .map(|h| h.is_finished())
             .unwrap_or(true);
-        let should_start_plan = run_llm_speculation
-            && is_new_partial
-            && (!self.speculation_started || in_flight_done);
+        let should_start_plan =
+            run_llm_speculation && is_new_partial && (!self.speculation_started || in_flight_done);
         let target_needs_visual = exec
             .cache()
             .current()
@@ -472,8 +472,17 @@ pub async fn execute_text_instruction<B: NativeBridge, C: LlmClient, E: Embedder
     router: Option<&SemanticRouter<E>>,
     loop_cfg: LoopConfig,
 ) {
-    execute_instruction_inner(instruction, exec, planner, router, loop_cfg, None, None, false)
-        .await;
+    execute_instruction_inner(
+        instruction,
+        exec,
+        planner,
+        router,
+        loop_cfg,
+        None,
+        None,
+        false,
+    )
+    .await;
 }
 
 pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
@@ -505,7 +514,15 @@ fn explicit_app_reference(instruction: &str, app_name: &str) -> bool {
         return false;
     }
     for prefix in [
-        "open ", "launch ", "start ", "switch to ", "in ", "on ", "use ", "using ", "into ",
+        "open ",
+        "launch ",
+        "start ",
+        "switch to ",
+        "in ",
+        "on ",
+        "use ",
+        "using ",
+        "into ",
     ] {
         let pat = format!("{prefix}{app_l}");
         if let Some(pos) = lower.find(&pat) {
@@ -533,6 +550,12 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     mut prewarmed_ocr: Option<VisionCapture>,
     is_voice: bool,
 ) {
+    publish_agent_status(
+        exec.bridge(),
+        "working",
+        &format!("Working on: {}", instruction.trim()),
+    )
+    .await;
     let task_timing = TimingScope::new(
         "voice_instruction",
         serde_json::json!({"source": if is_voice { "voice_or_audio" } else { "text_task" }}),
@@ -575,7 +598,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     let use_fastpath = std::env::var("ENABLE_FASTPATH")
         .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "on" | "yes"))
         .unwrap_or(false);
-    let initial_route = if !use_fastpath { None } else {
+    let initial_route = if !use_fastpath {
+        None
+    } else {
         let _timing = TimingSpan::start(
             Some(task_id),
             "routing.deterministic",
@@ -648,7 +673,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     }
     let _ = exec.refresh_state(true).await;
     let _ = focused_target_app;
-    let refreshed_route = if !use_fastpath { None } else {
+    let refreshed_route = if !use_fastpath {
+        None
+    } else {
         let _timing = TimingSpan::start(
             Some(task_id),
             "routing.deterministic",
@@ -668,81 +695,82 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     }
 
     if use_fastpath {
-    if let Some(first_clause) = first_clause_before_conjunction(instruction) {
-        if let Some(nav_route) = try_deterministic_route(first_clause, exec.bridge()).await {
-            if matches!(
-                nav_route.action.action,
-                ActionType::OpenApp | ActionType::OpenUrl | ActionType::OpenFolder
-            ) {
-                let already_there = match &nav_route.action.target {
-                    ActionTarget::App { bundle_id } => exec
-                        .cache()
-                        .current()
-                        .is_some_and(|s| s.bundle_id.eq_ignore_ascii_case(bundle_id)),
-                    _ if nav_route.action.action == ActionType::OpenUrl => exec
-                        .cache()
-                        .current()
-                        .is_some_and(|s| snapshot_matches_action_url(s, &nav_route.action)),
-                    _ => false,
-                };
-                if !already_there {
-                    println!(
-                        "[FastPath] Leading Nav {:?} -> {:?}",
-                        nav_route.intent, nav_route.action.action
-                    );
-                    exec.interrupts().reset_all();
-                    let nav_res = exec.execute(nav_route.action).await;
-                    println!("[FastPath] Leading Nav Result: {:?}", nav_res);
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    let _ = exec.refresh_state(true).await;
+        if let Some(first_clause) = first_clause_before_conjunction(instruction) {
+            if let Some(nav_route) = try_deterministic_route(first_clause, exec.bridge()).await {
+                if matches!(
+                    nav_route.action.action,
+                    ActionType::OpenApp | ActionType::OpenUrl | ActionType::OpenFolder
+                ) {
+                    let already_there = match &nav_route.action.target {
+                        ActionTarget::App { bundle_id } => exec
+                            .cache()
+                            .current()
+                            .is_some_and(|s| s.bundle_id.eq_ignore_ascii_case(bundle_id)),
+                        _ if nav_route.action.action == ActionType::OpenUrl => exec
+                            .cache()
+                            .current()
+                            .is_some_and(|s| snapshot_matches_action_url(s, &nav_route.action)),
+                        _ => false,
+                    };
+                    if !already_there {
+                        println!(
+                            "[FastPath] Leading Nav {:?} -> {:?}",
+                            nav_route.intent, nav_route.action.action
+                        );
+                        exec.interrupts().reset_all();
+                        let nav_res = exec.execute(nav_route.action).await;
+                        println!("[FastPath] Leading Nav Result: {:?}", nav_res);
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let _ = exec.refresh_state(true).await;
+                    }
                 }
             }
         }
-    }
-
     }
 
     if use_fastpath {
-    if let Some(snap) = exec.cache().current().cloned() {
-        if let Some(route) = try_ax_dom_click_route(instruction, &snap) {
-            println!(
-                "[FastPath] AX/DOM Click (confidence={:.2}) -> {:?}",
-                route.confidence, route.action.action
-            );
-            exec.interrupts().reset_all();
-            let res = exec.execute(route.action).await;
-            println!("[FastPath] Result: {:?}", res);
-            return;
-        }
-        // Compound "<nav> and <click...>" where nav already landed on target app/site:
-        let tail = latest_partial_clause(instruction);
-        if tail != instruction {
-            // Brief wait if Safari is still finishing initial load after EarlyNav
-            let mut active_snap = snap;
-            for _ in 0..8 {
-                if let Some(route) = try_ax_dom_click_route(tail, &active_snap) {
-                    println!(
-                        "[FastPath] Tail AX/DOM Click (confidence={:.2}) -> {:?}",
-                        route.confidence, route.action.action
-                    );
-                    exec.interrupts().reset_all();
-                    let res = exec.execute(route.action).await;
-                    println!("[FastPath] Result: {:?}", res);
-                    return;
-                }
-                if !active_snap.bundle_id.eq_ignore_ascii_case("com.apple.Safari") {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                if let Ok(fresh) = exec.refresh_state(true).await {
-                    active_snap = fresh.clone();
-                } else {
-                    break;
+        if let Some(snap) = exec.cache().current().cloned() {
+            if let Some(route) = try_ax_dom_click_route(instruction, &snap) {
+                println!(
+                    "[FastPath] AX/DOM Click (confidence={:.2}) -> {:?}",
+                    route.confidence, route.action.action
+                );
+                exec.interrupts().reset_all();
+                let res = exec.execute(route.action).await;
+                println!("[FastPath] Result: {:?}", res);
+                return;
+            }
+            // Compound "<nav> and <click...>" where nav already landed on target app/site:
+            let tail = latest_partial_clause(instruction);
+            if tail != instruction {
+                // Brief wait if Safari is still finishing initial load after EarlyNav
+                let mut active_snap = snap;
+                for _ in 0..8 {
+                    if let Some(route) = try_ax_dom_click_route(tail, &active_snap) {
+                        println!(
+                            "[FastPath] Tail AX/DOM Click (confidence={:.2}) -> {:?}",
+                            route.confidence, route.action.action
+                        );
+                        exec.interrupts().reset_all();
+                        let res = exec.execute(route.action).await;
+                        println!("[FastPath] Result: {:?}", res);
+                        return;
+                    }
+                    if !active_snap
+                        .bundle_id
+                        .eq_ignore_ascii_case("com.apple.Safari")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if let Ok(fresh) = exec.refresh_state(true).await {
+                        active_snap = fresh.clone();
+                    } else {
+                        break;
+                    }
                 }
             }
         }
-    }
-
     }
 
     if use_fastpath && !focused_target_app {
@@ -775,9 +803,11 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                 for _ in 0..7 {
                     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                     if let Ok(snap) = exec.refresh_state(true).await {
-                        if let Some(first_res) = snap.elements.iter().find(|e| {
-                            e.role == "DOM:search_result" && e.bounds.is_some()
-                        }) {
+                        if let Some(first_res) = snap
+                            .elements
+                            .iter()
+                            .find(|e| e.role == "DOM:search_result" && e.bounds.is_some())
+                        {
                             if let Some(b) = first_res.bounds {
                                 let (cx, cy) = b.center();
                                 println!(
@@ -802,7 +832,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         let loaded = snap
                             .window_title
                             .as_deref()
-                            .map(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("untitled"))
+                            .map(|t| {
+                                !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("untitled")
+                            })
                             .unwrap_or(false);
                         if loaded {
                             break;
@@ -829,7 +861,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     }
 
     if let Some(router) = router {
-        let semantic_route = if !use_fastpath { None } else {
+        let semantic_route = if !use_fastpath {
+            None
+        } else {
             let _timing = TimingSpan::start(
                 Some(task_id),
                 "routing.semantic_fast_path",
@@ -851,63 +885,63 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
         // Optional ultra-fast tiny-LLM ASR cleanup when FastPath misses in voice mode.
         let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
         if is_voice {
-        if let Some(corrector) = AsrCorrector::discover_omlx(&base_url).await {
-            let (active_app, screen_labels) = exec
-                .cache()
-                .current()
-                .map(|s| {
-                    let mut labels: Vec<String> = Vec::new();
-                    if let Some(w) = s.window_title.as_deref().filter(|v| !v.is_empty()) {
-                        labels.push(w.to_string());
-                    }
-                    for el in &s.elements {
-                        for cand in [el.title.as_deref(), el.label.as_deref()] {
-                            if let Some(txt) = cand.filter(|v| !v.is_empty() && v.len() <= 40) {
-                                if !labels.iter().any(|x| x == txt) {
-                                    labels.push(txt.to_string());
-                                    if labels.len() >= 15 {
-                                        break;
+            if let Some(corrector) = AsrCorrector::discover_omlx(&base_url).await {
+                let (active_app, screen_labels) = exec
+                    .cache()
+                    .current()
+                    .map(|s| {
+                        let mut labels: Vec<String> = Vec::new();
+                        if let Some(w) = s.window_title.as_deref().filter(|v| !v.is_empty()) {
+                            labels.push(w.to_string());
+                        }
+                        for el in &s.elements {
+                            for cand in [el.title.as_deref(), el.label.as_deref()] {
+                                if let Some(txt) = cand.filter(|v| !v.is_empty() && v.len() <= 40) {
+                                    if !labels.iter().any(|x| x == txt) {
+                                        labels.push(txt.to_string());
+                                        if labels.len() >= 15 {
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            if labels.len() >= 15 {
+                                break;
+                            }
                         }
-                        if labels.len() >= 15 {
-                            break;
-                        }
-                    }
-                    (s.app_name.clone(), labels)
-                })
-                .unwrap_or_default();
-            if let Some(fixed) = corrector
-                .correct(instruction, &active_app, &screen_labels)
-                .await
-            {
-                if fixed.to_lowercase() != instruction.to_lowercase() {
-                    println!(
-                        "[ASR-Fix ({})] {:?} -> {:?}",
-                        corrector.model_name(),
-                        instruction,
-                        fixed
-                    );
-                    instruction_owned = fixed;
-                    if use_fastpath {
-                    if let Some(route) = router
-                        .try_route(instruction_owned.as_str(), exec.bridge())
-                        .await
-                    {
+                        (s.app_name.clone(), labels)
+                    })
+                    .unwrap_or_default();
+                if let Some(fixed) = corrector
+                    .correct(instruction, &active_app, &screen_labels)
+                    .await
+                {
+                    if fixed.to_lowercase() != instruction.to_lowercase() {
                         println!(
-                            "[FastPath] Matched {:?} (confidence={:.2}) -> {:?}",
-                            route.intent, route.confidence, route.action.action
+                            "[ASR-Fix ({})] {:?} -> {:?}",
+                            corrector.model_name(),
+                            instruction,
+                            fixed
                         );
-                        exec.interrupts().reset_all();
-                        let res = exec.execute(route.action).await;
-                        println!("[FastPath] Result: {:?}", res);
-                        return;
-                    }
+                        instruction_owned = fixed;
+                        if use_fastpath {
+                            if let Some(route) = router
+                                .try_route(instruction_owned.as_str(), exec.bridge())
+                                .await
+                            {
+                                println!(
+                                    "[FastPath] Matched {:?} (confidence={:.2}) -> {:?}",
+                                    route.intent, route.confidence, route.action.action
+                                );
+                                exec.interrupts().reset_all();
+                                let res = exec.execute(route.action).await;
+                                println!("[FastPath] Result: {:?}", res);
+                                return;
+                            }
+                        }
                     }
                 }
             }
-        }
         }
     }
     let instruction = instruction_owned.as_str();
@@ -969,7 +1003,11 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                 let mut prewarm_usable = true;
                 for (idx, step) in steps.iter().enumerate() {
                     if let Err(reason) = exec.interrupts().check() {
-                        println!("[Splitter] Stopped before step {}/{}: {reason}", idx + 1, steps.len());
+                        println!(
+                            "[Splitter] Stopped before step {}/{}: {reason}",
+                            idx + 1,
+                            steps.len()
+                        );
                         return;
                     }
                     let step_instruction = step.instruction.as_str();
@@ -1014,7 +1052,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                         let title_ok = snap
                                             .window_title
                                             .as_deref()
-                                            .map(|t| t.to_lowercase().contains(&stem.to_lowercase()))
+                                            .map(|t| {
+                                                t.to_lowercase().contains(&stem.to_lowercase())
+                                            })
                                             .unwrap_or(false);
                                         bundle_ok && title_ok
                                     })
@@ -1060,7 +1100,8 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                     .map(|s| {
                                         s.elements.iter().any(|e| {
                                             e.title.as_deref() == Some("Stop loading this page")
-                                                || e.label.as_deref() == Some("Stop loading this page")
+                                                || e.label.as_deref()
+                                                    == Some("Stop loading this page")
                                         })
                                     })
                                     .unwrap_or(false);
@@ -1135,7 +1176,11 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                     .strip_prefix("Clarification needed:")
                                     .map(str::trim)
                                 {
-                                    let prev_bundle = exec.cache().current().map(|c| c.bundle_id.clone()).filter(|b| !b.is_empty());
+                                    let prev_bundle = exec
+                                        .cache()
+                                        .current()
+                                        .map(|c| c.bundle_id.clone())
+                                        .filter(|b| !b.is_empty());
                                     if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
                                         println!("\n[Agent Question] {q}");
                                         println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
@@ -1150,13 +1195,29 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                                 remaining_steps: remaining,
                                             });
                                         return;
-                                    } else if let Some(answer) = prompt_text_clarification(q).await {
+                                    } else if let Some(answer) =
+                                        prompt_text_clarification(exec.bridge(), q).await
+                                    {
+                                        publish_agent_status(
+                                            exec.bridge(),
+                                            "working",
+                                            "Continuing with your answer",
+                                        )
+                                        .await;
                                         if let Some(bundle_id) = prev_bundle {
-                                            let script = format!("tell application id \"{bundle_id}\" to activate");
+                                            let script = format!(
+                                                "tell application id \"{bundle_id}\" to activate"
+                                            );
                                             let _ = tokio::task::spawn_blocking(move || {
-                                                std::process::Command::new("osascript").args(["-e", &script]).status()
-                                            }).await;
-                                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                                std::process::Command::new("osascript")
+                                                    .args(["-e", &script])
+                                                    .status()
+                                            })
+                                            .await;
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                300,
+                                            ))
+                                            .await;
                                             let _ = exec.refresh_state(true).await;
                                         }
                                         current_step = format!("{current_step} (Agent asked: {q} | User answered: {answer})");
@@ -1244,7 +1305,11 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                 .strip_prefix("Clarification needed:")
                 .map(str::trim)
             {
-                let prev_bundle = exec.cache().current().map(|c| c.bundle_id.clone()).filter(|b| !b.is_empty());
+                let prev_bundle = exec
+                    .cache()
+                    .current()
+                    .map(|c| c.bundle_id.clone())
+                    .filter(|b| !b.is_empty());
                 if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
                     println!("\n[Agent Question] {q}");
                     println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
@@ -1254,16 +1319,21 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         remaining_steps: Vec::new(),
                     });
                     return;
-                } else if let Some(answer) = prompt_text_clarification(q).await {
+                } else if let Some(answer) = prompt_text_clarification(exec.bridge(), q).await {
                     if let Some(bundle_id) = prev_bundle {
                         let script = format!("tell application id \"{bundle_id}\" to activate");
                         let _ = tokio::task::spawn_blocking(move || {
-                            std::process::Command::new("osascript").args(["-e", &script]).status()
-                        }).await;
+                            std::process::Command::new("osascript")
+                                .args(["-e", &script])
+                                .status()
+                        })
+                        .await;
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                         let _ = exec.refresh_state(true).await;
                     }
-                    current_instruction = format!("{current_instruction} (Agent asked: {q} | User answered: {answer})");
+                    current_instruction = format!(
+                        "{current_instruction} (Agent asked: {q} | User answered: {answer})"
+                    );
                     continue;
                 }
             }
@@ -1285,9 +1355,7 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
         curr[0] = i + 1;
         for (j, &cb) in b_bytes.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }

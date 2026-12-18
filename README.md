@@ -21,6 +21,8 @@ cd native-macos && swift run MacAgentNative
 cd core && cargo run
 ```
 
+For the floating activity panel, run a task with `./scripts/run.sh "your task"`. It shows the current model activity, the latest three agent output lines, and an in-panel answer field whenever the model asks for clarification.
+
 ## Voice mode
 
 `scripts/run.sh --voice` enables read-only speculative planning by default; set `SPECULATIVE_LLM=0` to disable it. The command normalizer is warmed before voice listening begins, so optional language-model loading does not stall the first command. The planner starts on an eligible partial transcript, while at most one OCR/image prewarm is taken per utterance and only after speech reaches 6 seconds. Actions are never executed from partial events, and shorter utterances are observed normally after the final transcript. This is not a global screenshot limit; completed tasks and future tools can still request screenshots.

@@ -40,6 +40,12 @@ if [[ "$TIMING_FILE" != /* ]]; then
 fi
 
 export MAC_AGENT_TIMINGS="$TIMING_FILE"
+OUTPUT_LOG="${MAC_AGENT_OUTPUT_LOG:-/tmp/mac-agent-output.log}"
+if [[ "$OUTPUT_LOG" != /* ]]; then
+  OUTPUT_LOG="$ROOT_DIR/$OUTPUT_LOG"
+fi
+export MAC_AGENT_OUTPUT_LOG="$OUTPUT_LOG"
+: > "$OUTPUT_LOG"
 REBUILD="${REBUILD:-0}"
 
 NATIVE_PID=""
@@ -97,7 +103,7 @@ rm -f "$SOCK_PATH"
 
 (
   cd "$ROOT_DIR/native-macos"
-  exec env MAC_AGENT_SOCKET="$SOCK_PATH" .build/debug/MacAgentNative >/tmp/mac-agent-native.log 2>&1
+  exec env MAC_AGENT_SOCKET="$SOCK_PATH" MAC_AGENT_OUTPUT_LOG="$OUTPUT_LOG" .build/debug/MacAgentNative >/tmp/mac-agent-native.log 2>&1
 ) &
 
 NATIVE_PID=$!
@@ -147,7 +153,7 @@ if [[ "$ARG1" == "--voice" ]]; then
     --provider "$PROVIDER" \
     --model "$MODEL" \
     --voice \
-    --trace "$TRACE_FILE"
+    --trace "$TRACE_FILE" 2>&1 | tee -a "$OUTPUT_LOG"
 
 elif [[ "$ARG1" == "--voice-file" ]]; then
   echo "==> Running voice-file mode ($PROVIDER: $MODEL): $ARG2"
@@ -156,7 +162,7 @@ elif [[ "$ARG1" == "--voice-file" ]]; then
     --provider "$PROVIDER" \
     --model "$MODEL" \
     --voice-file "$ARG2" \
-    --trace "$TRACE_FILE"
+    --trace "$TRACE_FILE" 2>&1 | tee -a "$OUTPUT_LOG"
 
 else
   echo "==> Running task ($PROVIDER: $MODEL): $ARG1"
@@ -165,7 +171,7 @@ else
     --provider "$PROVIDER" \
     --model "$MODEL" \
     --task "$ARG1" \
-    --trace "$TRACE_FILE"
+    --trace "$TRACE_FILE" 2>&1 | tee -a "$OUTPUT_LOG"
 fi
 
 if [[ -f "$TRACE_FILE" ]]; then

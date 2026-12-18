@@ -9,6 +9,8 @@ public final class IPCServer {
     private let appIndex: AppIndex
     private let voiceListener: VoiceListener?
     private let inputMonitor: InputMonitor?
+    private let onAgentStatus: ((String) -> Void)?
+    private let onUserInputRequest: ((String, @escaping (String?) -> Void) -> Void)?
     private let visionFallback = VisionFallback()
     private let screenDiffMonitor = ScreenDiffMonitor()
     private let captureGate = CaptureSerialGate()
@@ -23,13 +25,24 @@ public final class IPCServer {
     private let queue = DispatchQueue(label: "com.macagent.ipc", qos: .userInteractive)
     private let workQueue = DispatchQueue(label: "com.macagent.ipc.work", qos: .userInteractive, attributes: .concurrent)
 
-    public init(socketPath: String, observer: AccessibilityObserver, executor: NativeActionExecutor, appIndex: AppIndex, voiceListener: VoiceListener? = nil, inputMonitor: InputMonitor? = nil) {
+    public init(
+        socketPath: String,
+        observer: AccessibilityObserver,
+        executor: NativeActionExecutor,
+        appIndex: AppIndex,
+        voiceListener: VoiceListener? = nil,
+        inputMonitor: InputMonitor? = nil,
+        onAgentStatus: ((String) -> Void)? = nil,
+        onUserInputRequest: ((String, @escaping (String?) -> Void) -> Void)? = nil
+    ) {
         self.socketPath = socketPath
         self.observer = observer
         self.executor = executor
         self.appIndex = appIndex
         self.voiceListener = voiceListener
         self.inputMonitor = inputMonitor
+        self.onAgentStatus = onAgentStatus
+        self.onUserInputRequest = onUserInputRequest
     }
 
     public func start() throws {
@@ -210,7 +223,24 @@ public final class IPCServer {
             }
 
         case "set_agent_status":
+            let status = req.status ?? ""
+            onAgentStatus?(status)
             sendResponse(fd: fd, id: req.id, ok: true, payload: [:], error: nil)
+
+        case "request_user_input":
+            guard let question = req.question, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "Missing question")
+                return
+            }
+            guard let onUserInputRequest else {
+                sendResponse(fd: fd, id: req.id, ok: false, payload: nil, error: "Text input UI is unavailable")
+                return
+            }
+            onUserInputRequest(question) { answer in
+                var payload: [String: Any] = ["cancelled": answer == nil]
+                if let answer { payload["answer"] = answer }
+                self.sendResponse(fd: fd, id: req.id, ok: true, payload: payload, error: nil)
+            }
 
         case "start_voice":
             guard let voiceListener else {
