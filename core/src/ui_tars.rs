@@ -1,4 +1,4 @@
-use crate::bridge::NativeBridge;
+use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::executor::AgentExecutor;
 use crate::llm::VlmClient;
 use crate::loop_runner::TaskOutcome;
