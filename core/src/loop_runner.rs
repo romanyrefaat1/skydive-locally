@@ -558,7 +558,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                         Ok(script) => (script, response.raw_text),
                         Err(err) => {
                             let retry_prompt = format!(
-                                "{prompt}\nPREVIOUS SCRIPT ERROR: {err}. Emit valid SkydiveScript lines only: one action per newline, no `|` chaining, no title/heading line (prefix comments with `#`)."
+                                "{prompt}\nPREVIOUS SCRIPT ERROR: {err}. Emit valid SkydiveScript lines only: one action per newline, no `|` chaining, no title/heading line (prefix comments with `#`). All coordinate values must be finite and within the inclusive 0..1000 window range; never rely on clamping. Keep drawn objects inside the visible window margins and resize/reposition the layout instead of placing an endpoint outside the window."
                             );
                             let retry_resp = vlm
                                 .complete_ui_tars_action(
