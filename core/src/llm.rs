@@ -1126,10 +1126,15 @@ impl VlmClient {
             "max_tokens": 512,
             "stream": false
         });
+        let grammar_enabled = self.uses_omlx_grammar()
+            && std::env::var("VLM_GRAMMAR").map(|v| v != "0").unwrap_or(true);
         if self.uses_omlx_grammar() {
-            body["structured_outputs"] = serde_json::json!({
-                "grammar": crate::ui_tars::build_action_grammar(constraints)
-            });
+            if grammar_enabled {
+                body["structured_outputs"] = serde_json::json!({
+                    "grammar": crate::ui_tars::build_action_grammar(constraints)
+                });
+            }
+            println!("[VLM][grammar] enabled={grammar_enabled}");
         } else {
             body["tools"] = crate::ui_tars::build_action_tools(constraints);
             body["tool_choice"] = serde_json::json!("required");
@@ -1165,10 +1170,19 @@ impl VlmClient {
             log_llm_error("ui-tars", &self.model, format!("HTTP {status}: {val}"));
             return Err(LlmError::Provider(format!("HTTP {status}: {val}")));
         }
-        let message = val
+        let choice = val
             .get("choices")
             .and_then(|choices| choices.get(0))
-            .and_then(|choice| choice.get("message"))
+            .ok_or_else(|| {
+                LlmError::InvalidJson("Missing choices[0] in VLM response".into())
+            })?;
+        let finish_reason = choice
+            .get("finish_reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        println!("[VLM][grammar] finish_reason={finish_reason}");
+        let message = choice
+            .get("message")
             .ok_or_else(|| {
                 LlmError::InvalidJson("Missing choices[0].message in VLM response".into())
             })?;
