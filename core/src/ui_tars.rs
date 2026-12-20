@@ -15,21 +15,54 @@ struct ScriptCommandSpec {
 
 // This catalogue drives both the script parser's allowlist and the model-facing syntax reference.
 const SCRIPT_COMMANDS: &[ScriptCommandSpec] = &[
-    ScriptCommandSpec { name: "press", syntax: "press AX_ID" },
-    ScriptCommandSpec { name: "click", syntax: "click N or click X Y" },
-    ScriptCommandSpec { name: "double", syntax: "double N or double X Y" },
-    ScriptCommandSpec { name: "right", syntax: "right N or right X Y" },
-    ScriptCommandSpec { name: "drag", syntax: "drag N M or drag X1 Y1 X2 Y2" },
-    ScriptCommandSpec { name: "circle", syntax: "circle X1 Y1 X2 Y2" },
-    ScriptCommandSpec { name: "scroll", syntax: "scroll up or scroll down" },
-    ScriptCommandSpec { name: "key", syntax: "key KEYS" },
-    ScriptCommandSpec { name: "type", syntax: "type TEXT" },
-    ScriptCommandSpec { name: "wait", syntax: "wait [SECONDS]" },
+    ScriptCommandSpec {
+        name: "press",
+        syntax: "press AX_ID",
+    },
+    ScriptCommandSpec {
+        name: "click",
+        syntax: "click N or click X Y",
+    },
+    ScriptCommandSpec {
+        name: "double",
+        syntax: "double N or double X Y",
+    },
+    ScriptCommandSpec {
+        name: "right",
+        syntax: "right N or right X Y",
+    },
+    ScriptCommandSpec {
+        name: "drag",
+        syntax: "drag N M or drag X1 Y1 X2 Y2",
+    },
+    ScriptCommandSpec {
+        name: "circle",
+        syntax: "circle X1 Y1 X2 Y2",
+    },
+    ScriptCommandSpec {
+        name: "scroll",
+        syntax: "scroll up or scroll down",
+    },
+    ScriptCommandSpec {
+        name: "key",
+        syntax: "key KEYS",
+    },
+    ScriptCommandSpec {
+        name: "type",
+        syntax: "type TEXT",
+    },
+    ScriptCommandSpec {
+        name: "wait",
+        syntax: "wait [SECONDS]",
+    },
     ScriptCommandSpec {
         name: "check",
         syntax: "check visual \"EXPECTATION\" or check ax \"EXPECTATION\"",
     },
-    ScriptCommandSpec { name: "done", syntax: "done" },
+    ScriptCommandSpec {
+        name: "done",
+        syntax: "done",
+    },
 ];
 
 pub(crate) fn is_script_command(name: &str) -> bool {
@@ -106,13 +139,17 @@ pub struct UiTarsActionConstraints {
     pub target_numbers: Vec<usize>,
 }
 
-pub fn build_action_constraints(snapshot: &UiSnapshot, targets: &[VisualTarget]) -> UiTarsActionConstraints {
-    let ax_ids = snapshot.elements.iter()
+pub fn build_action_constraints(
+    snapshot: &UiSnapshot,
+    targets: &[VisualTarget],
+) -> UiTarsActionConstraints {
+    let ax_ids = snapshot
+        .elements
+        .iter()
         .filter(|element| {
             element.enabled
                 && element.actions.iter().any(|action| {
-                    action.eq_ignore_ascii_case("AXPress")
-                        || action.eq_ignore_ascii_case("press")
+                    action.eq_ignore_ascii_case("AXPress") || action.eq_ignore_ascii_case("press")
                 })
         })
         .filter_map(|element| {
@@ -123,8 +160,10 @@ pub fn build_action_constraints(snapshot: &UiSnapshot, targets: &[VisualTarget])
                 .unwrap_or("")
                 .trim();
             let id = element.id.trim();
-            if label.is_empty() || is_browser_chrome_label(label)
-                || id.is_empty() || id.chars().any(char::is_whitespace)
+            if label.is_empty()
+                || is_browser_chrome_label(label)
+                || id.is_empty()
+                || id.chars().any(char::is_whitespace)
             {
                 None
             } else {
@@ -158,11 +197,24 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         all_commands.push("press_command".to_string());
     }
     if !constraints.target_numbers.is_empty() {
-        let targets = alternatives(constraints.target_numbers.iter().map(|n| ebnf_literal(&n.to_string())));
+        let targets = alternatives(
+            constraints
+                .target_numbers
+                .iter()
+                .map(|n| ebnf_literal(&n.to_string())),
+        );
         rules.push(format!("target_number ::= {targets}"));
-        rules.push("click_target_command ::= (\"click \" | \"double \" | \"right \") target_number".to_string());
-        rules.push("drag_targets_command ::= \"drag \" target_number \" \" target_number".to_string());
-        all_commands.extend(["click_target_command".to_string(), "drag_targets_command".to_string()]);
+        rules.push(
+            "click_target_command ::= (\"click \" | \"double \" | \"right \") target_number"
+                .to_string(),
+        );
+        rules.push(
+            "drag_targets_command ::= \"drag \" target_number \" \" target_number".to_string(),
+        );
+        all_commands.extend([
+            "click_target_command".to_string(),
+            "drag_targets_command".to_string(),
+        ]);
     }
 
     rules.extend([
@@ -177,8 +229,14 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         "done_command ::= \"done\" (\" \" line_text)?".to_string(),
     ]);
     let base = [
-        "click_coordinates_command", "drag_coordinates_command", "circle_command",
-        "scroll_command", "key_command", "type_command", "wait_command", "done_command"
+        "click_coordinates_command",
+        "drag_coordinates_command",
+        "circle_command",
+        "scroll_command",
+        "key_command",
+        "type_command",
+        "wait_command",
+        "done_command",
     ];
     all_commands.extend(base.iter().map(|name| name.to_string()));
     all_commands.push("check_command".to_string());
@@ -202,7 +260,12 @@ quoted_text ::= ["] [^"\n\r]* ["]
     )
 }
 
-fn hosted_function(name: &str, description: &str, properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
+fn hosted_function(
+    name: &str,
+    description: &str,
+    properties: serde_json::Value,
+    required: &[&str],
+) -> serde_json::Value {
     json!({
         "type": "function",
         "function": {
@@ -221,79 +284,146 @@ fn hosted_function(name: &str, description: &str, properties: serde_json::Value,
 pub fn build_action_tools(constraints: &UiTarsActionConstraints) -> serde_json::Value {
     let mut tools = Vec::new();
     if !constraints.ax_ids.is_empty() {
-        tools.push(hosted_function("press", "Press an enabled accessibility element from the current AX snapshot.",
-            json!({ "element_id": { "type": "string", "enum": constraints.ax_ids } }), &["element_id"]));
+        tools.push(hosted_function(
+            "press",
+            "Press an enabled accessibility element from the current AX snapshot.",
+            json!({ "element_id": { "type": "string", "enum": constraints.ax_ids } }),
+            &["element_id"],
+        ));
     }
     if !constraints.target_numbers.is_empty() {
-        tools.push(hosted_function("click_target", "Click, double-click, or right-click a numbered visual target.",
+        tools.push(hosted_function(
+            "click_target",
+            "Click, double-click, or right-click a numbered visual target.",
             json!({
                 "target_number": { "type": "integer", "enum": constraints.target_numbers },
                 "kind": { "type": "string", "enum": ["click", "double", "right"] }
-            }), &["target_number", "kind"]));
-        tools.push(hosted_function("drag_targets", "Drag from one numbered visual target to another.",
+            }),
+            &["target_number", "kind"],
+        ));
+        tools.push(hosted_function(
+            "drag_targets",
+            "Drag from one numbered visual target to another.",
             json!({
                 "start_target_number": { "type": "integer", "enum": constraints.target_numbers },
                 "end_target_number": { "type": "integer", "enum": constraints.target_numbers }
-            }), &["start_target_number", "end_target_number"]));
+            }),
+            &["start_target_number", "end_target_number"],
+        ));
     }
-    tools.push(hosted_function("click_coordinates", "Click, double-click, or right-click at normalized coordinates from 0 to 1000.",
+    tools.push(hosted_function(
+        "click_coordinates",
+        "Click, double-click, or right-click at normalized coordinates from 0 to 1000.",
         json!({
             "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "y": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "kind": { "type": "string", "enum": ["click", "double", "right"] }
-        }), &["x", "y", "kind"]));
-    tools.push(hosted_function("drag_coordinates", "Drag between two normalized coordinates, each from 0 to 1000.",
+        }),
+        &["x", "y", "kind"],
+    ));
+    tools.push(hosted_function(
+        "drag_coordinates",
+        "Drag between two normalized coordinates, each from 0 to 1000.",
         json!({
             "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "x2": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "y2": { "type": "integer", "minimum": 0, "maximum": 1000 }
-        }), &["x1", "y1", "x2", "y2"]));
-    tools.push(hosted_function("circle", "Draw a circle using two opposite normalized bounding-box coordinates.",
+        }),
+        &["x1", "y1", "x2", "y2"],
+    ));
+    tools.push(hosted_function(
+        "circle",
+        "Draw a circle using two opposite normalized bounding-box coordinates.",
         json!({
             "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "x2": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "y2": { "type": "integer", "minimum": 0, "maximum": 1000 }
-        }), &["x1", "y1", "x2", "y2"]));
-    tools.push(hosted_function("scroll", "Scroll the current screen up or down.",
-        json!({ "direction": { "type": "string", "enum": ["up", "down"] } }), &["direction"]));
-    tools.push(hosted_function("key", "Press a keyboard key or shortcut, such as escape or command+s.",
-        json!({ "keys": { "type": "string", "minLength": 1 } }), &["keys"]));
+        }),
+        &["x1", "y1", "x2", "y2"],
+    ));
+    tools.push(hosted_function(
+        "scroll",
+        "Scroll the current screen up or down.",
+        json!({ "direction": { "type": "string", "enum": ["up", "down"] } }),
+        &["direction"],
+    ));
+    tools.push(hosted_function(
+        "key",
+        "Press a keyboard key or shortcut, such as escape or command+s.",
+        json!({ "keys": { "type": "string", "minLength": 1 } }),
+        &["keys"],
+    ));
     tools.push(hosted_function("type", "Type one line into an already-active text cursor. This does not focus an input or open edit mode.",
         json!({ "text": { "type": "string", "minLength": 1 } }), &["text"]));
-    tools.push(hosted_function("wait", "Wait briefly for a visible UI transition already in progress.",
-        json!({ "seconds": { "type": "number", "minimum": 0.1, "maximum": 2.0 } }), &["seconds"]));
-    tools.push(hosted_function("check_visual", "Pause the plan and request a fresh screenshot for visual verification.",
-        json!({ "expectation": { "type": "string", "minLength": 1 } }), &["expectation"]));
-    tools.push(hosted_function("check_ax", "Pause the plan and verify an accessibility-tree expectation.",
-        json!({ "expectation": { "type": "string", "minLength": 1 } }), &["expectation"]));
-    tools.push(hosted_function("done", "Finish after the requested work is visibly complete.",
-        json!({ "summary": { "type": "string" } }), &["summary"]));
-    tools.push(hosted_function("reply", "Answer the user's question about the screen without interacting with it.",
-        json!({ "text": { "type": "string", "minLength": 1 } }), &["text"]));
-    tools.push(hosted_function("ask", "Ask one clarification question only when genuinely blocked.",
-        json!({ "question": { "type": "string", "minLength": 1 } }), &["question"]));
+    tools.push(hosted_function(
+        "wait",
+        "Wait briefly for a visible UI transition already in progress.",
+        json!({ "seconds": { "type": "number", "minimum": 0.1, "maximum": 2.0 } }),
+        &["seconds"],
+    ));
+    tools.push(hosted_function(
+        "check_visual",
+        "Pause the plan and request a fresh screenshot for visual verification.",
+        json!({ "expectation": { "type": "string", "minLength": 1 } }),
+        &["expectation"],
+    ));
+    tools.push(hosted_function(
+        "check_ax",
+        "Pause the plan and verify an accessibility-tree expectation.",
+        json!({ "expectation": { "type": "string", "minLength": 1 } }),
+        &["expectation"],
+    ));
+    tools.push(hosted_function(
+        "done",
+        "Finish after the requested work is visibly complete.",
+        json!({ "summary": { "type": "string" } }),
+        &["summary"],
+    ));
+    tools.push(hosted_function(
+        "reply",
+        "Answer the user's question about the screen without interacting with it.",
+        json!({ "text": { "type": "string", "minLength": 1 } }),
+        &["text"],
+    ));
+    tools.push(hosted_function(
+        "ask",
+        "Ask one clarification question only when genuinely blocked.",
+        json!({ "question": { "type": "string", "minLength": 1 } }),
+        &["question"],
+    ));
     tools.push(hosted_function("watch", "Wait for an external event or another actor to change the screen, then return to observation.",
         json!({ "condition": { "type": "string", "minLength": 1 } }), &["condition"]));
-    tools.push(hosted_function("tier1", "Hand control back to the fast text planner when visual interaction is no longer needed.",
-        json!({ "reason": { "type": "string" } }), &["reason"]));
+    tools.push(hosted_function(
+        "tier1",
+        "Hand control back to the fast text planner when visual interaction is no longer needed.",
+        json!({ "reason": { "type": "string" } }),
+        &["reason"],
+    ));
     serde_json::Value::Array(tools)
 }
 
 fn tool_arg<'a>(args: &'a serde_json::Value, name: &str) -> Result<&'a serde_json::Value, String> {
-    args.get(name).ok_or_else(|| format!("tool argument {name} is missing"))
+    args.get(name)
+        .ok_or_else(|| format!("tool argument {name} is missing"))
 }
 
 fn tool_str(args: &serde_json::Value, name: &str) -> Result<String, String> {
-    tool_arg(args, name)?.as_str().map(str::to_string)
+    tool_arg(args, name)?
+        .as_str()
+        .map(str::to_string)
         .ok_or_else(|| format!("tool argument {name} must be a string"))
 }
 
 fn tool_num(args: &serde_json::Value, name: &str) -> Result<String, String> {
     let value = tool_arg(args, name)?;
-    if let Some(number) = value.as_i64() { return Ok(number.to_string()); }
-    if let Some(number) = value.as_f64().filter(|number| number.is_finite()) { return Ok(number.to_string()); }
+    if let Some(number) = value.as_i64() {
+        return Ok(number.to_string());
+    }
+    if let Some(number) = value.as_f64().filter(|number| number.is_finite()) {
+        return Ok(number.to_string());
+    }
     Err(format!("tool argument {name} must be a finite number"))
 }
 
@@ -306,48 +436,94 @@ fn one_line(value: String, name: &str) -> Result<String, String> {
 
 fn quoted(value: String, name: &str) -> Result<String, String> {
     let value = one_line(value, name)?.replace('"', "'").trim().to_string();
-    if value.is_empty() { return Err(format!("tool argument {name} cannot be empty")); }
+    if value.is_empty() {
+        return Err(format!("tool argument {name} cannot be empty"));
+    }
     Ok(format!("\"{value}\""))
 }
 
 pub fn tool_calls_to_output(calls: &[VlmToolCall]) -> Result<String, String> {
-    if calls.is_empty() { return Err("hosted model returned no function tool calls".into()); }
+    if calls.is_empty() {
+        return Err("hosted model returned no function tool calls".into());
+    }
     let mut lines = Vec::with_capacity(calls.len());
     for call in calls {
-        let args: serde_json::Value = serde_json::from_str(&call.arguments)
-            .map_err(|error| format!("tool {} returned invalid JSON arguments: {error}", call.name))?;
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).map_err(|error| {
+            format!(
+                "tool {} returned invalid JSON arguments: {error}",
+                call.name
+            )
+        })?;
         let line = match call.name.as_str() {
             "press" => format!("press {}", tool_str(&args, "element_id")?),
             "click_target" => {
                 let kind = tool_str(&args, "kind")?;
-                if !matches!(kind.as_str(), "click" | "double" | "right") { return Err(format!("unsupported click kind {kind}")); }
+                if !matches!(kind.as_str(), "click" | "double" | "right") {
+                    return Err(format!("unsupported click kind {kind}"));
+                }
                 format!("{kind} {}", tool_num(&args, "target_number")?)
             }
             "click_coordinates" => {
                 let kind = tool_str(&args, "kind")?;
-                if !matches!(kind.as_str(), "click" | "double" | "right") { return Err(format!("unsupported click kind {kind}")); }
+                if !matches!(kind.as_str(), "click" | "double" | "right") {
+                    return Err(format!("unsupported click kind {kind}"));
+                }
                 format!("{kind} {} {}", tool_num(&args, "x")?, tool_num(&args, "y")?)
             }
-            "drag_targets" => format!("drag {} {}", tool_num(&args, "start_target_number")?, tool_num(&args, "end_target_number")?),
-            "drag_coordinates" => format!("drag {} {} {} {}", tool_num(&args, "x1")?, tool_num(&args, "y1")?, tool_num(&args, "x2")?, tool_num(&args, "y2")?),
-            "circle" => format!("circle {} {} {} {}", tool_num(&args, "x1")?, tool_num(&args, "y1")?, tool_num(&args, "x2")?, tool_num(&args, "y2")?),
+            "drag_targets" => format!(
+                "drag {} {}",
+                tool_num(&args, "start_target_number")?,
+                tool_num(&args, "end_target_number")?
+            ),
+            "drag_coordinates" => format!(
+                "drag {} {} {} {}",
+                tool_num(&args, "x1")?,
+                tool_num(&args, "y1")?,
+                tool_num(&args, "x2")?,
+                tool_num(&args, "y2")?
+            ),
+            "circle" => format!(
+                "circle {} {} {} {}",
+                tool_num(&args, "x1")?,
+                tool_num(&args, "y1")?,
+                tool_num(&args, "x2")?,
+                tool_num(&args, "y2")?
+            ),
             "scroll" => {
                 let direction = tool_str(&args, "direction")?;
-                if !matches!(direction.as_str(), "up" | "down") { return Err(format!("unsupported scroll direction {direction}")); }
+                if !matches!(direction.as_str(), "up" | "down") {
+                    return Err(format!("unsupported scroll direction {direction}"));
+                }
                 format!("scroll {direction}")
             }
             "key" => format!("key {}", one_line(tool_str(&args, "keys")?, "keys")?),
             "type" => format!("type {}", one_line(tool_str(&args, "text")?, "text")?),
             "wait" => format!("wait {}", tool_num(&args, "seconds")?),
-            "check_visual" => format!("check visual {}", quoted(tool_str(&args, "expectation")?, "expectation")?),
-            "check_ax" => format!("check ax {}", quoted(tool_str(&args, "expectation")?, "expectation")?),
+            "check_visual" => format!(
+                "check visual {}",
+                quoted(tool_str(&args, "expectation")?, "expectation")?
+            ),
+            "check_ax" => format!(
+                "check ax {}",
+                quoted(tool_str(&args, "expectation")?, "expectation")?
+            ),
             "done" => {
                 let summary = one_line(tool_str(&args, "summary")?, "summary")?;
-                if summary.is_empty() { "done".to_string() } else { format!("done {summary}") }
+                if summary.is_empty() {
+                    "done".to_string()
+                } else {
+                    format!("done {summary}")
+                }
             }
             "reply" => format!("reply {}", tool_str(&args, "text")?),
-            "ask" => format!("ask {}", one_line(tool_str(&args, "question")?, "question")?),
-            "watch" => format!("watch {}", one_line(tool_str(&args, "condition")?, "condition")?),
+            "ask" => format!(
+                "ask {}",
+                one_line(tool_str(&args, "question")?, "question")?
+            ),
+            "watch" => format!(
+                "watch {}",
+                one_line(tool_str(&args, "condition")?, "condition")?
+            ),
             "tier1" => format!("tier1 {}", one_line(tool_str(&args, "reason")?, "reason")?),
             other => return Err(format!("unknown hosted action tool {other}")),
         };
@@ -357,7 +533,9 @@ pub fn tool_calls_to_output(calls: &[VlmToolCall]) -> Result<String, String> {
 }
 
 pub fn tool_calls_are_script(calls: &[VlmToolCall]) -> bool {
-    if calls.len() != 1 { return !calls.is_empty(); }
+    if calls.len() != 1 {
+        return !calls.is_empty();
+    }
     !matches!(calls[0].name.as_str(), "reply" | "ask" | "watch" | "tier1")
 }
 
@@ -446,30 +624,39 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
         } else {
             match tool_calls_to_output(&response.tool_calls) {
                 Ok(output) => output,
-                Err(error) => return outcome(
-                    false,
-                    format!("Could not decode hosted action tools: {error}"),
-                    steps_taken,
-                ),
+                Err(error) => {
+                    return outcome(
+                        false,
+                        format!("Could not decode hosted action tools: {error}"),
+                        steps_taken,
+                    )
+                }
             }
         };
         let raw_lower = raw_output.trim().to_ascii_lowercase();
         let is_text_script = crate::script::count_script_lines(&raw_output) > 1
-            || raw_output.lines().any(|line| line.trim_start().starts_with('#'))
+            || raw_output
+                .lines()
+                .any(|line| line.trim_start().starts_with('#'))
             || raw_lower.starts_with("check ");
         if tool_calls_are_script(&response.tool_calls) || is_text_script {
             let script = match crate::script::parse_script(&raw_output, &capture, &targets) {
                 Ok(script) => script,
-                Err(error) => return outcome(
-                    false,
-                    format!("Could not parse UI-TARS action script: {error}"),
-                    steps_taken,
-                ),
+                Err(error) => {
+                    return outcome(
+                        false,
+                        format!("Could not parse UI-TARS action script: {error}"),
+                        steps_taken,
+                    )
+                }
             };
             if script.lines.len() > max_actions.saturating_sub(steps_taken) {
                 return outcome(
                     false,
-                    format!("UI-TARS script exceeds the remaining {}-action allowance", max_actions.saturating_sub(steps_taken)),
+                    format!(
+                        "UI-TARS script exceeds the remaining {}-action allowance",
+                        max_actions.saturating_sub(steps_taken)
+                    ),
                     steps_taken,
                 );
             }
@@ -485,10 +672,18 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
                     continue;
                 }
                 crate::script::ScriptStopReason::ActionFailed { error } => {
-                    return outcome(false, format!("UI-TARS script failed: {error}"), steps_taken);
+                    return outcome(
+                        false,
+                        format!("UI-TARS script failed: {error}"),
+                        steps_taken,
+                    );
                 }
                 crate::script::ScriptStopReason::Interrupted { reason } => {
-                    return outcome(false, format!("UI-TARS script interrupted: {reason}"), steps_taken);
+                    return outcome(
+                        false,
+                        format!("UI-TARS script interrupted: {reason}"),
+                        steps_taken,
+                    );
                 }
             }
         }
@@ -735,7 +930,10 @@ pub fn parse_ui_tars_response(
         return Ok(UiTarsDecision::Wait(Duration::from_secs_f64(seconds)));
     }
 
-    let coord_tokens: Vec<String> = if matches!(name.as_str(), "click" | "double" | "right" | "drag" | "circle") {
+    let coord_tokens: Vec<String> = if matches!(
+        name.as_str(),
+        "click" | "double" | "right" | "drag" | "circle"
+    ) {
         rest.iter()
             .flat_map(|tok| tok.split(','))
             .map(str::trim)
@@ -995,7 +1193,10 @@ pub fn build_action_prompt(instruction: &str, targets: &[VisualTarget]) -> Strin
         .iter()
         .map(|target| match target.bounds {
             Some([x1, y1, x2, y2]) => {
-                format!("{}={} [{},{},{},{}]", target.index, target.label, x1, y1, x2, y2)
+                format!(
+                    "{}={} [{},{},{},{}]",
+                    target.index, target.label, x1, y1, x2, y2
+                )
             }
             None => format!("{}={}", target.index, target.label),
         })
@@ -1264,9 +1465,9 @@ mod tests {
         build_action_prompt, parse_ui_tars_response, select_visual_targets, UiTarsDecision,
         VisualTarget,
     };
+    use crate::llm::VlmToolCall;
     use crate::planner::needs_visual_vlm;
     use crate::schema::{OcrElement, UiSnapshot, VisionCapture};
-    use crate::llm::VlmToolCall;
 
     fn capture() -> VisionCapture {
         VisionCapture {
@@ -1403,14 +1604,16 @@ mod tests {
         };
         let tools = super::build_action_tools(&constraints);
         let tools = tools.as_array().unwrap();
-        let press = tools.iter()
+        let press = tools
+            .iter()
             .find(|tool| tool["function"]["name"] == "press")
             .unwrap();
         assert_eq!(
             press["function"]["parameters"]["properties"]["element_id"]["enum"][0],
             "ax_rectangle"
         );
-        let click = tools.iter()
+        let click = tools
+            .iter()
             .find(|tool| tool["function"]["name"] == "click_target")
             .unwrap();
         assert_eq!(
@@ -1445,7 +1648,7 @@ mod tests {
         ];
         assert_eq!(
             super::tool_calls_to_output(&calls).unwrap(),
-            "press ax_rectangle\ndouble 350 400\ntype Client\ncheck visual \\"Client label is centered\\""
+            "press ax_rectangle\ndouble 350 400\ntype Client\ncheck visual \"Client label is centered\""
         );
         assert!(super::tool_calls_are_script(&calls));
     }
@@ -1469,8 +1672,7 @@ mod tests {
 
     #[test]
     fn coordinate_commands_accept_inclusive_window_boundaries() {
-        let decision =
-            parse_ui_tars_response("click 1000 1000", &capture(), &[]).unwrap();
+        let decision = parse_ui_tars_response("click 1000 1000", &capture(), &[]).unwrap();
         assert!(matches!(
             decision,
             UiTarsDecision::Execute(ref action)
@@ -1483,12 +1685,9 @@ mod tests {
 
     #[test]
     fn parses_multiline_reply_as_one_text_decision() {
-        let decision = parse_ui_tars_response(
-            "reply The first line\nand the second line",
-            &capture(),
-            &[],
-        )
-        .unwrap();
+        let decision =
+            parse_ui_tars_response("reply The first line\nand the second line", &capture(), &[])
+                .unwrap();
         assert_eq!(
             decision,
             UiTarsDecision::Finished("The first line\nand the second line".into())

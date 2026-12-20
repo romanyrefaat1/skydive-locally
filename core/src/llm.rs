@@ -844,7 +844,11 @@ impl AsrCorrector {
                 && fixed_lower.starts_with(&format!("{}:", active_app.trim().to_lowercase())));
         let app_prefix = format!("{} -", active_app.to_lowercase());
         if !transcript.contains(" - ") && fixed.to_lowercase().starts_with(&app_prefix) {
-            log_llm_error("asr-correction", &self.model, "rejected active-app prefix hallucination");
+            log_llm_error(
+                "asr-correction",
+                &self.model,
+                "rejected active-app prefix hallucination",
+            );
             return None;
         }
         if fixed.is_empty() || echoed_prompt || fixed.len() > transcript.len() * 3 + 32 {
@@ -1178,14 +1182,18 @@ impl VlmClient {
             .get("tool_calls")
             .and_then(serde_json::Value::as_array)
             .map(|calls| {
-                calls.iter()
+                calls
+                    .iter()
                     .map(|call| {
                         let function = call.get("function").ok_or_else(|| {
                             LlmError::InvalidJson("Tool call is missing function metadata".into())
                         })?;
-                        let name = function.get("name")
+                        let name = function
+                            .get("name")
                             .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| LlmError::InvalidJson("Tool call is missing function name".into()))?
+                            .ok_or_else(|| {
+                                LlmError::InvalidJson("Tool call is missing function name".into())
+                            })?
                             .to_string();
                         let args = function.get("arguments").ok_or_else(|| {
                             LlmError::InvalidJson(format!("Tool call {name} is missing arguments"))
@@ -1193,7 +1201,9 @@ impl VlmClient {
                         let arguments = match args {
                             serde_json::Value::String(value) => value.clone(),
                             value => serde_json::to_string(value).map_err(|error| {
-                                LlmError::InvalidJson(format!("Could not serialize tool arguments: {error}"))
+                                LlmError::InvalidJson(format!(
+                                    "Could not serialize tool arguments: {error}"
+                                ))
                             })?,
                         };
                         Ok(VlmToolCall { name, arguments })
@@ -1204,7 +1214,7 @@ impl VlmClient {
             .unwrap_or_default();
         if raw_text.is_empty() && tool_calls.is_empty() {
             return Err(LlmError::InvalidJson(
-                "VLM response contained neither assistant text nor function tool calls".into()
+                "VLM response contained neither assistant text nor function tool calls".into(),
             ));
         }
         let usage = val.get("usage");
@@ -1215,7 +1225,8 @@ impl VlmClient {
         if tool_calls.is_empty() {
             log_llm_response("ui-tars", &self.model, &raw_text, inference_ms);
         } else {
-            let calls = tool_calls.iter()
+            let calls = tool_calls
+                .iter()
                 .map(|call| format!("{}({})", call.name, call.arguments))
                 .collect::<Vec<_>>()
                 .join("; ");

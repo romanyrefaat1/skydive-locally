@@ -523,7 +523,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                 if !ax_controls.is_empty() {
                     prompt = format!("{prompt}\nAXControls: {ax_controls}");
                 }
-                if let Some(effect) = last_error.as_deref().filter(|value| !value.trim().is_empty()) {
+                if let Some(effect) = last_error
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                {
                     prompt = format!(
                         "{prompt}\nLast action effect (do not repeat a completed click): {effect}"
                     );
@@ -568,7 +571,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                     || (non_trivial_lines > 1 && !is_multiline_reply)
                     || (has_script_comments && !is_multiline_reply)
                 {
-                    let (script, raw_script) = match crate::script::parse_script(&raw_output, capture, &targets) {
+                    let (script, raw_script) = match crate::script::parse_script(
+                        &raw_output,
+                        capture,
+                        &targets,
+                    ) {
                         Ok(script) => (script, raw_output),
                         Err(err) => {
                             let retry_prompt = format!(
@@ -588,8 +595,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 crate::ui_tars::tool_calls_to_output(&retry_resp.tool_calls)
                                     .map_err(crate::llm::LlmError::InvalidJson)?
                             };
-                            let retry_script = crate::script::parse_script(&retry_output, capture, &targets)
-                                .map_err(crate::llm::LlmError::InvalidJson)?;
+                            let retry_script =
+                                crate::script::parse_script(&retry_output, capture, &targets)
+                                    .map_err(crate::llm::LlmError::InvalidJson)?;
                             (retry_script, retry_output)
                         }
                     };
@@ -625,16 +633,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                         if crate::ui_tars::tool_calls_are_script(&retry_resp.tool_calls)
                             || crate::script::count_script_lines(&retry_output) > 1
                         {
-                            let retry_script = crate::script::parse_script(&retry_output, capture, &targets)
-                                .map_err(crate::llm::LlmError::InvalidJson)?;
+                            let retry_script =
+                                crate::script::parse_script(&retry_output, capture, &targets)
+                                    .map_err(crate::llm::LlmError::InvalidJson)?;
                             return Ok(PlannedTurn::Script(retry_script, retry_output));
                         }
-                        crate::ui_tars::parse_ui_tars_response(
-                            &retry_output,
-                            capture,
-                            &targets,
-                        )
-                        .map_err(crate::llm::LlmError::InvalidJson)?
+                        crate::ui_tars::parse_ui_tars_response(&retry_output, capture, &targets)
+                            .map_err(crate::llm::LlmError::InvalidJson)?
                     }
                     Err(err) => return Err(crate::llm::LlmError::InvalidJson(err)),
                 };
@@ -944,7 +949,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 replans,
                             };
                         }
-                        if last_error.as_deref().is_some_and(|prev| prev.contains("Stopped at line")) {
+                        if last_error
+                            .as_deref()
+                            .is_some_and(|prev| prev.contains("Stopped at line"))
+                        {
                             last_error = Some(format!(
                                 "{feedback} | NOTE: previous script failed on the same kind of step — try different open-canvas coordinates away from side panels/toolbars, or a different tool/action."
                             ));
@@ -994,7 +1002,8 @@ pub async fn run_task_loop_with_ocr_and_router<
                 force_tier1_next_turn = true;
                 pending_resume_goal = None;
                 last_error = Some(if reason.is_empty() {
-                    "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls.".into()
+                    "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls."
+                        .into()
                 } else {
                     format!("Effect: Tier 2 handed control back to Tier 1 ({reason}); continue using AX/DOM controls.")
                 });

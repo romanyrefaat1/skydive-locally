@@ -141,7 +141,11 @@ fn collect_script_lines(raw: &str) -> Vec<(usize, String)> {
         }
         let line_number = idx + 1;
         if should_split_inline_pipes(trimmed) {
-            for part in trimmed.split(" | ").map(str::trim).filter(|p| !p.is_empty()) {
+            for part in trimmed
+                .split(" | ")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
                 out.push((line_number, part.to_string()));
             }
         } else {
@@ -214,9 +218,7 @@ fn parse_script_line(
     match parse_ui_tars_response(line, capture, targets)? {
         UiTarsDecision::Execute(action) => Ok(ScriptStmt::Action(action)),
         UiTarsDecision::Wait(duration) => Ok(ScriptStmt::Wait(duration)),
-        UiTarsDecision::Finished(_) if command.eq_ignore_ascii_case("done") => {
-            Ok(ScriptStmt::Done)
-        }
+        UiTarsDecision::Finished(_) if command.eq_ignore_ascii_case("done") => Ok(ScriptStmt::Done),
         UiTarsDecision::Finished(_) => Err(format!(
             "`{command}` is a one-shot decision and cannot appear inside a script"
         )),
@@ -304,7 +306,9 @@ pub async fn run_script<B: NativeBridge>(
         if let Err(reason) = exec.interrupts().check() {
             return ScriptOutcome {
                 completed_steps,
-                stop_reason: ScriptStopReason::Interrupted { reason: reason.to_string() },
+                stop_reason: ScriptStopReason::Interrupted {
+                    reason: reason.to_string(),
+                },
                 stopped_at_line: Some(item.line_number),
                 remaining_lines: remaining(idx),
             };
@@ -460,7 +464,10 @@ done
             "tier1 return to text planner",
         ] {
             let error = parse_script(raw, &capture(), &[]).unwrap_err();
-            assert!(error.contains("not a SkydiveScript statement"), "{raw}: {error}");
+            assert!(
+                error.contains("not a SkydiveScript statement"),
+                "{raw}: {error}"
+            );
         }
     }
 
