@@ -268,7 +268,7 @@ async fn main() {
 
     if task.is_some() || use_interactive_text || use_activity {
         let keep_session_open = use_interactive_text || use_activity || io::stdin().is_terminal();
-        let session_event_rx = if use_activity { Some(event_rx) } else { None };
+        let session_event_rx = Some(event_rx);
         if provider == "omlx" {
             let planner = Planner::new(OpenAiCompatClient::planner_from_env(&omlx_base, &model));
             run_text_session(
@@ -430,49 +430,65 @@ async fn run_text_session<B, C, E>(
 
     let mut history: VecDeque<String> = VecDeque::new();
     let mut next_instruction = first_instruction;
-    if activity_mode {
+    let mut stdin_lines = {
+        use tokio::io::AsyncBufReadExt;
+        tokio::io::BufReader::new(tokio::io::stdin()).lines()
+    };
+    if activity_mode || keep_open {
         publish_agent_status(exec.bridge(), "ready", "Ready for a task").await;
     }
 
     loop {
         let instruction = match next_instruction.take() {
             Some(instruction) => instruction,
-            None if activity_mode => {
-                let Some(receiver) = event_rx.as_mut() else {
-                    eprintln!("[Activity] Task event receiver is unavailable.");
-                    break;
-                };
-                loop {
-                    match receiver.recv().await {
-                        Some(NativeEvent::TaskSubmitted { text }) if !text.trim().is_empty() => {
-                            break text.trim().to_string();
-                        }
-                        Some(_) => continue,
-                        None => break String::new(),
-                    }
+            None if keep_open || activity_mode => {
+                if keep_open && !activity_mode {
+                    print!("\nYou> ");
+                    let _ = io::stdout().flush();
                 }
-            }
-            None if keep_open => {
-                print!("\nYou> ");
-                let _ = io::stdout().flush();
-                let mut line = String::new();
-                match io::stdin().read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let line = line.trim().to_string();
-                        if line.eq_ignore_ascii_case("/exit") || line.eq_ignore_ascii_case("/quit")
-                        {
-                            println!("[TextSession] Exiting text session.");
-                            break;
+                loop {
+                    tokio::select! {
+                        ev = async {
+                            match event_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match ev {
+                                Some(NativeEvent::TaskSubmitted { text }) if !text.trim().is_empty() => {
+                                    break text.trim().to_string();
+                                }
+                                Some(NativeEvent::VoiceFinal { text, .. }) if !text.trim().is_empty() => {
+                                    println!("\n[Voice] {text}");
+                                    break text.trim().to_string();
+                                }
+                                Some(_) => continue,
+                                None if activity_mode => break String::new(),
+                                None => continue,
+                            }
                         }
-                        if line.is_empty() {
-                            continue;
+                        line_res = stdin_lines.next_line(), if keep_open && !activity_mode => {
+                            match line_res {
+                                Ok(Some(raw)) => {
+                                    let line = raw.trim().to_string();
+                                    if line.eq_ignore_ascii_case("/exit") || line.eq_ignore_ascii_case("/quit") {
+                                        println!("[TextSession] Exiting text session.");
+                                        break String::new();
+                                    }
+                                    if line.is_empty() {
+                                        print!("You> ");
+                                        let _ = io::stdout().flush();
+                                        continue;
+                                    }
+                                    break line;
+                                }
+                                Ok(None) => break String::new(),
+                                Err(error) => {
+                                    eprintln!("[TextSession] Could not read input: {error}");
+                                    break String::new();
+                                }
+                            }
                         }
-                        line
-                    }
-                    Err(error) => {
-                        eprintln!("[TextSession] Could not read input: {error}");
-                        break;
                     }
                 }
             }

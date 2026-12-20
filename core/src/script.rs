@@ -129,7 +129,8 @@ fn should_split_inline_pipes(line: &str) -> bool {
         || lower.starts_with("ask ")
         || lower.starts_with("type ")
         || lower.starts_with("watch ")
-        || lower.starts_with("check "))
+        || lower.starts_with("check ")
+        || lower.starts_with("screenshot "))
 }
 
 fn collect_script_lines(raw: &str) -> Vec<(usize, String)> {
@@ -192,6 +193,26 @@ fn parse_script_line(
         ));
     }
     let lower = line.to_ascii_lowercase();
+    if lower == "screenshot" || lower.starts_with("screenshot ") {
+        let expectation = if lower == "screenshot" {
+            "inspect current screen state".to_string()
+        } else {
+            let reason = line["screenshot".len()..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if reason.is_empty() {
+                "inspect current screen state".to_string()
+            } else {
+                reason.to_string()
+            }
+        };
+        return Ok(ScriptStmt::Check {
+            capability: CheckCapability::Visual,
+            expectation,
+        });
+    }
     if let Some(after) = lower.strip_prefix("check ") {
         let rest = &line[6..];
         let (capability, expectation_raw) = if after.starts_with("visual ") {
@@ -502,5 +523,28 @@ done
 
         let reply = "reply A | B | C";
         assert_eq!(count_script_lines(reply), 1);
+    }
+
+    #[test]
+    fn parses_screenshot_statement_as_visual_checkpoint() {
+        let raw = "click 100 100\nscreenshot verify dialog opened\nwait 0.2";
+        let script = parse_script(raw, &capture(), &[]).unwrap();
+        assert_eq!(script.lines.len(), 3);
+        assert!(matches!(
+            script.lines[1].stmt,
+            ScriptStmt::Check {
+                capability: CheckCapability::Visual,
+                ref expectation,
+            } if expectation == "verify dialog opened"
+        ));
+
+        let bare = parse_script("screenshot", &capture(), &[]).unwrap();
+        assert!(matches!(
+            bare.lines[0].stmt,
+            ScriptStmt::Check {
+                capability: CheckCapability::Visual,
+                ref expectation,
+            } if !expectation.is_empty()
+        ));
     }
 }

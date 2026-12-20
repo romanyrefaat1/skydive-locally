@@ -35,6 +35,21 @@ monitor.onSubmitTask = { [weak server] text in
     ])
 }
 
+monitor.onModeChange = { mode in
+    switch mode {
+    case .voice:
+        Task {
+            do {
+                try await voiceListener.startListening()
+            } catch {
+                monitor.updateStatus("error|Voice start failed: \(error.localizedDescription)")
+            }
+        }
+    case .text:
+        voiceListener.stopListening()
+    }
+}
+
 observer.onSnapshotChanged = { snap in
     guard let data = try? JSONEncoder().encode(snap),
           let obj = try? JSONSerialization.jsonObject(with: data) else { return }

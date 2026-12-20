@@ -63,7 +63,6 @@ enum CompletionDecision {
 #[derive(Debug, Clone)]
 struct CompletionProposal {
     goal: String,
-    tier: CompletionTier,
     observation_turn: usize,
     ui_actions_taken: usize,
     visual_checkpoints_taken: usize,
@@ -81,7 +80,7 @@ impl CompletionValidator {
     fn validate(
         &mut self,
         goal: &str,
-        tier: CompletionTier,
+        _tier: CompletionTier,
         observation_turn: usize,
         observation_available: bool,
         ui_actions_taken: usize,
@@ -106,7 +105,6 @@ impl CompletionValidator {
         match self.pending.take() {
             Some(previous)
                 if previous.goal == goal
-                    && previous.tier == tier
                     && previous.ui_actions_taken == ui_actions_taken
                     && previous.visual_checkpoints_taken == visual_checkpoints_taken
                     && observation_turn > previous.observation_turn =>
@@ -115,7 +113,6 @@ impl CompletionValidator {
             }
             Some(previous)
                 if previous.goal == goal
-                    && previous.tier == tier
                     && previous.ui_actions_taken == ui_actions_taken
                     && previous.visual_checkpoints_taken == visual_checkpoints_taken =>
             {
@@ -125,7 +122,6 @@ impl CompletionValidator {
             _ => {
                 self.pending = Some(CompletionProposal {
                     goal: goal.to_string(),
-                    tier,
                     observation_turn,
                     ui_actions_taken,
                     visual_checkpoints_taken,
@@ -236,7 +232,9 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut steps_taken = 0usize;
     let mut ui_actions_taken = 0usize;
     let mut visual_checkpoints_taken = 0usize;
+    let mut consecutive_visual_checkpoints_no_progress = 0usize;
     let mut no_progress_completion_attempts = 0usize;
+    let mut consecutive_duplicate_visual_checks = 0usize;
     let mut replans = 0usize;
     let mut consecutive_waits = 0usize;
     const MAX_CONSECUTIVE_WAITS: usize = 3;
@@ -245,6 +243,7 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut pending_resume_goal: Option<String> = None;
     let mut completion_validator = CompletionValidator::default();
     let mut force_tier1_next_turn = false;
+    let mut force_visual_next_turn = false;
     let mut pending_watch_condition: Option<String> = None;
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
     let mut pending_writing_ready = false;
@@ -434,9 +433,8 @@ pub async fn run_task_loop_with_ocr_and_router<
             }
         }
 
-        let active_instruction = pending_resume_goal.as_deref().unwrap_or(instruction);
-        let defer_visual_until_navigation = !cfg.force_visual
-            && steps_taken == 0
+        let active_instruction = instruction;
+        let defer_visual_until_navigation = steps_taken == 0
             && navigation_precedes_interaction(active_instruction)
             && !exec.cache().current().is_some_and(|s| {
                 !has_actionable_ax_elements(s)
@@ -449,15 +447,18 @@ pub async fn run_task_loop_with_ocr_and_router<
             .current()
             .map(|snap| needs_visual_vlm(active_instruction, snap, ocr_capture.as_ref()))
             .unwrap_or(false);
-        let suppress_visual_this_turn = force_tier1_next_turn;
+        let request_visual_this_turn = force_visual_next_turn;
+        force_visual_next_turn = false;
+        let suppress_visual_this_turn = force_tier1_next_turn && !request_visual_this_turn;
         force_tier1_next_turn = false;
         let visual_needed_before_capture = !suppress_visual_this_turn
-            && should_capture_visually(
-                cfg.force_visual,
-                defer_visual_until_navigation,
-                last_error.as_deref(),
-                target_needs_visual,
-            );
+            && (request_visual_this_turn
+                || should_capture_visually(
+                    cfg.force_visual,
+                    defer_visual_until_navigation,
+                    last_error.as_deref(),
+                    target_needs_visual,
+                ));
         let wants_vlm_image = vlm_client.is_some() && visual_needed_before_capture;
         let missing_ocr = visual_needed_before_capture && ocr_capture.is_none();
         let missing_image = wants_vlm_image
@@ -701,10 +702,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let has_tool_calls = !response.tool_calls.is_empty();
                 let tool_script = crate::ui_tars::tool_calls_are_script(&response.tool_calls);
                 let trimmed_lower = raw_output.trim().to_ascii_lowercase();
-                if trimmed_lower.starts_with("check ") && !has_tool_calls {
-                    let msg = format!(
-                        "You already requested a visual check on the current screenshot. Inspect the attached screenshot now and emit ONLY the missing/repair actions (starting with a # diagnosis comment), or done if everything requested is visibly complete."
-                    );
+                if (trimmed_lower.starts_with("check ")
+                    || trimmed_lower == "screenshot"
+                    || trimmed_lower.starts_with("screenshot "))
+                    && !has_tool_calls
+                {
+                    let msg = "DUPLICATE_VISUAL_CHECK: You already requested a visual check on the current screenshot. Inspect the attached screenshot now and emit ONLY the missing/repair actions starting with a `# plan:` comment. If you cannot proceed, emit `ask <short question>` instead of `done`."
+                        .to_string();
                     return Err(crate::llm::LlmError::InvalidJson(msg));
                 }
                 let non_trivial_lines = crate::script::count_script_lines(&raw_output);
@@ -1070,6 +1074,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 ui_actions_taken += completed_ui_actions;
                 if completed_ui_actions > 0 {
                     visual_checkpoints_taken = 0;
+                    consecutive_visual_checkpoints_no_progress = 0;
                     no_progress_completion_attempts = 0;
                     completion_validator.reset();
                 }
@@ -1188,10 +1193,24 @@ pub async fn run_task_loop_with_ocr_and_router<
                     }
                     crate::script::ScriptStopReason::CheckPoint { capability, .. } => {
                         if capability == crate::script::CheckCapability::Visual {
+                            if completed_ui_actions == 0
+                                && consecutive_visual_checkpoints_no_progress >= 1
+                            {
+                                last_error = Some(format!(
+                                    "{feedback} | GUARD: skipped duplicate screenshot/visual checkpoint because no UI actions ran since the previous checkpoint. Act on the current observation or emit `done` if complete."
+                                ));
+                                continue;
+                            }
                             visual_checkpoints_taken += 1;
+                            if completed_ui_actions == 0 {
+                                consecutive_visual_checkpoints_no_progress += 1;
+                            } else {
+                                consecutive_visual_checkpoints_no_progress = 0;
+                            }
+                            force_visual_next_turn = true;
                         }
                         last_error = Some(format!(
-                            "{feedback} | Inspect the fresh screenshot: do NOT redraw items that are already visibly on screen and do NOT emit a bare `check visual`. Output `# <what is missing or wrong>` followed by only the repair actions, or `done` if complete."
+                            "{feedback} | Inspect the fresh screenshot: do NOT redraw items that are already visibly on screen and do NOT emit a bare `check visual` or `screenshot`. Start with `# plan: <what exists, what is missing, next steps>` followed by the repair actions, or `ask <short question>` if blocked. Emit `done` only when every requested change is visibly complete."
                         ));
                         continue;
                     }
@@ -1238,6 +1257,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 continue;
             }
             Ok(PlannedTurn::Finished(summary, tier)) => {
+                consecutive_duplicate_visual_checks = 0;
                 let summary = if summary.is_empty() {
                     match tier {
                         CompletionTier::Text => "Text planner reported the task complete".into(),
@@ -1246,6 +1266,39 @@ pub async fn run_task_loop_with_ocr_and_router<
                 } else {
                     summary
                 };
+                if tier == CompletionTier::Visual && pending_resume_goal.is_some() {
+                    let goal = pending_resume_goal.take().unwrap_or_default();
+                    println!("[Tier2 -> Tier1] Returning visual answer to text planner: {summary}");
+                    completion_validator.reset();
+                    cfg.force_visual = false;
+                    force_tier1_next_turn = true;
+                    last_error = Some(format!(
+                        "Effect: Tier 2 answered the visual inspection ({summary}). Continue the original task (\"{instruction}\") and follow up on: {goal}"
+                    ));
+                    continue;
+                }
+                if instruction_is_ongoing_loop(active_instruction)
+                    && !summary_signals_ongoing_end(&summary)
+                {
+                    replans += 1;
+                    if replans > cfg.max_replans {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: format!(
+                                "Stopped ongoing task after repeated premature completion attempts: {active_instruction}"
+                            ),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    if tier == CompletionTier::Visual {
+                        cfg.force_visual = true;
+                    }
+                    last_error = Some(format!(
+                        "Effect: \"{active_instruction}\" is an ongoing turn-taking task, so `done` is NOT accepted until the game or interaction genuinely ends. Make your next move or emit `watch <condition>` to wait for the external change."
+                    ));
+                    continue;
+                }
                 let observation_available = match tier {
                     CompletionTier::Text => exec.cache().current().is_some(),
                     CompletionTier::Visual => ocr_capture
@@ -1291,7 +1344,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     }
                     CompletionDecision::MissingProgress => {
                         no_progress_completion_attempts += 1;
-                        if no_progress_completion_attempts >= 2 {
+                        if no_progress_completion_attempts >= 4 {
                             return TaskOutcome {
                                 completed: false,
                                 summary: format!(
@@ -1301,9 +1354,15 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 replans,
                             };
                         }
-                        last_error = Some(format!(
-                            "Effect: completion evidence is missing. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. Continue with the requested changes and inspect the screen before saying done: {active_instruction}"
-                        ));
+                        last_error = Some(if no_progress_completion_attempts >= 3 {
+                            format!(
+                                "Effect: no effective UI progress after {no_progress_completion_attempts} attempts. Emit `reply <why you cannot complete this task and what you currently see on screen>` instead of `done` or another question: {active_instruction}"
+                            )
+                        } else {
+                            format!(
+                                "Effect: no verified UI progress yet (attempt {no_progress_completion_attempts}/3; verified actions: {ui_actions_taken}). Do NOT output `done`. Either start with `# plan: ...` and perform the missing actions, or emit `ask <short question>` if blocked: {active_instruction}"
+                            )
+                        });
                         continue;
                     }
                     CompletionDecision::MissingObservation => {
@@ -1325,10 +1384,46 @@ pub async fn run_task_loop_with_ocr_and_router<
                 };
             }
             Err(e) => {
-                let planner_error = format!("Planner error: {e}");
+                let is_duplicate_visual_check = matches!(
+                    &e,
+                    crate::llm::LlmError::InvalidJson(message)
+                        if message.starts_with("DUPLICATE_VISUAL_CHECK: ")
+                );
+                let planner_error = match &e {
+                    crate::llm::LlmError::InvalidJson(message)
+                        if message.starts_with("DUPLICATE_VISUAL_CHECK: ") =>
+                    {
+                        consecutive_duplicate_visual_checks += 1;
+                        let base = message
+                            .trim_start_matches("DUPLICATE_VISUAL_CHECK: ")
+                            .trim();
+                        if consecutive_duplicate_visual_checks >= 2 {
+                            format!(
+                                "{base} (Attempt {consecutive_duplicate_visual_checks}/3 — do NOT emit `check visual` or `screenshot` again. Either perform a concrete action, emit `watch <condition>` if waiting for another player, or emit `ask <short question>`.)"
+                            )
+                        } else {
+                            base.to_string()
+                        }
+                    }
+                    _ => {
+                        consecutive_duplicate_visual_checks = 0;
+                        format!("Planner error: {e}")
+                    }
+                };
                 if use_vlm_tier2 {
                     replans += 1;
-                    if last_error.as_deref() == Some(planner_error.as_str())
+                    if is_duplicate_visual_check && consecutive_duplicate_visual_checks >= 3 {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: format!(
+                                "Visual loop paused after {consecutive_duplicate_visual_checks} consecutive visual checks without taking an action on: {active_instruction}"
+                            ),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    if (!is_duplicate_visual_check
+                        && last_error.as_deref() == Some(planner_error.as_str()))
                         || replans > cfg.max_replans
                     {
                         return TaskOutcome {
@@ -1645,7 +1740,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                 } else {
                     println!("[Tier1 -> Tier2] Escalating to vision: {reason}");
                     cfg.force_visual = true;
-                    last_error = None;
+                    last_error = pending_resume_goal.as_deref().map(|goal| {
+                        format!(
+                            "Effect: Tier 1 escalated for visual assistance ({reason}). Primary task: {instruction}. Also report back on: {goal}"
+                        )
+                    });
                 }
                 break;
             }
@@ -2556,6 +2655,45 @@ fn instruction_requires_visible_change(instruction: &str) -> bool {
     instruction.split(|c: char| !c.is_alphanumeric()).any(|word| {
         CHANGE_VERBS.iter().any(|verb| word.eq_ignore_ascii_case(verb))
     })
+}
+
+fn instruction_is_ongoing_loop(instruction: &str) -> bool {
+    let lower = instruction.to_ascii_lowercase();
+    const ONGOING_PHRASES: &[&str] = &[
+        "keep repeating",
+        "repeat this",
+        "repeat until",
+        "until the game ends",
+        "until game ends",
+        "until game over",
+        "stay awake",
+        "wait for my move",
+        "waiting for my move",
+        "keep playing",
+        "the whole game",
+        "turn by turn",
+        "play against me",
+        "until i stop",
+        "until checkmate",
+    ];
+    ONGOING_PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+fn summary_signals_ongoing_end(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    const END_PHRASES: &[&str] = &[
+        "checkmate",
+        "stalemate",
+        "game over",
+        "game ended",
+        "game has ended",
+        "resigned",
+        "draw",
+        "won the game",
+        "lost the game",
+        "match ended",
+    ];
+    END_PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
 fn counts_as_ui_progress(action: &Action) -> bool {

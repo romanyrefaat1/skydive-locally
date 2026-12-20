@@ -1,0 +1,20 @@
+==> Model configuration:
+    Planner: qwen4
+    Tier 2: qwen4
+    Writer: Qwen3-1.7B-MLX-4bit
+    Thinking: OFF (ENABLE_THINKING)
+    Command splitting: OFF (ENABLE_COMMAND_SPLITTING)
+    Vision observation: screenshot_only (VLM_OBSERVATION_MODE)
+==> Using cached MacAgentNative binary (set REBUILD=1 to force rebuild)
+==> Starting MacAgentNative daemon...
+==> Building agent-core...
+   Compiling agent-core v0.1.0 (/Users/mac/By me/Personal Coding/trying-to-vibecode-skydive/core)
+warning: unused variable: `stabilized`
+    --> src/voice.rs:1785:37
+     |
+1785 | ...                   let stabilized = !partial_norm.is_empty() && partial_norm == prev_partial_norm;
+     |                           ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_stabilized`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `agent-core` (lib) generated 1 warning (run `cargo fix --lib -p agent-core` to apply 1 suggestion)
