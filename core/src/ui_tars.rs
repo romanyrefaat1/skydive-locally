@@ -489,12 +489,10 @@ fn normalized_window_point(
 ) -> Result<(f64, f64), String> {
     let nx = raw_x
         .parse::<f64>()
-        .map_err(|_| format!("invalid normalized x `{raw_x}`"))?
-        .clamp(0.0, 1000.0);
+        .map_err(|_| format!("invalid normalized x `{raw_x}`"))?;
     let ny = raw_y
         .parse::<f64>()
-        .map_err(|_| format!("invalid normalized y `{raw_y}`"))?
-        .clamp(0.0, 1000.0);
+        .map_err(|_| format!("invalid normalized y `{raw_y}`"))?;
     if !nx.is_finite() || !ny.is_finite() {
         return Err("normalized coordinates must be finite numbers".into());
     }
@@ -1001,10 +999,10 @@ mod tests {
         assert!(matches!(
             decision,
             UiTarsDecision::Execute(ref action)
-                if action.target == crate::schema::ActionTarget::Coordinates {
+                if action.target == (crate::schema::ActionTarget::Coordinates {
                     x: 1000.0,
                     y: 800.0
-                }
+                })
         ));
     }
 
