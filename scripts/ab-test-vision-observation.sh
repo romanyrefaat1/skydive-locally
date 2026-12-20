@@ -89,7 +89,7 @@ run_trial() {
   ENABLE_COMMAND_SPLITTING=0 \
   MAC_AGENT_OUTPUT_LOG="$native_log" \
   MAC_AGENT_TIMINGS="$timing_file" \
-    ./scripts/run.sh "$TASK" 2>&1 | tee "$log"
+    ./scripts/run.sh "$TASK" </dev/null 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   set -e
 
