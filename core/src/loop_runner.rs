@@ -554,7 +554,8 @@ pub async fn run_task_loop_with_ocr_and_router<
                     return Err(crate::llm::LlmError::InvalidJson(msg));
                 }
                 let non_trivial_lines = crate::script::count_script_lines(&response.raw_text);
-                if non_trivial_lines > 1 {
+                let is_multiline_reply = trimmed_lower.starts_with("reply ");
+                if non_trivial_lines > 1 && !is_multiline_reply {
                     let (script, raw_script) = match crate::script::parse_script(&response.raw_text, capture, &targets) {
                         Ok(script) => (script, response.raw_text),
                         Err(err) => {
