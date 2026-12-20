@@ -594,3 +594,51 @@ fn ui_tars_can_watch_and_click_unlabelled_coordinates() {
         other => panic!("expected an executable click, got {other:?}"),
     }
 }
+
+
+#[test]
+fn deterministic_splitter_classifies_spatial_steps_by_the_whole_instruction() {
+    use agent_core::llm::{CommandSplitter, CommandStepStrategy};
+
+    let plan = CommandSplitter::deterministic_split_clauses(
+        "open Excalidraw and create a diagram on the canvas",
+    )
+    .expect("explicit conjunctions should split");
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0].strategy, CommandStepStrategy::Function);
+    assert_eq!(plan[1].strategy, CommandStepStrategy::Visual);
+
+    let mixed = CommandSplitter::deterministic_split_clauses(
+        "open Safari and click Compose",
+    )
+    .expect("explicit conjunctions should split");
+    assert_eq!(mixed[0].strategy, CommandStepStrategy::Function);
+    assert_eq!(mixed[1].strategy, CommandStepStrategy::Planner);
+
+    let parsed = CommandSplitter::parse_split_plan_lines(
+        "open Excalidraw\ncreate a diagram on the canvas\nwrite a short title",
+    )
+    .expect("line plan should parse");
+    assert_eq!(parsed[0].strategy, CommandStepStrategy::Function);
+    assert_eq!(parsed[1].strategy, CommandStepStrategy::Visual);
+    assert_eq!(parsed[2].strategy, CommandStepStrategy::Planner);
+}
+
+#[test]
+fn untagged_json_split_steps_use_the_same_semantic_default_classifier() {
+    use agent_core::llm::{CommandSplitter, CommandStepStrategy};
+
+    let plan = CommandSplitter::parse_split_plan_json(
+        r#"{"can_split":true,"steps":["open Excalidraw","create a diagram on the canvas"]}"#,
+    )
+    .expect("multi-step JSON should parse");
+    assert_eq!(plan[0].strategy, CommandStepStrategy::Function);
+    assert_eq!(plan[1].strategy, CommandStepStrategy::Visual);
+
+    let object_steps = CommandSplitter::parse_split_plan_json(
+        r#"{"can_split":true,"steps":[{"instruction":"open Excalidraw"},{"instruction":"create a diagram in the canvas"}]}"#,
+    )
+    .expect("object-form steps without an explicit strategy should be classified");
+    assert_eq!(object_steps[0].strategy, CommandStepStrategy::Function);
+    assert_eq!(object_steps[1].strategy, CommandStepStrategy::Visual);
+}
