@@ -190,7 +190,8 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
 script ::= script_line ("\n" script_line)*
 script_line ::= script_command | comment
 comment ::= "#" [^\n\r]*
-one_shot ::= "reply " line_text | "ask " line_text | "watch " line_text | "tier1" (" " line_text)?
+one_shot ::= "reply " reply_text | "ask " line_text | "watch " line_text | "tier1" (" " line_text)?
+reply_text ::= [^]+
 coordinate ::= "0" | [1-9] [0-9]{{0,2}} | "1000"
 unsigned_number ::= [0-9]+ ("." [0-9]+)?
 line_text ::= [^\n\r]+
