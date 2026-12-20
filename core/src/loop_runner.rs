@@ -2529,6 +2529,24 @@ fn instruction_requests_ui_action(instruction: &str) -> bool {
 }
 
 fn instruction_requires_visible_change(instruction: &str) -> bool {
+    let lower = instruction.to_ascii_lowercase();
+    const CORRECTION_PHRASES: &[&str] = &[
+        "haven't done anything",
+        "havent done anything",
+        "have not done anything",
+        "didn't do anything",
+        "didnt do anything",
+        "did not do anything",
+        "you did nothing",
+        "nothing happened",
+        "haven't done it",
+        "havent done it",
+        "have not done it",
+    ];
+    if CORRECTION_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+
     const CHANGE_VERBS: &[&str] = &[
         "draw", "drawing", "sketch", "create", "build", "make", "add", "extend", "edit",
         "update", "modify", "change", "resize", "reposition", "connect", "arrange",
@@ -2872,6 +2890,8 @@ mod completion_validator_tests {
         assert!(instruction_requires_visible_change("draw a simple API diagram"));
         assert!(!instruction_requires_visible_change("what is an API?"));
         assert!(!instruction_requires_visible_change("open Excalidraw"));
+        assert!(instruction_requires_visible_change("No you havent done anything"));
+        assert!(instruction_requires_visible_change("You did not do anything"));
     }
 
     #[test]
