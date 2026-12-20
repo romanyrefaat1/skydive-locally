@@ -453,7 +453,12 @@ done
 
     #[test]
     fn rejects_one_shot_decisions_inside_scripts() {
-        for raw in ["reply The diagram is complete", "ask Which app?", "watch the page changes", "tier1 return to text planner"] {
+        for raw in [
+            "reply The diagram is complete",
+            "ask Which app?",
+            "watch the page changes",
+            "tier1 return to text planner",
+        ] {
             let error = parse_script(raw, &capture(), &[]).unwrap_err();
             assert!(error.contains("not a SkydiveScript statement"), "{raw}: {error}");
         }
