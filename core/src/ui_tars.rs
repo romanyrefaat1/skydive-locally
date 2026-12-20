@@ -132,14 +132,12 @@ fn alternatives(items: impl IntoIterator<Item = String>) -> String {
 pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
     let mut rules = Vec::new();
     let mut all_commands = Vec::new();
-    let mut first_commands = Vec::new();
 
     if !constraints.ax_ids.is_empty() {
         let ids = alternatives(constraints.ax_ids.iter().map(|id| ebnf_literal(id)));
         rules.push(format!("ax_id ::= {ids}"));
         rules.push("press_command ::= \"press \" ax_id".to_string());
         all_commands.push("press_command".to_string());
-        first_commands.push("press_command".to_string());
     }
     if !constraints.target_numbers.is_empty() {
         let targets = alternatives(constraints.target_numbers.iter().map(|n| ebnf_literal(&n.to_string())));
@@ -147,7 +145,6 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         rules.push("click_target_command ::= (\"click \" | \"double \" | \"right \") target_number".to_string());
         rules.push("drag_targets_command ::= \"drag \" target_number \" \" target_number".to_string());
         all_commands.extend(["click_target_command".to_string(), "drag_targets_command".to_string()]);
-        first_commands.extend(["click_target_command".to_string(), "drag_targets_command".to_string()]);
     }
 
     rules.extend([
@@ -166,15 +163,13 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         "scroll_command", "key_command", "type_command", "wait_command", "done_command"
     ];
     all_commands.extend(base.iter().map(|name| name.to_string()));
-    first_commands.extend(base.iter().map(|name| name.to_string()));
     all_commands.push("check_command".to_string());
 
     rules.push(format!("script_command ::= {}", all_commands.join(" | ")));
-    rules.push(format!("first_command ::= {}", first_commands.join(" | ")));
 
     format!(
         r#"root ::= script | one_shot
-script ::= first_command ("\n" script_line)*
+script ::= script_line ("\n" script_line)*
 script_line ::= script_command | comment
 comment ::= "#" [^\n\r]*
 one_shot ::= "reply " line_text | "ask " line_text | "watch " line_text | "tier1" (" " line_text)?
@@ -454,10 +449,11 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
             let script_outcome = crate::script::run_script(exec, &script).await;
             steps_taken += script_outcome.completed_steps.len();
             match script_outcome.stop_reason {
-                crate::script::ScriptStopReason::Done | crate::script::ScriptStopReason::Completed => {
+                crate::script::ScriptStopReason::Done => {
                     return outcome(true, script_outcome.format_feedback(), steps_taken);
                 }
-                crate::script::ScriptStopReason::CheckPoint { .. } => {
+                crate::script::ScriptStopReason::Completed
+                | crate::script::ScriptStopReason::CheckPoint { .. } => {
                     history.push(script_outcome.format_feedback());
                     continue;
                 }
