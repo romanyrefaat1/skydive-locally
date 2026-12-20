@@ -15,6 +15,8 @@ else
   unset OMLX_API_KEY || true
 fi
 export ENABLE_THINKING="${ENABLE_THINKING:-0}"
+export ENABLE_COMMAND_SPLITTING="${ENABLE_COMMAND_SPLITTING:-0}"
+export VLM_OBSERVATION_MODE="${VLM_OBSERVATION_MODE:-full}"
 
 # Model configuration
 if [[ "$PROVIDER" == "omlx" ]]; then
@@ -37,6 +39,8 @@ echo "    Planner: $MODEL"
 echo "    Tier 2: $VLM_MODEL"
 echo "    Writer: $WRITING_MODEL"
 echo "    Thinking: $([[ "$ENABLE_THINKING" == "1" || "$ENABLE_THINKING" == "true" ]] && echo ON || echo OFF) (ENABLE_THINKING)"
+echo "    Command splitting: $([[ "$ENABLE_COMMAND_SPLITTING" == "1" || "$ENABLE_COMMAND_SPLITTING" == "true" ]] && echo ON || echo OFF) (ENABLE_COMMAND_SPLITTING)"
+echo "    Vision observation: $VLM_OBSERVATION_MODE (VLM_OBSERVATION_MODE)"
 
 TRACE_FILE="$ROOT_DIR/trace.jsonl"
 TIMING_FILE="${MAC_AGENT_TIMINGS:-$ROOT_DIR/timings.jsonl}"

@@ -26,11 +26,38 @@ enum CompletionTier {
     Visual,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VlmObservationMode {
+    ScreenshotOnly,
+    ScreenshotOcrAndAx,
+}
+
+impl VlmObservationMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "screenshot_only" | "screen_only" | "image_only" => Self::ScreenshotOnly,
+            _ => Self::ScreenshotOcrAndAx,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("VLM_OBSERVATION_MODE").ok().as_deref())
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ScreenshotOnly => "screenshot_only",
+            Self::ScreenshotOcrAndAx => "screenshot+ocr+ax",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CompletionDecision {
     NeedsConfirmation,
     Verified,
     MissingObservation,
+    MissingProgress,
 }
 
 #[derive(Debug, Clone)]
@@ -38,11 +65,13 @@ struct CompletionProposal {
     goal: String,
     tier: CompletionTier,
     observation_turn: usize,
+    ui_actions_taken: usize,
+    visual_checkpoints_taken: usize,
 }
 
-/// A model's completion signal is only a proposal. The same validator is shared
-/// by the text planner and visual planner; it accepts completion only after the
-/// same tier confirms the same goal against a subsequent observation.
+/// A model's completion signal is only a proposal. Visible-change tasks require
+/// verified content-changing actions. Visual tasks also require a checkpoint
+/// after the last change and a later observation from the same tier.
 #[derive(Debug, Default)]
 struct CompletionValidator {
     pending: Option<CompletionProposal>,
@@ -55,21 +84,41 @@ impl CompletionValidator {
         tier: CompletionTier,
         observation_turn: usize,
         observation_available: bool,
+        ui_actions_taken: usize,
+        visual_checkpoints_taken: usize,
+        requires_visible_change: bool,
+        requires_visual_checkpoint: bool,
     ) -> CompletionDecision {
         if !observation_available {
             self.pending = None;
             return CompletionDecision::MissingObservation;
         }
 
+        if requires_visible_change && ui_actions_taken == 0 {
+            self.pending = None;
+            return CompletionDecision::MissingProgress;
+        }
+        if requires_visual_checkpoint && visual_checkpoints_taken == 0 {
+            self.pending = None;
+            return CompletionDecision::MissingProgress;
+        }
+
         match self.pending.take() {
             Some(previous)
                 if previous.goal == goal
                     && previous.tier == tier
+                    && previous.ui_actions_taken == ui_actions_taken
+                    && previous.visual_checkpoints_taken == visual_checkpoints_taken
                     && observation_turn > previous.observation_turn =>
             {
                 CompletionDecision::Verified
             }
-            Some(previous) if previous.goal == goal && previous.tier == tier => {
+            Some(previous)
+                if previous.goal == goal
+                    && previous.tier == tier
+                    && previous.ui_actions_taken == ui_actions_taken
+                    && previous.visual_checkpoints_taken == visual_checkpoints_taken =>
+            {
                 self.pending = Some(previous);
                 CompletionDecision::NeedsConfirmation
             }
@@ -78,6 +127,8 @@ impl CompletionValidator {
                     goal: goal.to_string(),
                     tier,
                     observation_turn,
+                    ui_actions_taken,
+                    visual_checkpoints_taken,
                 });
                 CompletionDecision::NeedsConfirmation
             }
@@ -183,6 +234,9 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut recent_click_label_sigs: Vec<String> = Vec::new();
     let mut executed_action_history: Vec<String> = Vec::new();
     let mut steps_taken = 0usize;
+    let mut ui_actions_taken = 0usize;
+    let mut visual_checkpoints_taken = 0usize;
+    let mut no_progress_completion_attempts = 0usize;
     let mut replans = 0usize;
     let mut consecutive_waits = 0usize;
     const MAX_CONSECUTIVE_WAITS: usize = 3;
@@ -201,6 +255,10 @@ pub async fn run_task_loop_with_ocr_and_router<
         .unwrap_or_default();
     let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
     let vlm_client = VlmClient::discover_omlx(&base_url).await;
+    let vlm_observation_mode = VlmObservationMode::from_env();
+    if vlm_client.is_some() {
+        println!("[VLM][observation] mode={}", vlm_observation_mode.label());
+    }
 
     let mut next_turn = 0usize;
     let mut turn_limit = cfg.max_turns;
@@ -540,6 +598,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     generated.len()
                                 );
                                 steps_taken += 1;
+                                if res.verified {
+                                    ui_actions_taken += 1;
+                                    visual_checkpoints_taken = 0;
+                                    no_progress_completion_attempts = 0;
+                                }
                                 last_error = Some(format!(
                                     "Effect: background writing_llm completed and injected {} chars into the focused editor — verify screen or emit done.",
                                     generated.len()
@@ -587,13 +650,22 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let image = capture.image_base64.as_deref().ok_or_else(|| {
                     crate::llm::LlmError::Provider("UI-TARS screenshot image is unavailable".into())
                 })?;
+                // Observation ablation: preserve the screenshot while optionally
+                // withholding OCR detections and the accessibility tree from the VLM.
+                let mut visual_capture = (*capture).clone();
+                let mut visual_snapshot = state_snapshot.clone();
+                if vlm_observation_mode == VlmObservationMode::ScreenshotOnly {
+                    visual_capture.ocr_elements.clear();
+                    visual_snapshot.elements.clear();
+                }
                 let targets = crate::ui_tars::select_visual_targets(
-                    capture,
-                    &state_snapshot,
+                    &visual_capture,
+                    &visual_snapshot,
                     active_instruction,
                 );
-                let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
-                let ax_controls = crate::ui_tars::format_ax_controls(&state_snapshot);
+                let mut prompt =
+                    crate::ui_tars::build_action_prompt(active_instruction, &targets);
+                let ax_controls = crate::ui_tars::format_ax_controls(&visual_snapshot);
                 if !ax_controls.is_empty() {
                     prompt = format!("{prompt}\nAXControls: {ax_controls}");
                 }
@@ -614,7 +686,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     );
                 }
                 let constraints =
-                    crate::ui_tars::build_action_constraints(&state_snapshot, &targets);
+                    crate::ui_tars::build_action_constraints(&visual_snapshot, &targets);
                 let use_tools = !vlm.uses_omlx_grammar();
                 let system_prompt = crate::ui_tars::build_system_prompt(use_tools);
                 let response = vlm
@@ -646,7 +718,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 {
                     let (script, raw_script) = match crate::script::parse_script(
                         &raw_output,
-                        capture,
+                        &visual_capture,
                         &targets,
                     ) {
                         Ok(script) => (script, raw_output),
@@ -669,7 +741,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     .map_err(crate::llm::LlmError::InvalidJson)?
                             };
                             let retry_script =
-                                crate::script::parse_script(&retry_output, capture, &targets)
+                                crate::script::parse_script(&retry_output, &visual_capture, &targets)
                                     .map_err(crate::llm::LlmError::InvalidJson)?;
                             (retry_script, retry_output)
                         }
@@ -678,7 +750,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 }
                 let parsed = match crate::ui_tars::parse_ui_tars_response(
                     &raw_output,
-                    capture,
+                    &visual_capture,
                     &targets,
                 ) {
                     Ok(decision) => decision,
@@ -707,12 +779,16 @@ pub async fn run_task_loop_with_ocr_and_router<
                             || crate::script::count_script_lines(&retry_output) > 1
                         {
                             let retry_script =
-                                crate::script::parse_script(&retry_output, capture, &targets)
+                                crate::script::parse_script(&retry_output, &visual_capture, &targets)
                                     .map_err(crate::llm::LlmError::InvalidJson)?;
                             return Ok(PlannedTurn::Script(retry_script, retry_output));
                         }
-                        crate::ui_tars::parse_ui_tars_response(&retry_output, capture, &targets)
-                            .map_err(crate::llm::LlmError::InvalidJson)?
+                        crate::ui_tars::parse_ui_tars_response(
+                            &retry_output,
+                            &visual_capture,
+                            &targets,
+                        )
+                        .map_err(crate::llm::LlmError::InvalidJson)?
                     }
                     Err(err) => return Err(crate::llm::LlmError::InvalidJson(err)),
                 };
@@ -874,6 +950,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let mut stream_failed: Option<String> = None;
                 for (act, res) in early_results {
                     steps_taken += 1;
+                    if res.success && res.verified && counts_as_ui_progress(&act) {
+                        ui_actions_taken += 1;
+                        visual_checkpoints_taken = 0;
+                        no_progress_completion_attempts = 0;
+                        completion_validator.reset();
+                    }
                     if let Some(path) = &cfg.trace_path {
                         let entry = TraceEntry {
                             step: steps_taken,
@@ -972,7 +1054,23 @@ pub async fn run_task_loop_with_ocr_and_router<
                 consecutive_waits = 0;
                 let planned_len = script.lines.len();
                 let outcome = crate::script::run_script(exec, &script).await;
-                if !outcome.completed_steps.is_empty() {
+                let completed_ui_actions = script
+                    .lines
+                    .iter()
+                    .zip(outcome.completed_steps.iter())
+                    .filter(|(line, feedback)| {
+                        !feedback.ends_with("(unverified)")
+                            && matches!(
+                                &line.stmt,
+                                crate::script::ScriptStmt::Action(action)
+                                    if counts_as_ui_progress(action)
+                            )
+                    })
+                    .count();
+                ui_actions_taken += completed_ui_actions;
+                if completed_ui_actions > 0 {
+                    visual_checkpoints_taken = 0;
+                    no_progress_completion_attempts = 0;
                     completion_validator.reset();
                 }
                 steps_taken += outcome.completed_steps.len();
@@ -1000,6 +1098,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                             ocr_capture
                                 .as_ref()
                                 .is_some_and(|capture| capture.image_base64.is_some()),
+                            ui_actions_taken,
+                            visual_checkpoints_taken,
+                            instruction_requires_visible_change(active_instruction),
+                            instruction_requires_visible_change(active_instruction),
                         ) {
                             CompletionDecision::Verified => {
                                 if let Some(goal) = pending_resume_goal.take() {
@@ -1022,6 +1124,23 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 cfg.force_visual = true;
                                 last_error = Some(format!(
                                     "Effect: UI-TARS proposed completion for \"{active_instruction}\", but this is not yet accepted. Re-observe the screen and verify the entire requested result. Repair anything missing; only report done if the visible result satisfies the goal."
+                                ));
+                                continue;
+                            }
+                            CompletionDecision::MissingProgress => {
+                                no_progress_completion_attempts += 1;
+                                if no_progress_completion_attempts >= 2 {
+                                    return TaskOutcome {
+                                        completed: false,
+                                        summary: format!(
+                                            "UI-TARS repeatedly reported completion without verified content changes and a final visual checkpoint for: {active_instruction}"
+                                        ),
+                                        steps_taken,
+                                        replans,
+                                    };
+                                }
+                                last_error = Some(format!(
+                                    "Effect: do not output done yet. This is a visible-change task. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. Add the missing requested content, then run check visual and inspect the fresh screenshot: {active_instruction}"
                                 ));
                                 continue;
                             }
@@ -1067,7 +1186,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                         }
                         continue;
                     }
-                    crate::script::ScriptStopReason::CheckPoint { .. } => {
+                    crate::script::ScriptStopReason::CheckPoint { capability, .. } => {
+                        if capability == crate::script::CheckCapability::Visual {
+                            visual_checkpoints_taken += 1;
+                        }
                         last_error = Some(format!(
                             "{feedback} | Inspect the fresh screenshot: do NOT redraw items that are already visibly on screen and do NOT emit a bare `check visual`. Output `# <what is missing or wrong>` followed by only the repair actions, or `done` if complete."
                         ));
@@ -1135,6 +1257,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                     tier,
                     turn,
                     observation_available,
+                    ui_actions_taken,
+                    visual_checkpoints_taken,
+                    instruction_requires_visible_change(active_instruction),
+                    tier == CompletionTier::Visual
+                        && instruction_requires_visible_change(active_instruction),
                 ) {
                     CompletionDecision::Verified => {
                         if let Some(goal) = pending_resume_goal.take() {
@@ -1159,6 +1286,23 @@ pub async fn run_task_loop_with_ocr_and_router<
                         }
                         last_error = Some(format!(
                             "Effect: the {tier:?} planner proposed completion for \"{active_instruction}\", but this is not yet accepted. Re-observe the UI and verify the entire requested result. Continue or repair anything missing; only report completion after confirmation."
+                        ));
+                        continue;
+                    }
+                    CompletionDecision::MissingProgress => {
+                        no_progress_completion_attempts += 1;
+                        if no_progress_completion_attempts >= 2 {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: format!(
+                                    "The {tier:?} planner repeatedly reported completion without the required verified UI progress for: {active_instruction}"
+                                ),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                        last_error = Some(format!(
+                            "Effect: completion evidence is missing. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. Continue with the requested changes and inspect the screen before saying done: {active_instruction}"
                         ));
                         continue;
                     }
@@ -1338,6 +1482,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     generated.len()
                                 );
                                 steps_taken += 1;
+                                if res.verified {
+                                    ui_actions_taken += 1;
+                                    visual_checkpoints_taken = 0;
+                                    no_progress_completion_attempts = 0;
+                                }
                                 completion_validator.reset();
                             }
                         }
@@ -1354,6 +1503,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                     CompletionTier::Text,
                     turn,
                     exec.cache().current().is_some(),
+                    ui_actions_taken,
+                    visual_checkpoints_taken,
+                    instruction_requires_visible_change(active_instruction),
+                    false,
                 ) {
                     CompletionDecision::Verified => {
                         if let Some(goal) = pending_resume_goal.take() {
@@ -1368,6 +1521,23 @@ pub async fn run_task_loop_with_ocr_and_router<
                     CompletionDecision::NeedsConfirmation => {
                         last_error = Some(format!(
                             "Effect: the text planner proposed completion for \"{active_instruction}\", but this is not yet accepted. Re-observe the current UI and verify the requested result. Continue working if anything is missing; only report done after confirming the goal."
+                        ));
+                        continue;
+                    }
+                    CompletionDecision::MissingProgress => {
+                        no_progress_completion_attempts += 1;
+                        if no_progress_completion_attempts >= 2 {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: format!(
+                                    "The text planner repeatedly reported completion without verified UI changes for: {active_instruction}"
+                                ),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                        last_error = Some(format!(
+                            "Effect: this task requires visible changes, but no verified content-changing action has happened. Do not output done. Perform the requested changes first: {active_instruction}"
                         ));
                         continue;
                     }
@@ -1640,6 +1810,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                     CompletionTier::Text,
                     turn,
                     exec.cache().current().is_some(),
+                    ui_actions_taken,
+                    visual_checkpoints_taken,
+                    instruction_requires_visible_change(active_instruction),
+                    false,
                 ) {
                     CompletionDecision::Verified => {
                         publish_agent_status(exec.bridge(), "reply", &reply_text).await;
@@ -1653,6 +1827,24 @@ pub async fn run_task_loop_with_ocr_and_router<
                     CompletionDecision::NeedsConfirmation => {
                         last_error = Some(format!(
                             "Effect: the text planner proposed a reply/completion for \"{active_instruction}\", but it is not yet accepted. Refresh the current UI and verify the requested result before replying again."
+                        ));
+                        batch_failed = true;
+                        break;
+                    }
+                    CompletionDecision::MissingProgress => {
+                        no_progress_completion_attempts += 1;
+                        if no_progress_completion_attempts >= 2 {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: format!(
+                                    "The text planner repeatedly replied as if complete without verified UI changes for: {active_instruction}"
+                                ),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                        last_error = Some(format!(
+                            "Effect: do not reply or claim completion yet. This task requires visible changes, but no verified content-changing action has happened: {active_instruction}"
                         ));
                         batch_failed = true;
                         break;
@@ -1839,6 +2031,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                 );
                 exec.execute(action.clone()).await
             };
+            if res.success && res.verified && counts_as_ui_progress(&action) {
+                ui_actions_taken += 1;
+                visual_checkpoints_taken = 0;
+                no_progress_completion_attempts = 0;
+                completion_validator.reset();
+            }
 
             if let Some(path) = &cfg.trace_path {
                 let entry = TraceEntry {
@@ -1896,6 +2094,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                         CompletionTier::Text,
                         turn,
                         exec.cache().current().is_some(),
+                        ui_actions_taken,
+                        visual_checkpoints_taken,
+                        instruction_requires_visible_change(active_instruction),
+                        false,
                     ) {
                         CompletionDecision::Verified => {
                             let summary = plan_out.plan.summary;
@@ -1910,6 +2112,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                         CompletionDecision::NeedsConfirmation => {
                             last_error = Some(format!(
                                 "Effect: opened the requested target for \"{active_instruction}\". Refresh the UI and confirm the goal is actually satisfied before finishing."
+                            ));
+                            batch_failed = true;
+                            break;
+                        }
+                        CompletionDecision::MissingProgress => {
+                            last_error = Some(format!(
+                                "Effect: the requested target opened, but the visible changes are still missing. Continue the task instead of reporting done: {active_instruction}"
                             ));
                             batch_failed = true;
                             break;
@@ -2319,6 +2528,37 @@ fn instruction_requests_ui_action(instruction: &str) -> bool {
         })
 }
 
+fn instruction_requires_visible_change(instruction: &str) -> bool {
+    const CHANGE_VERBS: &[&str] = &[
+        "draw", "drawing", "sketch", "create", "build", "make", "add", "extend", "edit",
+        "update", "modify", "change", "resize", "reposition", "connect", "arrange",
+        "insert", "remove", "delete", "write", "type", "fill", "annotate", "label",
+        "design", "compose", "paint", "toggle", "enable", "disable",
+    ];
+    instruction.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        CHANGE_VERBS.iter().any(|verb| word.eq_ignore_ascii_case(verb))
+    })
+}
+
+fn counts_as_ui_progress(action: &Action) -> bool {
+    !matches!(
+        action.action,
+        ActionType::ObserveUi
+            | ActionType::ReadElement
+            | ActionType::Reply
+            | ActionType::AskUser
+            | ActionType::OpenApp
+            | ActionType::OpenUrl
+            | ActionType::OpenSpotlight
+            | ActionType::OpenFolder
+            | ActionType::WindowControl
+            | ActionType::MediaControl
+            | ActionType::FocusWindow
+            | ActionType::PressElement
+            | ActionType::Scroll
+    )
+}
+
 fn build_task_progress_history(
     existing_history: Option<&str>,
     progress: Option<&TaskProgress>,
@@ -2513,64 +2753,89 @@ mod tests {
 #[cfg(test)]
 mod completion_validator_tests {
     use super::{
-        build_task_progress_history, visual_observation_available, CompletionDecision,
-        CompletionTier, CompletionValidator, TaskProgress,
+        build_task_progress_history, counts_as_ui_progress, instruction_requires_visible_change,
+        visual_observation_available, CompletionDecision, CompletionTier, CompletionValidator,
+        TaskProgress, VlmObservationMode,
     };
 
     #[test]
-    fn one_done_signal_is_only_a_proposal_until_a_later_turn() {
+    fn done_is_only_a_proposal_until_a_later_observation() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate(
-                "draw a complete API diagram",
-                CompletionTier::Visual,
-                1,
-                true
-            ),
+            validator.validate("draw an API diagram", CompletionTier::Visual, 1, true, 1, 1, true, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate(
-                "draw a complete API diagram",
-                CompletionTier::Visual,
-                2,
-                true
-            ),
+            validator.validate("draw an API diagram", CompletionTier::Visual, 2, true, 1, 1, true, true),
             CompletionDecision::Verified
         );
     }
 
     #[test]
-    fn the_same_observation_cannot_confirm_its_own_done_signal() {
+    fn same_observation_cannot_confirm_its_own_done_signal() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, 10, true),
+            validator.validate("extend this diagram", CompletionTier::Visual, 10, true, 1, 1, true, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, 10, true),
+            validator.validate("extend this diagram", CompletionTier::Visual, 10, true, 1, 1, true, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, 11, true),
+            validator.validate("extend this diagram", CompletionTier::Visual, 11, true, 1, 1, true, true),
             CompletionDecision::Verified
         );
     }
 
     #[test]
-    fn completion_confirmation_must_match_goal_and_tier() {
+    fn visual_modifications_need_content_changes_and_a_checkpoint_after_them() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("open Excalidraw", CompletionTier::Visual, 1, true),
+            validator.validate("extend this diagram", CompletionTier::Visual, 1, true, 0, 0, true, true),
+            CompletionDecision::MissingProgress
+        );
+        assert_eq!(
+            validator.validate("extend this diagram", CompletionTier::Visual, 2, true, 1, 0, true, true),
+            CompletionDecision::MissingProgress
+        );
+        assert_eq!(
+            validator.validate("extend this diagram", CompletionTier::Visual, 3, true, 1, 1, true, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("open Excalidraw", CompletionTier::Text, 2, true),
+            validator.validate("extend this diagram", CompletionTier::Visual, 4, true, 1, 1, true, true),
+            CompletionDecision::Verified
+        );
+    }
+
+    #[test]
+    fn another_action_invalidates_the_previous_visual_checkpoint_and_proposal() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate("draw a diagram", CompletionTier::Visual, 1, true, 2, 1, true, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, 3, true),
+            validator.validate("draw a diagram", CompletionTier::Visual, 2, true, 3, 0, true, true),
+            CompletionDecision::MissingProgress
+        );
+        assert_eq!(
+            validator.validate("draw a diagram", CompletionTier::Visual, 3, true, 3, 1, true, true),
             CompletionDecision::NeedsConfirmation
+        );
+    }
+
+    #[test]
+    fn navigation_only_tasks_do_not_require_a_mutation_or_visual_checkpoint() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate("open Excalidraw", CompletionTier::Text, 1, true, 0, 0, false, false),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate("open Excalidraw", CompletionTier::Text, 2, true, 0, 0, false, false),
+            CompletionDecision::Verified
         );
     }
 
@@ -2578,27 +2843,53 @@ mod completion_validator_tests {
     fn completion_cannot_be_verified_without_an_observation() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("click Compose", CompletionTier::Text, 1, false),
+            validator.validate("extend this diagram", CompletionTier::Visual, 1, false, 0, 0, true, true),
             CompletionDecision::MissingObservation
-        );
-        assert_eq!(
-            validator.validate("click Compose", CompletionTier::Text, 2, true),
-            CompletionDecision::NeedsConfirmation
         );
     }
 
     #[test]
-    fn action_progress_invalidates_a_previous_done_proposal() {
-        let mut validator = CompletionValidator::default();
+    fn observation_mode_defaults_to_full_and_supports_screenshot_only() {
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, 4, true),
-            CompletionDecision::NeedsConfirmation
+            VlmObservationMode::parse(None),
+            VlmObservationMode::ScreenshotOcrAndAx
         );
-        validator.reset();
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, 5, true),
-            CompletionDecision::NeedsConfirmation
+            VlmObservationMode::parse(Some("full")),
+            VlmObservationMode::ScreenshotOcrAndAx
         );
+        assert_eq!(
+            VlmObservationMode::parse(Some("screenshot_only")),
+            VlmObservationMode::ScreenshotOnly
+        );
+    }
+
+    #[test]
+    fn visible_change_verbs_are_recognized_but_navigation_is_not_mutation() {
+        assert!(instruction_requires_visible_change(
+            "extend this diagram and add a Python requests example"
+        ));
+        assert!(instruction_requires_visible_change("draw a simple API diagram"));
+        assert!(!instruction_requires_visible_change("what is an API?"));
+        assert!(!instruction_requires_visible_change("open Excalidraw"));
+    }
+
+    #[test]
+    fn toolbar_selection_and_navigation_do_not_count_as_content_progress() {
+        use crate::schema::{Action, ActionTarget, ActionType, ExpectedResult, Precondition};
+        let make_action = |action| Action {
+            id: "test".into(),
+            action,
+            target: ActionTarget::None,
+            params: Default::default(),
+            preconditions: Precondition::default(),
+            expected_result: ExpectedResult::default(),
+        };
+        assert!(!counts_as_ui_progress(&make_action(ActionType::OpenApp)));
+        assert!(!counts_as_ui_progress(&make_action(ActionType::PressElement)));
+        assert!(!counts_as_ui_progress(&make_action(ActionType::Scroll)));
+        assert!(counts_as_ui_progress(&make_action(ActionType::MouseDrag)));
+        assert!(counts_as_ui_progress(&make_action(ActionType::TypeText)));
     }
 
     #[test]
@@ -2624,8 +2915,8 @@ mod completion_validator_tests {
         .expect("task progress should produce context");
         assert!(history.contains("Earlier user context"));
         assert!(history.contains("Original request: Open Excalidraw and make a diagram"));
-        assert!(history.contains("Completed milestones:\\n- Open Excalidraw"));
+        assert!(history.contains("Completed milestones:\n- Open Excalidraw"));
         assert!(history.contains("Current milestone: Create the diagram"));
-        assert!(history.contains("Remaining milestones:\\n- Verify the diagram"));
+        assert!(history.contains("Remaining milestones:\n- Verify the diagram"));
     }
 }

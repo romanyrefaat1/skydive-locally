@@ -1045,8 +1045,16 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
         }
     }
 
-    // Avoid even the compact split-model call for commands that appear atomic.
-    if likely_multi_step_command(instruction) {
+    // Command splitting is opt-in; default off to avoid unrelated inferred steps.
+    let command_splitting_enabled = std::env::var("ENABLE_COMMAND_SPLITTING")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    if likely_multi_step_command(instruction) && command_splitting_enabled {
         let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
         if let Some(splitter) = CommandSplitter::discover_omlx(&base_url).await {
             if let Some(steps) = splitter.split_plan(instruction).await {
