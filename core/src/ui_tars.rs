@@ -71,11 +71,11 @@ For simple tasks, call one relevant tool. For predictable multi-step visual task
 
 pub fn build_system_prompt(use_tools: bool) -> String {
     if use_tools {
-        format!("{SYSTEM_PROMPT_PREFIX}\\n\\n{HOSTED_SYSTEM_PROMPT}")
+        format!("{SYSTEM_PROMPT_PREFIX}\n\n{HOSTED_SYSTEM_PROMPT}")
     } else {
         let script_reference = script_command_reference();
         format!(
-            "{SYSTEM_PROMPT_PREFIX}\\n\\n{}",
+            "{SYSTEM_PROMPT_PREFIX}\n\n{}",
             LOCAL_SYSTEM_PROMPT.replace("{SCRIPT_COMMANDS}", &script_reference)
         )
     }
@@ -420,7 +420,11 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
         }
 
         let targets = select_visual_targets(&capture, &snapshot, instruction);
-        let user_prompt = build_action_prompt(instruction, &targets);
+        let mut user_prompt = build_action_prompt(instruction, &targets);
+        let ax_controls = format_ax_controls(&snapshot);
+        if !ax_controls.is_empty() {
+            user_prompt = format!("{user_prompt}\\nAXControls: {ax_controls}");
+        }
         let constraints = build_action_constraints(&snapshot, &targets);
         let system_prompt = build_system_prompt(!vlm.uses_omlx_grammar());
         let response = match vlm
