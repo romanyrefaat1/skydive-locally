@@ -561,7 +561,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                 }
                 let non_trivial_lines = crate::script::count_script_lines(&raw_output);
                 let is_multiline_reply = trimmed_lower.starts_with("reply ");
-                if tool_script || (non_trivial_lines > 1 && !is_multiline_reply) {
+                let has_script_comments = raw_output
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('#'));
+                if tool_script
+                    || (non_trivial_lines > 1 && !is_multiline_reply)
+                    || (has_script_comments && !is_multiline_reply)
+                {
                     let (script, raw_script) = match crate::script::parse_script(&raw_output, capture, &targets) {
                         Ok(script) => (script, raw_output),
                         Err(err) => {
