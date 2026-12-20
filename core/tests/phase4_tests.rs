@@ -634,4 +634,11 @@ fn untagged_json_split_steps_use_the_same_semantic_default_classifier() {
     .expect("multi-step JSON should parse");
     assert_eq!(plan[0].strategy, CommandStepStrategy::Function);
     assert_eq!(plan[1].strategy, CommandStepStrategy::Visual);
+
+    let object_steps = CommandSplitter::parse_split_plan_json(
+        r#"{"can_split":true,"steps":[{"instruction":"open Excalidraw"},{"instruction":"create a diagram in the canvas"}]}"#,
+    )
+    .expect("object-form steps without an explicit strategy should be classified");
+    assert_eq!(object_steps[0].strategy, CommandStepStrategy::Function);
+    assert_eq!(object_steps[1].strategy, CommandStepStrategy::Visual);
 }

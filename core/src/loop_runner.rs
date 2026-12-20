@@ -845,6 +845,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                     tokio::join!(stream_fut, consume_fut);
 
                 if let Some((completed, msg)) = early_outcome {
+                    if !early_results.is_empty() {
+                        completion_validator.reset();
+                    }
                     return Ok::<_, crate::llm::LlmError>(if completed {
                         PlannedTurn::Finished(msg, CompletionTier::Text)
                     } else {
@@ -1089,6 +1092,7 @@ pub async fn run_task_loop_with_ocr_and_router<
             }
             Ok(PlannedTurn::HandBack(reason)) => {
                 println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
+                completion_validator.reset();
                 cfg.force_visual = false;
                 force_tier1_next_turn = true;
                 last_error = Some(if reason.is_empty() {
@@ -1320,6 +1324,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     generated.len()
                                 );
                                 steps_taken += 1;
+                                completion_validator.reset();
                             }
                         }
                         Ok(Err(err)) => {

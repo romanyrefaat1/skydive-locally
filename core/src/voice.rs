@@ -1060,8 +1060,17 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         .collect::<Vec<_>>()
                 );
                 exec.interrupts().reset_all();
+                let inherited_progress = loop_cfg.task_progress.as_ref();
+                let root_task_goal = inherited_progress
+                    .map(|progress| progress.original_goal.clone())
+                    .unwrap_or_else(|| instruction.to_string());
+                let inherited_remaining_goals = inherited_progress
+                    .map(|progress| progress.remaining_goals.clone())
+                    .unwrap_or_default();
                 let mut prewarm_usable = true;
-                let mut completed_step_goals: Vec<String> = Vec::new();
+                let mut completed_step_goals = inherited_progress
+                    .map(|progress| progress.completed_goals.clone())
+                    .unwrap_or_default();
                 for (idx, step) in steps.iter().enumerate() {
                     if let Err(reason) = exec.interrupts().check() {
                         println!(
@@ -1220,14 +1229,16 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         );
                         let mut step_cfg = loop_cfg.clone();
                         step_cfg.force_visual = step.strategy == CommandStepStrategy::Visual;
+                        let mut remaining_goals: Vec<String> = steps[idx + 1..]
+                            .iter()
+                            .map(|remaining| remaining.instruction.clone())
+                            .collect();
+                        remaining_goals.extend(inherited_remaining_goals.iter().cloned());
                         step_cfg.task_progress = Some(TaskProgress {
-                            original_goal: instruction.to_string(),
+                            original_goal: root_task_goal.clone(),
                             completed_goals: completed_step_goals.clone(),
                             current_goal: step_instruction.to_string(),
-                            remaining_goals: steps[idx + 1..]
-                                .iter()
-                                .map(|remaining| remaining.instruction.clone())
-                                .collect(),
+                            remaining_goals,
                         });
                         let mut current_step = step_instruction.to_string();
                         let mut step_capture = if prewarm_usable {
@@ -1262,15 +1273,16 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                     if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
                                         println!("\n[Agent Question] {q}");
                                         println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
-                                        let remaining = steps[idx + 1..]
+                                        let mut remaining: Vec<String> = steps[idx + 1..]
                                             .iter()
                                             .map(|s| s.instruction.clone())
                                             .collect();
+                                        remaining.extend(inherited_remaining_goals.iter().cloned());
                                         *PENDING_CLARIFICATION.lock().unwrap() =
                                             Some(PendingClarification {
                                                 paused_step: current_step,
                                                 paused_question: q.to_string(),
-                                                original_goal: instruction.to_string(),
+                                                original_goal: root_task_goal.clone(),
                                                 completed_goals: completed_step_goals.clone(),
                                                 remaining_steps: remaining,
                                             });
@@ -1397,9 +1409,21 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                     *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
                         paused_step: current_instruction,
                         paused_question: q.to_string(),
-                        original_goal: instruction.to_string(),
-                        completed_goals: Vec::new(),
-                        remaining_steps: Vec::new(),
+                        original_goal: loop_cfg
+                            .task_progress
+                            .as_ref()
+                            .map(|progress| progress.original_goal.clone())
+                            .unwrap_or_else(|| instruction.to_string()),
+                        completed_goals: loop_cfg
+                            .task_progress
+                            .as_ref()
+                            .map(|progress| progress.completed_goals.clone())
+                            .unwrap_or_default(),
+                        remaining_steps: loop_cfg
+                            .task_progress
+                            .as_ref()
+                            .map(|progress| progress.remaining_goals.clone())
+                            .unwrap_or_default(),
                     });
                     return;
                 } else if let Some(answer) = prompt_text_clarification(exec.bridge(), q).await {

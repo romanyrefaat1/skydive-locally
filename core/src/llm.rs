@@ -1462,13 +1462,9 @@ enum SplitStepInput {
     Text(String),
     Detailed {
         instruction: String,
-        #[serde(default = "default_split_strategy")]
-        strategy: CommandStepStrategy,
+        #[serde(default)]
+        strategy: Option<CommandStepStrategy>,
     },
-}
-
-fn default_split_strategy() -> CommandStepStrategy {
-    CommandStepStrategy::Planner
 }
 
 /// Classifies an already-separated step using its complete meaning rather than
@@ -1489,8 +1485,8 @@ fn classify_step_strategy(instruction: &str) -> CommandStepStrategy {
 
     let spatial_intent = contains_any(&[
         "draw", "drawing", "drag", "resize", "reposition", "sketch",
-        "canvas", "whiteboard", "diagram", "flowchart", "excalidraw",
-        "shape", "shapes", "arrow", "arrows", "connector", "connectors",
+        "canvas", "whiteboard", "diagram", "flowchart",
+        "shape", "shapes", "connector", "connectors",
         "chart", "graph", "mindmap",
     ]);
     if spatial_intent {
@@ -1606,9 +1602,12 @@ impl CommandSplitter {
                 SplitStepInput::Detailed {
                     instruction,
                     strategy,
-                } => CommandStep {
-                    instruction,
-                    strategy,
+                } => {
+                    let strategy = strategy.unwrap_or_else(|| classify_step_strategy(&instruction));
+                    CommandStep {
+                        instruction,
+                        strategy,
+                    }
                 },
             })
             .map(|step| CommandStep {
