@@ -542,8 +542,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                         "<SESSION_HISTORY>\n{history}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{prompt}\n</CURRENT_REQUEST>"
                     );
                 }
+                let system_prompt = crate::ui_tars::build_system_prompt();
                 let response = vlm
-                    .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
+                    .complete_ui_tars_action(&system_prompt, &prompt, image)
                     .await?;
                 let trimmed_lower = response.raw_text.trim().to_ascii_lowercase();
                 if trimmed_lower.starts_with("check ") {
@@ -562,7 +563,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                             );
                             let retry_resp = vlm
                                 .complete_ui_tars_action(
-                                    crate::ui_tars::SYSTEM_PROMPT,
+                                    &system_prompt,
                                     &retry_prompt,
                                     image,
                                 )
@@ -589,7 +590,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                         );
                         let retry_resp = vlm
                             .complete_ui_tars_action(
-                                crate::ui_tars::SYSTEM_PROMPT,
+                                &system_prompt,
                                 &retry_prompt,
                                 image,
                             )
