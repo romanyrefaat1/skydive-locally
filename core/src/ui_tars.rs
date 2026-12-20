@@ -106,12 +106,28 @@ pub struct UiTarsActionConstraints {
 
 pub fn build_action_constraints(snapshot: &UiSnapshot, targets: &[VisualTarget]) -> UiTarsActionConstraints {
     let ax_ids = snapshot.elements.iter()
-        .filter(|element| element.enabled && element.actions.iter().any(|action| {
-            action.eq_ignore_ascii_case("AXPress") || action.eq_ignore_ascii_case("press")
-        }))
+        .filter(|element| {
+            element.enabled
+                && element.actions.iter().any(|action| {
+                    action.eq_ignore_ascii_case("AXPress")
+                        || action.eq_ignore_ascii_case("press")
+                })
+        })
         .filter_map(|element| {
+            let label = element
+                .title
+                .as_deref()
+                .or(element.label.as_deref())
+                .unwrap_or("")
+                .trim();
             let id = element.id.trim();
-            (!id.is_empty() && !id.chars().any(char::is_whitespace)).then(|| id.to_string())
+            if label.is_empty() || is_browser_chrome_label(label)
+                || id.is_empty() || id.chars().any(char::is_whitespace)
+            {
+                None
+            } else {
+                Some(id.to_string())
+            }
         })
         .take(32)
         .collect();
@@ -430,7 +446,11 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
                 ),
             }
         };
-        if tool_calls_are_script(&response.tool_calls) {
+        let raw_lower = raw_output.trim().to_ascii_lowercase();
+        let is_text_script = crate::script::count_script_lines(&raw_output) > 1
+            || raw_output.lines().any(|line| line.trim_start().starts_with('#'))
+            || raw_lower.starts_with("check ");
+        if tool_calls_are_script(&response.tool_calls) || is_text_script {
             let script = match crate::script::parse_script(&raw_output, &capture, &targets) {
                 Ok(script) => script,
                 Err(error) => return outcome(
@@ -1239,6 +1259,7 @@ mod tests {
     };
     use crate::planner::needs_visual_vlm;
     use crate::schema::{OcrElement, UiSnapshot, VisionCapture};
+    use crate::llm::VlmToolCall;
 
     fn capture() -> VisionCapture {
         VisionCapture {
@@ -1352,6 +1373,91 @@ mod tests {
         assert!(!prompt.contains("24 lines"));
         assert!(!prompt.contains("10,000"));
         assert!(!prompt.contains("10000"));
+    }
+
+    #[test]
+    fn action_grammar_restricts_ax_ids_and_target_numbers_to_current_observations() {
+        let constraints = super::UiTarsActionConstraints {
+            ax_ids: vec!["ax_rectangle".into(), "ax_arrow".into()],
+            target_numbers: vec![1, 3],
+        };
+        let grammar = super::build_action_grammar(&constraints);
+        assert!(grammar.contains(r#"ax_id ::= "ax_rectangle" | "ax_arrow""#));
+        assert!(grammar.contains(r#"target_number ::= "1" | "3""#));
+        assert!(!grammar.contains(r#"target_number ::= "1" | "2""#));
+        assert!(grammar.contains("script_line ::= script_command | comment"));
+    }
+
+    #[test]
+    fn hosted_tools_restrict_dynamic_target_enums() {
+        let constraints = super::UiTarsActionConstraints {
+            ax_ids: vec!["ax_rectangle".into()],
+            target_numbers: vec![2, 4],
+        };
+        let tools = super::build_action_tools(&constraints);
+        let tools = tools.as_array().unwrap();
+        let press = tools.iter()
+            .find(|tool| tool["function"]["name"] == "press")
+            .unwrap();
+        assert_eq!(
+            press["function"]["parameters"]["properties"]["element_id"]["enum"][0],
+            "ax_rectangle"
+        );
+        let click = tools.iter()
+            .find(|tool| tool["function"]["name"] == "click_target")
+            .unwrap();
+        assert_eq!(
+            click["function"]["parameters"]["properties"]["target_number"]["enum"][0],
+            2
+        );
+        assert_eq!(
+            click["function"]["parameters"]["properties"]["target_number"]["enum"][1],
+            4
+        );
+    }
+
+    #[test]
+    fn hosted_tool_calls_convert_to_common_script_and_preserve_order() {
+        let calls = vec![
+            VlmToolCall {
+                name: "press".into(),
+                arguments: r#"{"element_id":"ax_rectangle"}"#.into(),
+            },
+            VlmToolCall {
+                name: "click_coordinates".into(),
+                arguments: r#"{"x":350,"y":400,"kind":"double"}"#.into(),
+            },
+            VlmToolCall {
+                name: "type".into(),
+                arguments: r#"{"text":"Client"}"#.into(),
+            },
+            VlmToolCall {
+                name: "check_visual".into(),
+                arguments: r#"{"expectation":"Client label is centered"}"#.into(),
+            },
+        ];
+        assert_eq!(
+            super::tool_calls_to_output(&calls).unwrap(),
+            "press ax_rectangle\\ndouble 350 400\\ntype Client\\ncheck visual \\"Client label is centered\\""
+        );
+        assert!(super::tool_calls_are_script(&calls));
+    }
+
+    #[test]
+    fn hosted_decision_tools_are_not_action_scripts() {
+        let calls = vec![VlmToolCall {
+            name: "reply".into(),
+            arguments: r#"{"text":"The diagram is complete"}"#.into(),
+        }];
+        assert!(!super::tool_calls_are_script(&calls));
+    }
+
+    #[test]
+    fn hosted_prompt_requests_tools_without_exposing_script_syntax() {
+        let prompt = super::build_system_prompt(true);
+        assert!(prompt.contains("function tools"));
+        assert!(!prompt.contains("Script statements:"));
+        assert!(!prompt.contains("{SCRIPT_COMMANDS}"));
     }
 
     #[test]
