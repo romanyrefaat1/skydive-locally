@@ -209,7 +209,9 @@ async fn main() {
 
     if use_voice {
         if provider == "omlx" {
-            let planner = Arc::new(Planner::new(OpenAiCompatClient::planner_from_env(&omlx_base, &model)));
+            let planner = Arc::new(Planner::new(OpenAiCompatClient::planner_from_env(
+                &omlx_base, &model,
+            )));
             run_voice_loop(&mut exec, planner, router.as_ref(), loop_cfg, event_rx).await;
         } else {
             let planner = Arc::new(Planner::new(OllamaClient::new(&ollama_base, &model)));
@@ -232,7 +234,8 @@ async fn main() {
             Ok(transcript) if !transcript.trim().is_empty() => {
                 println!("[Phase 3] Transcript: {transcript}");
                 if provider == "omlx" {
-                    let planner = Planner::new(OpenAiCompatClient::planner_from_env(&omlx_base, &model));
+                    let planner =
+                        Planner::new(OpenAiCompatClient::planner_from_env(&omlx_base, &model));
                     execute_instruction(
                         &transcript,
                         &mut exec,
