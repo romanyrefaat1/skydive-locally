@@ -37,6 +37,7 @@ enum CompletionDecision {
 struct CompletionProposal {
     goal: String,
     tier: CompletionTier,
+    observation_turn: usize,
 }
 
 /// A model's completion signal is only a proposal. The same validator is shared
@@ -52,6 +53,7 @@ impl CompletionValidator {
         &mut self,
         goal: &str,
         tier: CompletionTier,
+        observation_turn: usize,
         observation_available: bool,
     ) -> CompletionDecision {
         if !observation_available {
@@ -60,13 +62,24 @@ impl CompletionValidator {
         }
 
         match self.pending.take() {
-            Some(previous) if previous.goal == goal && previous.tier == tier => {
+            Some(previous)
+                if previous.goal == goal
+                    && previous.tier == tier
+                    && observation_turn > previous.observation_turn =>
+            {
                 CompletionDecision::Verified
+            }
+            Some(previous)
+                if previous.goal == goal && previous.tier == tier =>
+            {
+                self.pending = Some(previous);
+                CompletionDecision::NeedsConfirmation
             }
             _ => {
                 self.pending = Some(CompletionProposal {
                     goal: goal.to_string(),
                     tier,
+                    observation_turn,
                 });
                 CompletionDecision::NeedsConfirmation
             }
@@ -985,6 +998,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                         match completion_validator.validate(
                             active_instruction,
                             CompletionTier::Visual,
+                            turn,
                             ocr_capture
                                 .as_ref()
                                 .is_some_and(|capture| capture.image_base64.is_some()),
@@ -1121,6 +1135,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 match completion_validator.validate(
                     active_instruction,
                     tier,
+                    turn,
                     observation_available,
                 ) {
                     CompletionDecision::Verified => {
@@ -1339,6 +1354,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 match completion_validator.validate(
                     active_instruction,
                     CompletionTier::Text,
+                    turn,
                     exec.cache().current().is_some(),
                 ) {
                     CompletionDecision::Verified => {
@@ -1624,6 +1640,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 match completion_validator.validate(
                     active_instruction,
                     CompletionTier::Text,
+                    turn,
                     exec.cache().current().is_some(),
                 ) {
                     CompletionDecision::Verified => {
@@ -1879,6 +1896,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     match completion_validator.validate(
                         active_instruction,
                         CompletionTier::Text,
+                        turn,
                         exec.cache().current().is_some(),
                     ) {
                         CompletionDecision::Verified => {
@@ -2500,14 +2518,31 @@ mod completion_validator_tests {
     };
 
     #[test]
-    fn one_done_signal_is_only_a_proposal() {
+    fn one_done_signal_is_only_a_proposal_until_a_later_turn() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("draw a complete API diagram", CompletionTier::Visual, true),
+            validator.validate("draw a complete API diagram", CompletionTier::Visual, 1, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("draw a complete API diagram", CompletionTier::Visual, true),
+            validator.validate("draw a complete API diagram", CompletionTier::Visual, 2, true),
+            CompletionDecision::Verified
+        );
+    }
+
+    #[test]
+    fn the_same_observation_cannot_confirm_its_own_done_signal() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate("create a diagram", CompletionTier::Visual, 10, true),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate("create a diagram", CompletionTier::Visual, 10, true),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate("create a diagram", CompletionTier::Visual, 11, true),
             CompletionDecision::Verified
         );
     }
@@ -2516,15 +2551,15 @@ mod completion_validator_tests {
     fn completion_confirmation_must_match_goal_and_tier() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("open Excalidraw", CompletionTier::Visual, true),
+            validator.validate("open Excalidraw", CompletionTier::Visual, 1, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("open Excalidraw", CompletionTier::Text, true),
+            validator.validate("open Excalidraw", CompletionTier::Text, 2, true),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, true),
+            validator.validate("create a diagram", CompletionTier::Visual, 3, true),
             CompletionDecision::NeedsConfirmation
         );
     }
@@ -2533,11 +2568,11 @@ mod completion_validator_tests {
     fn completion_cannot_be_verified_without_an_observation() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("click Compose", CompletionTier::Text, false),
+            validator.validate("click Compose", CompletionTier::Text, 1, false),
             CompletionDecision::MissingObservation
         );
         assert_eq!(
-            validator.validate("click Compose", CompletionTier::Text, true),
+            validator.validate("click Compose", CompletionTier::Text, 2, true),
             CompletionDecision::NeedsConfirmation
         );
     }
@@ -2546,12 +2581,12 @@ mod completion_validator_tests {
     fn action_progress_invalidates_a_previous_done_proposal() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, true),
+            validator.validate("create a diagram", CompletionTier::Visual, 4, true),
             CompletionDecision::NeedsConfirmation
         );
         validator.reset();
         assert_eq!(
-            validator.validate("create a diagram", CompletionTier::Visual, true),
+            validator.validate("create a diagram", CompletionTier::Visual, 5, true),
             CompletionDecision::NeedsConfirmation
         );
     }
@@ -2579,8 +2614,8 @@ mod completion_validator_tests {
         .expect("task progress should produce context");
         assert!(history.contains("Earlier user context"));
         assert!(history.contains("Original request: Open Excalidraw and make a diagram"));
-        assert!(history.contains("Completed milestones:\n- Open Excalidraw"));
+        assert!(history.contains("Completed milestones:\\n- Open Excalidraw"));
         assert!(history.contains("Current milestone: Create the diagram"));
-        assert!(history.contains("Remaining milestones:\n- Verify the diagram"));
+        assert!(history.contains("Remaining milestones:\\n- Verify the diagram"));
     }
 }
