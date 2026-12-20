@@ -39,27 +39,27 @@ write_report() {
 
 ## Trial A — screenshot only
 
-- Mode: `VLM_OBSERVATION_MODE=screenshot_only`
+- Mode: VLM_OBSERVATION_MODE=screenshot_only
 - AX tree sent to vision model: no
 - OCR targets sent to vision model: no
 - Process exit code: ${A_STATUS:-not run}
 - Last outcome line: ${A_SUMMARY:-not run}
-- Full log: `$RUN_NAME/A-screenshot-only.log`
-- Native output: `$RUN_NAME/A-screenshot-only-native-output.log`
-- Trace: `$RUN_NAME/A-screenshot-only-trace.jsonl`
-- Timings: `$RUN_NAME/A-screenshot-only-timings.jsonl`
+- Full log: $RUN_NAME/A-screenshot-only.log
+- Native output: $RUN_NAME/A-screenshot-only-native-output.log
+- Trace: $RUN_NAME/A-screenshot-only-trace.jsonl
+- Timings: $RUN_NAME/A-screenshot-only-timings.jsonl
 
 ## Trial B — screenshot + OCR + AX
 
-- Mode: `VLM_OBSERVATION_MODE=full`
+- Mode: VLM_OBSERVATION_MODE=full
 - AX tree sent to vision model: yes
 - OCR targets sent to vision model: yes
 - Process exit code: ${B_STATUS:-not run}
 - Last outcome line: ${B_SUMMARY:-not run}
-- Full log: `$RUN_NAME/B-screenshot-ocr-ax.log`
-- Native output: `$RUN_NAME/B-screenshot-ocr-ax-native-output.log`
-- Trace: `$RUN_NAME/B-screenshot-ocr-ax-trace.jsonl`
-- Timings: `$RUN_NAME/B-screenshot-ocr-ax-timings.jsonl`
+- Full log: $RUN_NAME/B-screenshot-ocr-ax.log
+- Native output: $RUN_NAME/B-screenshot-ocr-ax-native-output.log
+- Trace: $RUN_NAME/B-screenshot-ocr-ax-trace.jsonl
+- Timings: $RUN_NAME/B-screenshot-ocr-ax-timings.jsonl
 
 ## Interpretation
 
