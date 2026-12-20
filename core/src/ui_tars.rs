@@ -25,7 +25,10 @@ const SCRIPT_COMMANDS: &[ScriptCommandSpec] = &[
     ScriptCommandSpec { name: "key", syntax: "key KEYS" },
     ScriptCommandSpec { name: "type", syntax: "type TEXT" },
     ScriptCommandSpec { name: "wait", syntax: "wait [SECONDS]" },
-    ScriptCommandSpec { name: "check", syntax: "check visual \"EXPECTATION\" or check ax \"EXPECTATION\"" },
+    ScriptCommandSpec {
+        name: "check",
+        syntax: "check visual \"EXPECTATION\" or check ax \"EXPECTATION\"",
+    },
     ScriptCommandSpec { name: "done", syntax: "done" },
 ];
 
