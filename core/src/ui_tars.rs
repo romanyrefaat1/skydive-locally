@@ -1037,7 +1037,7 @@ mod tests {
     fn generated_prompt_uses_the_script_command_catalogue_without_exposing_a_step_limit() {
         let prompt = super::build_system_prompt();
         assert!(prompt.contains("Script statements: press AX_ID"));
-        assert!(prompt.contains("check visual \\"EXPECTATION\\""));
+        assert!(prompt.contains(r#"check visual "EXPECTATION""#));
         assert!(prompt.contains("done"));
         assert!(!prompt.contains("24 lines"));
         assert!(!prompt.contains("10,000"));
@@ -1056,6 +1056,20 @@ mod tests {
                     y: 800.0
                 })
         ));
+    }
+
+    #[test]
+    fn parses_multiline_reply_as_one_text_decision() {
+        let decision = parse_ui_tars_response(
+            "reply The first line\nand the second line",
+            &capture(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            decision,
+            UiTarsDecision::Finished("The first line\nand the second line".into())
+        );
     }
 
     #[test]
