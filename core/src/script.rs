@@ -5,7 +5,7 @@ use crate::ui_tars::{parse_ui_tars_response, UiTarsDecision, VisualTarget};
 use std::collections::HashMap;
 use std::time::Duration;
 
-pub const MAX_SCRIPT_STEPS: usize = 24;
+pub const MAX_SCRIPT_STEPS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckCapability {
@@ -170,10 +170,7 @@ pub fn parse_script(
         return Err("script is empty".into());
     }
     if lines.len() > MAX_SCRIPT_STEPS {
-        return Err(format!(
-            "script has {} steps (max {MAX_SCRIPT_STEPS})",
-            lines.len()
-        ));
+        return Err("script exceeds the parser's internal safety capacity".into());
     }
     Ok(SkydiveScript { lines })
 }
@@ -183,6 +180,13 @@ fn parse_script_line(
     capture: &VisionCapture,
     targets: &[VisualTarget],
 ) -> Result<ScriptStmt, String> {
+    let command = line.split_whitespace().next().unwrap_or_default();
+    if !crate::ui_tars::is_script_command(command) {
+        return Err(format!(
+            "`{command}` is not a SkydiveScript statement. Valid statements: {}",
+            crate::ui_tars::script_command_reference()
+        ));
+    }
     let lower = line.to_ascii_lowercase();
     if let Some(after) = lower.strip_prefix("check ") {
         let rest = &line[6..];
@@ -210,10 +214,15 @@ fn parse_script_line(
     match parse_ui_tars_response(line, capture, targets)? {
         UiTarsDecision::Execute(action) => Ok(ScriptStmt::Action(action)),
         UiTarsDecision::Wait(duration) => Ok(ScriptStmt::Wait(duration)),
-        UiTarsDecision::Finished(_) => Ok(ScriptStmt::Done),
-        UiTarsDecision::Watch(_) | UiTarsDecision::HandBack(_) => {
-            Err("unsupported statement inside script; use `check visual|ax \"...\"`".into())
+        UiTarsDecision::Finished(_) if command.eq_ignore_ascii_case("done") => {
+            Ok(ScriptStmt::Done)
         }
+        UiTarsDecision::Finished(_) => Err(format!(
+            "`{command}` is a one-shot decision and cannot appear inside a script"
+        )),
+        UiTarsDecision::Watch(_) | UiTarsDecision::HandBack(_) => Err(format!(
+            "`{command}` is a one-shot decision and cannot appear inside a script"
+        )),
     }
 }
 
@@ -440,6 +449,19 @@ done
 
         let err = parse_script("click 100 100\ncheck bogus thing", &capture(), &[]).unwrap_err();
         assert!(err.contains("line 2"));
+    }
+
+    #[test]
+    fn rejects_one_shot_decisions_inside_scripts() {
+        for raw in ["reply The diagram is complete", "ask Which app?", "watch the page changes", "tier1 return to text planner"] {
+            let error = parse_script(raw, &capture(), &[]).unwrap_err();
+            assert!(error.contains("not a SkydiveScript statement"), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn configured_script_ceiling_is_ten_thousand() {
+        assert_eq!(MAX_SCRIPT_STEPS, 10_000);
     }
 
     #[test]
