@@ -1130,7 +1130,7 @@ impl VlmClient {
             body["tools"] = crate::ui_tars::build_action_tools(constraints);
             body["tool_choice"] = serde_json::json!("required");
         }
-        if is_local_omlx_url(&self.base_url) {
+        if self.uses_omlx_grammar() {
             body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
         }
 
