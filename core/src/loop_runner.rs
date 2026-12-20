@@ -545,16 +545,34 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let response = vlm
                     .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
                     .await?;
-                let non_trivial_lines = response
-                    .raw_text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("```"))
-                    .count();
+                let trimmed_lower = response.raw_text.trim().to_ascii_lowercase();
+                if trimmed_lower.starts_with("check ") {
+                    let msg = format!(
+                        "You already requested a visual check on the current screenshot. Inspect the attached screenshot now and emit ONLY the missing/repair actions (starting with a `# diagnosis` comment), or `done` if everything requested is visibly complete."
+                    );
+                    return Err(crate::llm::LlmError::InvalidJson(msg));
+                }
+                let non_trivial_lines = crate::script::count_script_lines(&response.raw_text);
                 if non_trivial_lines > 1 {
-                    let script = crate::script::parse_script(&response.raw_text, capture, &targets)
-                        .map_err(crate::llm::LlmError::InvalidJson)?;
-                    return Ok(PlannedTurn::Script(script, response.raw_text));
+                    let (script, raw_script) = match crate::script::parse_script(&response.raw_text, capture, &targets) {
+                        Ok(script) => (script, response.raw_text),
+                        Err(err) => {
+                            let retry_prompt = format!(
+                                "{prompt}\nPREVIOUS SCRIPT ERROR: {err}. Emit valid SkydiveScript lines only: one action per newline, no `|` chaining, no title/heading line (prefix comments with `#`)."
+                            );
+                            let retry_resp = vlm
+                                .complete_ui_tars_action(
+                                    crate::ui_tars::SYSTEM_PROMPT,
+                                    &retry_prompt,
+                                    image,
+                                )
+                                .await?;
+                            let retry_script = crate::script::parse_script(&retry_resp.raw_text, capture, &targets)
+                                .map_err(crate::llm::LlmError::InvalidJson)?;
+                            (retry_script, retry_resp.raw_text)
+                        }
+                    };
+                    return Ok(PlannedTurn::Script(script, raw_script));
                 }
                 let parsed = match crate::ui_tars::parse_ui_tars_response(
                     &response.raw_text,
@@ -881,11 +899,32 @@ pub async fn run_task_loop_with_ocr_and_router<
                     }
                     crate::script::ScriptStopReason::ActionFailed { .. } => {
                         replans += 1;
-                        last_error = Some(feedback);
+                        if last_error.as_deref() == Some(feedback.as_str()) {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: format!(
+                                    "SkydiveScript repeated the same failed step without progress: {feedback}"
+                                ),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                        if last_error.as_deref().is_some_and(|prev| prev.contains("Stopped at line")) {
+                            last_error = Some(format!(
+                                "{feedback} | NOTE: previous script failed on the same kind of step — try different open-canvas coordinates away from side panels/toolbars, or a different tool/action."
+                            ));
+                        } else {
+                            last_error = Some(feedback);
+                        }
                         continue;
                     }
-                    crate::script::ScriptStopReason::CheckPoint { .. }
-                    | crate::script::ScriptStopReason::Completed => {
+                    crate::script::ScriptStopReason::CheckPoint { .. } => {
+                        last_error = Some(format!(
+                            "{feedback} | Inspect the fresh screenshot: do NOT redraw items that are already visibly on screen and do NOT emit a bare `check visual`. Output `# <what is missing or wrong>` followed by only the repair actions, or `done` if complete."
+                        ));
+                        continue;
+                    }
+                    crate::script::ScriptStopReason::Completed => {
                         last_error = Some(feedback);
                         continue;
                     }

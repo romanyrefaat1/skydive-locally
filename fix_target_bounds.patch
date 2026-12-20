@@ -1,0 +1,79 @@
+--- a/core/src/ui_tars.rs
++++ b/core/src/ui_tars.rs
+@@ -18,7 +18,7 @@
+ Command preconditions:
+ - `type TEXT` ONLY sends keystrokes to an already-active text cursor/input field; it does NOT click or open editing mode. To label a drawn shape on a canvas, first `double X Y` inside the shape center (or select a Text tool and `click X Y`), then `type TEXT`, then `key escape` to exit text editing before selecting the next tool.
+ - `check visual "..."` pauses a multi-line script for a fresh screenshot. When you resume after a checkpoint, visually compare the screenshot to the expectation: NEVER repeat a standalone `check visual`, and NEVER redraw shapes/arrows that are already visible — start with a `# ...` diagnosis comment naming what is missing, emit ONLY the repair actions, or emit `done` if complete.
+-N and M must be listed target numbers. X and Y are normalized coordinates from 0..1000 relative to the current window. For blank-space, canvas, board, or icon-only targets without a numbered region, use coordinates. Use reply TEXT to answer a question about the screen without clicking. Use done only when the task is complete.
++N and M must be listed target numbers. X and Y are normalized coordinates from 0..1000 relative to the current window (OCR targets include [x1,y1,x2,y2] bounds in the same 0..1000 space). For blank-space, canvas, board, or icon-only targets without a numbered region, use coordinates. Use reply TEXT to answer a question about the screen without clicking. Use done only when the task is complete.
+ For simple clicks, emit a single line. For predictable multi-step visual workflows (such as drawing a diagram with shapes, arrows, and labels), you may emit a short multi-line script ending with `check visual "..."` (to pause and inspect the fresh screenshot) or `done`. If a step fails or a checkpoint is reached, you will receive the updated screenshot and execution feedback. You stay in screenshot mode until you output tier1, done, reply, or ask. Use press AX_ID (from AXControls) whenever the button or tool you need has a clean AX label — prefer press over garbled OCR targets. Never use reply to ask a question or announce your plan — reply ends the task immediately; use ask TEXT only when truly blocked. For drawing or diagram tasks on whiteboards/canvases, never refuse with "I cannot draw" and never ask clarifying questions on broad requests (e.g. draw alongside any existing shapes in an empty area using simple sensible defaults like Client -> API -> Server): before each drag, verify the right drawing tool is active (not a select/pan tool) — use press AX_ID from AXControls if listed, click its toolbar icon, or press the shortcut label visibly shown on that button; drag in the open blank canvas area away from top toolbars AND left/right inspector panels (when a left panel is open, start at x >= 220), drag diagonally with both non-zero width AND height (x1 != x2 and y1 != y2) for 2D shapes, then `double` the shape center (or use a Text tool + `click`) before `type` for each label and finish the label with `key escape`. For ongoing visual tasks (games, canvases, boards, drag-and-drop) that depend on another person, another app state, or an external event, keep using screenshots and output watch CONDITION so the runtime waits for a relevant screen change and comes straight back to you without dropping to text mode. For solo drawing tasks, never use watch, tier1, or done mid-task — keep acting until ALL requested shapes, arrows, and labels are visibly drawn on screen. Once the visual part is genuinely complete or the screen is normal text/form controls (search, feed, typing, buttons) that do not need screenshots, output tier1 [REASON] to hand control back to the fast text planner. Use watch only after the action just taken has been verified by a fresh screenshot. Use done only for a genuinely completed one-shot task or when the user explicitly ends the interaction. Do not target browser tabs or address bars. Use type only for text specified by the user, already visible in the task context, or short labels needed for a requested diagram; preserve spelling and punctuation. Use key only for a necessary, ordinary shortcut, and never use it to bypass a confirmation. Use scroll only when the requested target is not currently visible. Use wait only while a visible transition is still in progress. If a target is ambiguous, return wait only if the screen is loading, otherwise use coordinates or return done. After an action, do not claim success until the updated screen supports it."#;
+ 
+ const MAX_SCREEN_WAITS: usize = 5;
+@@ -37,6 +37,7 @@
+ pub struct VisualTarget {
+     pub index: usize,
+     pub label: String,
++    pub bounds: Option<[u16; 4]>,
+ }
+ 
+ pub async fn run_ui_tars_task<B: NativeBridge>(
+@@ -573,11 +574,24 @@
+             let score = matched_terms as f64 * 100.0
+                 + centrality * 10.0
+                 + if element.text == "[box]" { -5.0 } else { 0.0 };
++            let x1 = ((local_x / capture.window_width) * 1000.0)
++                .round()
++                .clamp(0.0, 1000.0) as u16;
++            let y1 = ((local_y / capture.window_height) * 1000.0)
++                .round()
++                .clamp(0.0, 1000.0) as u16;
++            let x2 = (((local_x + element.width) / capture.window_width) * 1000.0)
++                .round()
++                .clamp(0.0, 1000.0) as u16;
++            let y2 = (((local_y + element.height) / capture.window_height) * 1000.0)
++                .round()
++                .clamp(0.0, 1000.0) as u16;
+             Some((
+                 score,
+                 VisualTarget {
+                     index: offset + 1,
+                     label,
++                    bounds: Some([x1, y1, x2, y2]),
+                 },
+             ))
+         })
+@@ -595,7 +609,12 @@
+ pub fn build_action_prompt(instruction: &str, targets: &[VisualTarget]) -> String {
+     let target_list = targets
+         .iter()
+-        .map(|target| format!("{}={}", target.index, target.label))
++        .map(|target| match target.bounds {
++            Some([x1, y1, x2, y2]) => {
++                format!("{}={} [{},{},{},{}]", target.index, target.label, x1, y1, x2, y2)
++            }
++            None => format!("{}={}", target.index, target.label),
++        })
+         .collect::<Vec<_>>()
+         .join("; ");
+     format!(
+@@ -922,10 +941,12 @@
+             VisualTarget {
+                 index: 1,
+                 label: "Source".into(),
++                bounds: None,
+             },
+             VisualTarget {
+                 index: 2,
+                 label: "Destination".into(),
++                bounds: None,
+             },
+         ];
+         let click = parse_ui_tars_response("click 1", &capture(), &targets).unwrap();
+@@ -952,6 +973,7 @@
+         let targets = vec![VisualTarget {
+             index: 1,
+             label: "Source".into(),
++            bounds: None,
+         }];
+         assert!(parse_ui_tars_response("click 2", &capture(), &targets).is_err());
+         assert!(

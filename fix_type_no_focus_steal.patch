@@ -1,0 +1,27 @@
+--- a/native-macos/Sources/MacAgentNativeCore/ActionExecutor.swift
++++ b/native-macos/Sources/MacAgentNativeCore/ActionExecutor.swift
+@@ -272,13 +272,8 @@
+                     try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
+                     usleep(60_000)
+                 }
+-            } else if let focusedEl = findFocusedOrBestInputElement() {
+-                resolvedEl = focusedEl
+-                _ = AXUIElementSetAttributeValue(focusedEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+-                if mode == "append", let center = elementCenter(focusedEl) {
+-                    try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
+-                    usleep(40_000)
+-                }
++            } else if mode == "replace_part" {
++                resolvedEl = findFocusedOrBestInputElement()
+             }
+ 
+             if mode == "delete_word" {
+@@ -488,8 +483,6 @@
+         let snap = observer.getSnapshot(forceRefresh: true)
+         if let candidate = snap.elements.first(where: {
+             $0.focused && ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains($0.role)
+-        }) ?? snap.elements.first(where: {
+-            ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains($0.role)
+         }) {
+             return observer.element(for: candidate.id)
+         }

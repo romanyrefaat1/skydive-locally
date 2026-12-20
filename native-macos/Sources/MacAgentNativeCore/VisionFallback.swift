@@ -288,8 +288,8 @@ public final class VisionFallback {
         textReq.usesLanguageCorrection = false
 
         let rectReq = VNDetectRectanglesRequest()
-        rectReq.maximumObservations = 25
-        rectReq.minimumConfidence = 0.65
+        rectReq.maximumObservations = 40
+        rectReq.minimumConfidence = 0.55
         rectReq.minimumAspectRatio = 0.2
         rectReq.maximumAspectRatio = 1.0
         rectReq.minimumSize = 0.015
@@ -334,24 +334,64 @@ public final class VisionFallback {
             }
         }
 
-        // Add detected UI boxes/icons that don't overlap heavily with already-captured OCR text
+        // Keep OCR text bounds AND emit enclosing shape borders separately as "[box] <label>"
         if let rectObs = rectReq.results {
-            for obs in rectObs {
-                if out.count >= 70 { break }
+            let winW = Double(windowFrame.width)
+            let winH = Double(windowFrame.height)
+            let rects: [(x: Double, y: Double, w: Double, h: Double, area: Double)] = rectObs.compactMap { obs in
                 let box = obs.boundingBox
-                let x = Double(windowFrame.origin.x) + Double(box.origin.x) * Double(windowFrame.width)
-                let y = Double(windowFrame.origin.y) + (1.0 - Double(box.origin.y) - Double(box.height)) * Double(windowFrame.height)
-                let w = Double(box.width) * Double(windowFrame.width)
-                let h = Double(box.height) * Double(windowFrame.height)
+                let x = Double(windowFrame.origin.x) + Double(box.origin.x) * winW
+                let y = Double(windowFrame.origin.y) + (1.0 - Double(box.origin.y) - Double(box.height)) * winH
+                let w = Double(box.width) * winW
+                let h = Double(box.height) * winH
                 // Skip huge outer containers (> 60% of window)
-                if w > Double(windowFrame.width) * 0.6 && h > Double(windowFrame.height) * 0.6 { continue }
-                let cx = x + w / 2.0
-                let cy = y + h / 2.0
-                let overlapsOcr = out.contains { el in
+                if w > winW * 0.6 && h > winH * 0.6 { return nil }
+                return (x, y, w, h, w * h)
+            }
+
+            // Emit the smallest enclosing rectangle alongside each OCR label so both text and border bounds are visible
+            let ocrCount = out.count
+            var usedRects = Set<Int>()
+            for i in 0..<ocrCount {
+                if out.count >= 70 { break }
+                let el = out[i]
+                let elCx = el.x + el.width / 2.0
+                let elCy = el.y + el.height / 2.0
+                let elArea = max(el.width * el.height, 1.0)
+                var bestIdx: Int? = nil
+                var bestArea = Double.greatestFiniteMagnitude
+                for (ri, r) in rects.enumerated() {
+                    guard r.w <= winW * 0.35 && r.h <= winH * 0.25 else { continue }
+                    guard elCx >= r.x && elCx <= (r.x + r.w) && elCy >= r.y && elCy <= (r.y + r.h) else { continue }
+                    guard r.area >= elArea && elArea >= r.area * 0.05 else { continue }
+                    if r.area < bestArea {
+                        bestArea = r.area
+                        bestIdx = ri
+                    }
+                }
+                if let bi = bestIdx, !usedRects.contains(bi) {
+                    let r = rects[bi]
+                    out.append(OcrElementDTO(
+                        text: "[box] \(el.text)",
+                        x: r.x.rounded(),
+                        y: r.y.rounded(),
+                        width: r.w.rounded(),
+                        height: r.h.rounded()
+                    ))
+                    usedRects.insert(bi)
+                }
+            }
+
+            for (ri, r) in rects.enumerated() {
+                if out.count >= 70 { break }
+                if usedRects.contains(ri) { continue }
+                let cx = r.x + r.w / 2.0
+                let cy = r.y + r.h / 2.0
+                let overlapsOcr = out.prefix(ocrCount).contains { el in
                     cx >= el.x && cx <= (el.x + el.width) && cy >= el.y && cy <= (el.y + el.height)
                 }
                 if !overlapsOcr {
-                    out.append(OcrElementDTO(text: "[box]", x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded()))
+                    out.append(OcrElementDTO(text: "[box]", x: r.x.rounded(), y: r.y.rounded(), width: r.w.rounded(), height: r.h.rounded()))
                 }
             }
         }

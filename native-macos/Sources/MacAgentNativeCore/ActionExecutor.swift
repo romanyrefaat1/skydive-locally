@@ -272,13 +272,8 @@ public final class NativeActionExecutor {
                     try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
                     usleep(60_000)
                 }
-            } else if let focusedEl = findFocusedOrBestInputElement() {
-                resolvedEl = focusedEl
-                _ = AXUIElementSetAttributeValue(focusedEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                if mode == "append", let center = elementCenter(focusedEl) {
-                    try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
-                    usleep(40_000)
-                }
+            } else if mode == "replace_part" {
+                resolvedEl = findFocusedOrBestInputElement()
             }
 
             if mode == "delete_word" {
@@ -488,8 +483,6 @@ public final class NativeActionExecutor {
         let snap = observer.getSnapshot(forceRefresh: true)
         if let candidate = snap.elements.first(where: {
             $0.focused && ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains($0.role)
-        }) ?? snap.elements.first(where: {
-            ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains($0.role)
         }) {
             return observer.element(for: candidate.id)
         }
@@ -513,6 +506,8 @@ public final class NativeActionExecutor {
                       let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
                     throw NativeActionError.unsupportedAction("Failed to allocate keyboard CGEvent")
                 }
+                down.flags = []
+                up.flags = []
                 down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
                 up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
                 slice.withUnsafeMutableBufferPointer { buf in
@@ -772,7 +767,9 @@ public final class NativeActionExecutor {
         down.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
         up.setIntegerValueField(.eventSourceUserData, value: Self.agentEventUserData)
         down.post(tap: .cghidEventTap)
+        usleep(12_000)
         up.post(tap: .cghidEventTap)
+        usleep(15_000)
     }
 
     private func keyCodeFor(_ key: String) -> CGKeyCode? {

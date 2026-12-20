@@ -1,0 +1,1 @@
+- execute the lines of the code immidiately while it's being streamed (test if it compiles first). do this when you're sure the current language is mature enough with no bugs.

@@ -1,10 +1,11 @@
 use crate::bridge::NativeBridge;
 use crate::executor::AgentExecutor;
-use crate::schema::{Action, ActionTarget, ActionType, UiSnapshot, VisionCapture};
+use crate::schema::{Action, ActionTarget, ActionType, UiElement, UiSnapshot, VisionCapture};
 use crate::ui_tars::{parse_ui_tars_response, UiTarsDecision, VisualTarget};
+use std::collections::HashMap;
 use std::time::Duration;
 
-pub const MAX_SCRIPT_STEPS: usize = 12;
+pub const MAX_SCRIPT_STEPS: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckCapability {
@@ -100,7 +101,7 @@ impl ScriptOutcome {
         if !self.remaining_lines.is_empty() {
             parts.push(format!(
                 "Remaining unexecuted lines: [{}]",
-                self.remaining_lines.join(" | ")
+                self.remaining_lines.join("; ")
             ));
         }
         parts.join(" | ")
@@ -111,23 +112,57 @@ impl ScriptOutcome {
 ///
 /// Reuses `ui_tars::parse_ui_tars_response` for action lines so coordinate
 /// normalization, comma handling, and action construction stay in one place.
-pub fn parse_script(
-    raw: &str,
-    capture: &VisionCapture,
-    targets: &[VisualTarget],
-) -> Result<SkydiveScript, String> {
-    let mut lines = Vec::new();
+/// Splits a response into non-trivial script lines, ignoring blanks, `#` comments,
+/// and markdown fences. If the model emits a single compact line chained with
+/// ` | ` (e.g. `press ax_1 | drag 100 100 200 200 | done`), expands those segments
+/// so they execute as a SkydiveScript instead of failing single-line parsing.
+pub fn count_script_lines(raw: &str) -> usize {
+    collect_script_lines(raw).len()
+}
+
+fn should_split_inline_pipes(line: &str) -> bool {
+    if !line.contains(" | ") {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    !(lower.starts_with("reply ")
+        || lower.starts_with("ask ")
+        || lower.starts_with("type ")
+        || lower.starts_with("watch ")
+        || lower.starts_with("check "))
+}
+
+fn collect_script_lines(raw: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
     for (idx, original_line) in raw.lines().enumerate() {
         let trimmed = original_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("```") {
             continue;
         }
         let line_number = idx + 1;
-        let stmt = parse_script_line(trimmed, capture, targets)
+        if should_split_inline_pipes(trimmed) {
+            for part in trimmed.split(" | ").map(str::trim).filter(|p| !p.is_empty()) {
+                out.push((line_number, part.to_string()));
+            }
+        } else {
+            out.push((line_number, trimmed.to_string()));
+        }
+    }
+    out
+}
+
+pub fn parse_script(
+    raw: &str,
+    capture: &VisionCapture,
+    targets: &[VisualTarget],
+) -> Result<SkydiveScript, String> {
+    let mut lines = Vec::new();
+    for (line_number, trimmed) in collect_script_lines(raw) {
+        let stmt = parse_script_line(&trimmed, capture, targets)
             .map_err(|err| format!("line {line_number} (`{trimmed}`): {err}"))?;
         lines.push(ScriptLine {
             line_number,
-            raw: trimmed.to_string(),
+            raw: trimmed,
             stmt,
         });
     }
@@ -182,21 +217,47 @@ fn parse_script_line(
     }
 }
 
+fn element_label(el: &UiElement) -> Option<&str> {
+    el.title
+        .as_deref()
+        .or(el.label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Validates a `press <element_id>` target against the latest observed snapshot.
-fn validate_press_target(action: &Action, snapshot: &UiSnapshot) -> Result<(), String> {
+/// If an ID became stale after a DOM/AX re-render mid-script, transparently rebinds
+/// to a unique enabled element with the same `(role, label)` from script start.
+fn validate_and_rebind_press_target(
+    action: &mut Action,
+    snapshot: &UiSnapshot,
+    initial_labels: &HashMap<String, (String, String)>,
+) -> Result<(), String> {
     if action.action != ActionType::PressElement {
         return Ok(());
     }
     let ActionTarget::ElementId { id } = &action.target else {
         return Ok(());
     };
-    let Some(el) = snapshot.elements.iter().find(|e| e.id == *id) else {
-        return Err(format!("element `{id}` not found in current AX snapshot"));
-    };
-    if !el.enabled {
-        return Err(format!("element `{id}` is disabled"));
+    if let Some(el) = snapshot.elements.iter().find(|e| e.id == *id) {
+        if !el.enabled {
+            return Err(format!("element `{id}` is disabled"));
+        }
+        return Ok(());
     }
-    Ok(())
+    if let Some((role, label)) = initial_labels.get(id) {
+        let matches: Vec<&UiElement> = snapshot
+            .elements
+            .iter()
+            .filter(|e| e.enabled && e.role == *role && element_label(e) == Some(label.as_str()))
+            .collect();
+        if matches.len() == 1 {
+            let fresh_id = matches[0].id.clone();
+            action.target = ActionTarget::ElementId { id: fresh_id };
+            return Ok(());
+        }
+    }
+    Err(format!("element `{id}` not found in current AX snapshot"))
 }
 
 /// Executes a validated SkydiveScript sequentially through `AgentExecutor`.
@@ -210,6 +271,18 @@ pub async fn run_script<B: NativeBridge>(
 ) -> ScriptOutcome {
     let mut completed_steps = Vec::new();
     let total = script.lines.len();
+    let initial_labels: HashMap<String, (String, String)> = exec
+        .cache()
+        .current()
+        .map(|snap| {
+            snap.elements
+                .iter()
+                .filter_map(|el| {
+                    element_label(el).map(|lbl| (el.id.clone(), (el.role.clone(), lbl.to_string())))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     for (idx, item) in script.lines.iter().enumerate() {
         let remaining = |start: usize| -> Vec<String> {
@@ -256,8 +329,13 @@ pub async fn run_script<B: NativeBridge>(
                 };
             }
             ScriptStmt::Action(action) => {
+                let mut resolved_action = action.clone();
                 if let Some(snapshot) = exec.cache().current() {
-                    if let Err(error) = validate_press_target(action, snapshot) {
+                    if let Err(error) = validate_and_rebind_press_target(
+                        &mut resolved_action,
+                        snapshot,
+                        &initial_labels,
+                    ) {
                         return ScriptOutcome {
                             completed_steps,
                             stop_reason: ScriptStopReason::ActionFailed { error },
@@ -266,11 +344,22 @@ pub async fn run_script<B: NativeBridge>(
                         };
                     }
                 }
-                let result = exec.execute(action.clone()).await;
+                let result = exec.execute(resolved_action).await;
                 if !result.success || !result.verified {
                     let error = result
                         .error
                         .unwrap_or_else(|| "action produced no verified change".into());
+                    // A successful AX press with no detectable diff often means a toggle/tool
+                    // button was already selected or changed too subtly to trip screen diffing.
+                    // Continue to the next step so the following action (or check) verifies state.
+                    // executor.rs sets `success: verified`, so a native AX press that succeeded
+                    // with no detectable diff arrives with `success == false` and this exact error.
+                    let soft_unverified_press = action.action == ActionType::PressElement
+                        && error.contains("No accessibility or visual screen change");
+                    if soft_unverified_press {
+                        completed_steps.push(format!("{} (unverified)", item.raw));
+                        continue;
+                    }
                     return ScriptOutcome {
                         completed_steps,
                         stop_reason: ScriptStopReason::ActionFailed { error },
@@ -366,6 +455,18 @@ done
         let fb = outcome.format_feedback();
         assert!(fb.contains("Completed 1 step(s)"));
         assert!(fb.contains("Stopped at line 2: no visual change"));
-        assert!(fb.contains("Remaining unexecuted lines: [drag 150 300 320 420 | type Client]"));
+        assert!(fb.contains("Remaining unexecuted lines: [drag 150 300 320 420; type Client]"));
+    }
+
+    #[test]
+    fn splits_inline_pipe_chained_script_but_not_reply() {
+        let raw = "press ax_rect | drag 150 300 300 400 | type Client | done";
+        assert_eq!(count_script_lines(raw), 4);
+        let script = parse_script(raw, &capture(), &[]).unwrap();
+        assert_eq!(script.lines.len(), 4);
+        assert!(matches!(script.lines[3].stmt, ScriptStmt::Done));
+
+        let reply = "reply A | B | C";
+        assert_eq!(count_script_lines(reply), 1);
     }
 }

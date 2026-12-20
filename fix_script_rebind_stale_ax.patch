@@ -1,0 +1,110 @@
+--- a/core/src/script.rs
++++ b/core/src/script.rs
+@@ -1,7 +1,8 @@
+ use crate::bridge::NativeBridge;
+ use crate::executor::AgentExecutor;
+-use crate::schema::{Action, ActionTarget, ActionType, UiSnapshot, VisionCapture};
++use crate::schema::{Action, ActionTarget, ActionType, UiElement, UiSnapshot, VisionCapture};
+ use crate::ui_tars::{parse_ui_tars_response, UiTarsDecision, VisualTarget};
++use std::collections::HashMap;
+ use std::time::Duration;
+ 
+ pub const MAX_SCRIPT_STEPS: usize = 24;
+@@ -216,21 +217,47 @@
+     }
+ }
+ 
++fn element_label(el: &UiElement) -> Option<&str> {
++    el.title
++        .as_deref()
++        .or(el.label.as_deref())
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++}
++
+ /// Validates a `press <element_id>` target against the latest observed snapshot.
+-fn validate_press_target(action: &Action, snapshot: &UiSnapshot) -> Result<(), String> {
++/// If an ID became stale after a DOM/AX re-render mid-script, transparently rebinds
++/// to a unique enabled element with the same `(role, label)` from script start.
++fn validate_and_rebind_press_target(
++    action: &mut Action,
++    snapshot: &UiSnapshot,
++    initial_labels: &HashMap<String, (String, String)>,
++) -> Result<(), String> {
+     if action.action != ActionType::PressElement {
+         return Ok(());
+     }
+     let ActionTarget::ElementId { id } = &action.target else {
+         return Ok(());
+     };
+-    let Some(el) = snapshot.elements.iter().find(|e| e.id == *id) else {
+-        return Err(format!("element `{id}` not found in current AX snapshot"));
+-    };
+-    if !el.enabled {
+-        return Err(format!("element `{id}` is disabled"));
++    if let Some(el) = snapshot.elements.iter().find(|e| e.id == *id) {
++        if !el.enabled {
++            return Err(format!("element `{id}` is disabled"));
++        }
++        return Ok(());
+     }
+-    Ok(())
++    if let Some((role, label)) = initial_labels.get(id) {
++        let matches: Vec<&UiElement> = snapshot
++            .elements
++            .iter()
++            .filter(|e| e.enabled && e.role == *role && element_label(e) == Some(label.as_str()))
++            .collect();
++        if matches.len() == 1 {
++            let fresh_id = matches[0].id.clone();
++            action.target = ActionTarget::ElementId { id: fresh_id };
++            return Ok(());
++        }
++    }
++    Err(format!("element `{id}` not found in current AX snapshot"))
+ }
+ 
+ /// Executes a validated SkydiveScript sequentially through `AgentExecutor`.
+@@ -244,6 +271,18 @@
+ ) -> ScriptOutcome {
+     let mut completed_steps = Vec::new();
+     let total = script.lines.len();
++    let initial_labels: HashMap<String, (String, String)> = exec
++        .cache()
++        .current()
++        .map(|snap| {
++            snap.elements
++                .iter()
++                .filter_map(|el| {
++                    element_label(el).map(|lbl| (el.id.clone(), (el.role.clone(), lbl.to_string())))
++                })
++                .collect()
++        })
++        .unwrap_or_default();
+ 
+     for (idx, item) in script.lines.iter().enumerate() {
+         let remaining = |start: usize| -> Vec<String> {
+@@ -290,8 +329,13 @@
+                 };
+             }
+             ScriptStmt::Action(action) => {
++                let mut resolved_action = action.clone();
+                 if let Some(snapshot) = exec.cache().current() {
+-                    if let Err(error) = validate_press_target(action, snapshot) {
++                    if let Err(error) = validate_and_rebind_press_target(
++                        &mut resolved_action,
++                        snapshot,
++                        &initial_labels,
++                    ) {
+                         return ScriptOutcome {
+                             completed_steps,
+                             stop_reason: ScriptStopReason::ActionFailed { error },
+@@ -300,7 +344,7 @@
+                         };
+                     }
+                 }
+-                let result = exec.execute(action.clone()).await;
++                let result = exec.execute(resolved_action).await;
+                 if !result.success || !result.verified {
+                     let error = result
+                         .error
