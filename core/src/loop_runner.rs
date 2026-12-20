@@ -542,42 +542,60 @@ pub async fn run_task_loop_with_ocr_and_router<
                         "<SESSION_HISTORY>\n{history}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{prompt}\n</CURRENT_REQUEST>"
                     );
                 }
-                let system_prompt = crate::ui_tars::build_system_prompt();
+                let constraints =
+                    crate::ui_tars::build_action_constraints(&state_snapshot, &targets);
+                let use_tools = !vlm.uses_omlx_grammar();
+                let system_prompt = crate::ui_tars::build_system_prompt(use_tools);
                 let response = vlm
-                    .complete_ui_tars_action(&system_prompt, &prompt, image)
+                    .complete_ui_tars_action(&system_prompt, &prompt, image, &constraints)
                     .await?;
-                let trimmed_lower = response.raw_text.trim().to_ascii_lowercase();
-                if trimmed_lower.starts_with("check ") {
+                let raw_output = if response.tool_calls.is_empty() {
+                    response.raw_text.clone()
+                } else {
+                    crate::ui_tars::tool_calls_to_output(&response.tool_calls)
+                        .map_err(crate::llm::LlmError::InvalidJson)?
+                };
+                let has_tool_calls = !response.tool_calls.is_empty();
+                let tool_script = crate::ui_tars::tool_calls_are_script(&response.tool_calls);
+                let trimmed_lower = raw_output.trim().to_ascii_lowercase();
+                if trimmed_lower.starts_with("check ") && !has_tool_calls {
                     let msg = format!(
-                        "You already requested a visual check on the current screenshot. Inspect the attached screenshot now and emit ONLY the missing/repair actions (starting with a `# diagnosis` comment), or `done` if everything requested is visibly complete."
+                        "You already requested a visual check on the current screenshot. Inspect the attached screenshot now and emit ONLY the missing/repair actions (starting with a # diagnosis comment), or done if everything requested is visibly complete."
                     );
                     return Err(crate::llm::LlmError::InvalidJson(msg));
                 }
-                let non_trivial_lines = crate::script::count_script_lines(&response.raw_text);
+                let non_trivial_lines = crate::script::count_script_lines(&raw_output);
                 let is_multiline_reply = trimmed_lower.starts_with("reply ");
-                if non_trivial_lines > 1 && !is_multiline_reply {
-                    let (script, raw_script) = match crate::script::parse_script(&response.raw_text, capture, &targets) {
-                        Ok(script) => (script, response.raw_text),
+                if tool_script || (non_trivial_lines > 1 && !is_multiline_reply) {
+                    let (script, raw_script) = match crate::script::parse_script(&raw_output, capture, &targets) {
+                        Ok(script) => (script, raw_output),
                         Err(err) => {
                             let retry_prompt = format!(
-                                "{prompt}\nPREVIOUS SCRIPT ERROR: {err}. Emit valid SkydiveScript lines only: one action per newline, no `|` chaining, no title/heading line (prefix comments with `#`). All coordinate values must be finite and within the inclusive 0..1000 window range; never rely on clamping. Keep drawn objects inside the visible window margins and resize/reposition the layout instead of placing an endpoint outside the window."
+                                "{prompt}\nPREVIOUS SCRIPT ERROR: {err}. Emit valid SkydiveScript lines only: one action per newline, no pipe chaining, no title/heading line (prefix comments with #). All coordinate values must be finite and within the inclusive 0..1000 window range; never rely on clamping. Keep drawn objects inside the visible window margins and resize/reposition the layout instead of placing an endpoint outside the window."
                             );
                             let retry_resp = vlm
                                 .complete_ui_tars_action(
                                     &system_prompt,
                                     &retry_prompt,
                                     image,
+                                    &constraints,
                                 )
                                 .await?;
-                            let retry_script = crate::script::parse_script(&retry_resp.raw_text, capture, &targets)
+                            let retry_output = if retry_resp.tool_calls.is_empty() {
+                                retry_resp.raw_text.clone()
+                            } else {
+                                crate::ui_tars::tool_calls_to_output(&retry_resp.tool_calls)
+                                    .map_err(crate::llm::LlmError::InvalidJson)?
+                            };
+                            let retry_script = crate::script::parse_script(&retry_output, capture, &targets)
                                 .map_err(crate::llm::LlmError::InvalidJson)?;
-                            (retry_script, retry_resp.raw_text)
+                            (retry_script, retry_output)
                         }
                     };
                     return Ok(PlannedTurn::Script(script, raw_script));
                 }
                 let parsed = match crate::ui_tars::parse_ui_tars_response(
-                    &response.raw_text,
+                    &raw_output,
                     capture,
                     &targets,
                 ) {
@@ -594,10 +612,24 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 &system_prompt,
                                 &retry_prompt,
                                 image,
+                                &constraints,
                             )
                             .await?;
+                        let retry_output = if retry_resp.tool_calls.is_empty() {
+                            retry_resp.raw_text.clone()
+                        } else {
+                            crate::ui_tars::tool_calls_to_output(&retry_resp.tool_calls)
+                                .map_err(crate::llm::LlmError::InvalidJson)?
+                        };
+                        if crate::ui_tars::tool_calls_are_script(&retry_resp.tool_calls)
+                            || crate::script::count_script_lines(&retry_output) > 1
+                        {
+                            let retry_script = crate::script::parse_script(&retry_output, capture, &targets)
+                                .map_err(crate::llm::LlmError::InvalidJson)?;
+                            return Ok(PlannedTurn::Script(retry_script, retry_output));
+                        }
                         crate::ui_tars::parse_ui_tars_response(
-                            &retry_resp.raw_text,
+                            &retry_output,
                             capture,
                             &targets,
                         )
