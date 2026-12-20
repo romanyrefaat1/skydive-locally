@@ -1,7 +1,7 @@
 use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::executor::AgentExecutor;
 use crate::llm::{AsrCorrector, CommandSplitter, CommandStepStrategy, LlmClient};
-use crate::loop_runner::LoopConfig;
+use crate::loop_runner::{LoopConfig, TaskProgress};
 use crate::macro_cache::MacroCache;
 use crate::planner::{
     count_interactive_elements, navigation_precedes_interaction, needs_visual_vlm, PlanOutput,
@@ -26,6 +26,8 @@ use tokio::task::JoinHandle;
 struct PendingClarification {
     paused_step: String,
     paused_question: String,
+    original_goal: String,
+    completed_goals: Vec<String>,
     remaining_steps: Vec<String>,
 }
 
@@ -77,11 +79,18 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
     );
     println!("[Voice] Resuming paused step: {resumed_instruction}");
     exec.interrupts().reset_all();
+    let mut resume_cfg = loop_cfg.clone();
+    resume_cfg.task_progress = Some(TaskProgress {
+        original_goal: pending.original_goal.clone(),
+        completed_goals: pending.completed_goals.clone(),
+        current_goal: pending.paused_step.clone(),
+        remaining_goals: pending.remaining_steps.clone(),
+    });
     let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
         exec,
         planner,
         &resumed_instruction,
-        loop_cfg.clone(),
+        resume_cfg,
         None,
         router,
     )
@@ -97,6 +106,8 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
             *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
                 paused_step: resumed_instruction,
                 paused_question: q.to_string(),
+                original_goal: pending.original_goal,
+                completed_goals: pending.completed_goals,
                 remaining_steps: pending.remaining_steps,
             });
             return;
@@ -111,11 +122,21 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
         "[Voice] Resumed step completed (steps={} summary={})",
         outcome.steps_taken, outcome.summary
     );
-    for rem in pending.remaining_steps {
-        execute_instruction(&rem, exec, planner, router, loop_cfg.clone(), None, None).await;
+    let mut completed_goals = pending.completed_goals.clone();
+    completed_goals.push(pending.paused_step.clone());
+    for (idx, rem) in pending.remaining_steps.iter().enumerate() {
+        let mut rem_cfg = loop_cfg.clone();
+        rem_cfg.task_progress = Some(TaskProgress {
+            original_goal: pending.original_goal.clone(),
+            completed_goals: completed_goals.clone(),
+            current_goal: rem.clone(),
+            remaining_goals: pending.remaining_steps[idx + 1..].to_vec(),
+        });
+        execute_instruction(rem, exec, planner, router, rem_cfg, None, None).await;
         if PENDING_CLARIFICATION.lock().unwrap().is_some() {
             return;
         }
+        completed_goals.push(rem.clone());
     }
 }
 
@@ -1040,6 +1061,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                 );
                 exec.interrupts().reset_all();
                 let mut prewarm_usable = true;
+                let mut completed_step_goals: Vec<String> = Vec::new();
                 for (idx, step) in steps.iter().enumerate() {
                     if let Err(reason) = exec.interrupts().check() {
                         println!(
@@ -1050,7 +1072,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         return;
                     }
                     let step_instruction = step.instruction.as_str();
-                    let route = if !use_fastpath {
+                    let route = if step.strategy == CommandStepStrategy::Visual || !use_fastpath {
                         None
                     } else if let Some(route) =
                         try_deterministic_route(step_instruction, exec.bridge()).await
@@ -1105,6 +1127,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                 idx + 1,
                                 steps.len()
                             );
+                            completed_step_goals.push(step_instruction.to_string());
                             continue;
                         }
                         println!(
@@ -1129,6 +1152,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         }
                         prewarm_usable = false;
                         prewarmed_ocr = None;
+                        completed_step_goals.push(step_instruction.to_string());
                         if opened_target && idx + 1 < steps.len() {
                             for _ in 0..8 {
                                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1154,7 +1178,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                     } else {
                         let _ = exec.refresh_state(true).await;
                         if let Some(snap) = exec.cache().current().cloned() {
-                            let matched_route = if !use_fastpath {
+                            let matched_route = if step.strategy == CommandStepStrategy::Visual || !use_fastpath {
                                 None
                             } else if let Some(ax_route) =
                                 try_ax_dom_click_route(step_instruction, &snap)
@@ -1184,6 +1208,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                 }
                                 prewarm_usable = false;
                                 prewarmed_ocr = None;
+                                completed_step_goals.push(step_instruction.to_string());
                                 continue;
                             }
                         }
@@ -1195,6 +1220,15 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                         );
                         let mut step_cfg = loop_cfg.clone();
                         step_cfg.force_visual = step.strategy == CommandStepStrategy::Visual;
+                        step_cfg.task_progress = Some(TaskProgress {
+                            original_goal: instruction.to_string(),
+                            completed_goals: completed_step_goals.clone(),
+                            current_goal: step_instruction.to_string(),
+                            remaining_goals: steps[idx + 1..]
+                                .iter()
+                                .map(|remaining| remaining.instruction.clone())
+                                .collect(),
+                        });
                         let mut current_step = step_instruction.to_string();
                         let mut step_capture = if prewarm_usable {
                             prewarmed_ocr.take()
@@ -1202,6 +1236,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                             None
                         };
                         loop {
+                            if let Some(progress) = step_cfg.task_progress.as_mut() {
+                                progress.current_goal = current_step.clone();
+                            }
                             let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
                                 exec,
                                 planner,
@@ -1233,6 +1270,8 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                             Some(PendingClarification {
                                                 paused_step: current_step,
                                                 paused_question: q.to_string(),
+                                                original_goal: instruction.to_string(),
+                                                completed_goals: completed_step_goals.clone(),
                                                 remaining_steps: remaining,
                                             });
                                         return;
@@ -1266,18 +1305,6 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                         continue;
                                     }
                                 }
-                                let summary_trim = outcome.summary.trim();
-                                let is_already_done = summary_trim.eq_ignore_ascii_case("done")
-                                    || summary_trim.ends_with(": Done")
-                                    || summary_trim.ends_with(": done");
-                                if is_already_done && idx + 1 < steps.len() {
-                                    eprintln!(
-                                        "[Splitter] Step {}/{} already satisfied (Done), continuing to next step.",
-                                        idx + 1,
-                                        steps.len()
-                                    );
-                                    break;
-                                }
                                 eprintln!(
                                     "[Splitter] Step {}/{} did not complete: {}",
                                     idx + 1,
@@ -1288,6 +1315,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                             }
                             break;
                         }
+                        completed_step_goals.push(step_instruction.to_string());
                         prewarm_usable = false;
                         prewarmed_ocr = None;
                     }
@@ -1369,6 +1397,8 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                     *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
                         paused_step: current_instruction,
                         paused_question: q.to_string(),
+                        original_goal: instruction.to_string(),
+                        completed_goals: Vec::new(),
                         remaining_steps: Vec::new(),
                     });
                     return;

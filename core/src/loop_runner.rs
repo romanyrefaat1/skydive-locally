@@ -20,13 +20,79 @@ pub struct TaskOutcome {
     pub replans: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionTier {
+    Text,
+    Visual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompletionDecision {
+    NeedsConfirmation,
+    Verified,
+    MissingObservation,
+}
+
+#[derive(Debug, Clone)]
+struct CompletionProposal {
+    goal: String,
+    tier: CompletionTier,
+}
+
+/// A model's completion signal is only a proposal. The same validator is shared
+/// by the text planner and visual planner; it accepts completion only after the
+/// same tier confirms the same goal against a subsequent observation.
+#[derive(Debug, Default)]
+struct CompletionValidator {
+    pending: Option<CompletionProposal>,
+}
+
+impl CompletionValidator {
+    fn validate(
+        &mut self,
+        goal: &str,
+        tier: CompletionTier,
+        observation_available: bool,
+    ) -> CompletionDecision {
+        if !observation_available {
+            self.pending = None;
+            return CompletionDecision::MissingObservation;
+        }
+
+        match self.pending.take() {
+            Some(previous) if previous.goal == goal && previous.tier == tier => {
+                CompletionDecision::Verified
+            }
+            _ => {
+                self.pending = Some(CompletionProposal {
+                    goal: goal.to_string(),
+                    tier,
+                });
+                CompletionDecision::NeedsConfirmation
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskProgress {
+    pub original_goal: String,
+    pub completed_goals: Vec<String>,
+    pub current_goal: String,
+    pub remaining_goals: Vec<String>,
+}
+
 enum PlannedTurn {
     Ready(PlanOutput, String),
     Script(crate::script::SkydiveScript, String),
     Wait(Duration),
     Watch(String),
     HandBack(String),
-    Finished(String),
+    Finished(String, CompletionTier),
     Clarify(String),
 }
 
@@ -38,6 +104,8 @@ pub struct LoopConfig {
     pub force_visual: bool,
     /// Earlier user utterances for resolving references in this task only.
     pub session_history: Option<String>,
+    /// Original goal and milestone state for multi-step tasks, retained on replans.
+    pub task_progress: Option<TaskProgress>,
 }
 
 impl Default for LoopConfig {
@@ -48,6 +116,7 @@ impl Default for LoopConfig {
             trace_path: None,
             force_visual: false,
             session_history: None,
+            task_progress: None,
         }
     }
 }
@@ -109,6 +178,7 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut executed_actions: Vec<Action> = Vec::new();
     let mut last_browser_url: Option<String> = None;
     let mut pending_resume_goal: Option<String> = None;
+    let mut completion_validator = CompletionValidator::default();
     let mut force_tier1_next_turn = false;
     let mut pending_watch_condition: Option<String> = None;
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
@@ -350,14 +420,14 @@ pub async fn run_task_loop_with_ocr_and_router<
             ocr_capture = match capture_result {
                 Ok(capture) => Some(capture),
                 Err(error) => {
-                    eprintln!(
-                        "[Vision] OCR capture failed; falling back to AX-only planning: {error}"
-                    );
-                    cfg.force_visual = false;
-                    last_error = Some(format!(
-                        "Screen capture failed ({error}). Do not call escalate again on this window; use `open <app or website>` to focus the target app/page first, or ask the user."
-                    ));
-                    None
+                    return TaskOutcome {
+                        completed: false,
+                        summary: format!(
+                            "Visual observation failed ({error}); stopped instead of silently falling back to AX-only planning."
+                        ),
+                        steps_taken,
+                        replans,
+                    };
                 }
             };
         }
@@ -368,34 +438,22 @@ pub async fn run_task_loop_with_ocr_and_router<
                 .as_ref()
                 .and_then(|c| c.image_base64.as_ref())
                 .is_some();
-        if visual_needed_before_capture && !use_vlm_tier2 {
-            let has_ocr_text = ocr_capture
-                .as_ref()
-                .is_some_and(|c| !c.ocr_elements.is_empty());
-            let has_ax = exec
-                .cache()
-                .current()
-                .is_some_and(has_actionable_ax_elements);
-            if vlm_client.is_none() && !has_ocr_text && !has_ax {
-                return TaskOutcome {
-                    completed: false,
-                    summary: "Visual interaction requires the configured UI-TARS/VLM model (or OCR elements).".into(),
-                    steps_taken,
-                    replans,
-                };
-            }
-            if vlm_client.is_some() && !has_ocr_text && !has_ax {
-                let msg = match ocr_capture.as_ref() {
-                    None => "Visual interaction requires a fresh screenshot; capture failed.",
-                    Some(_) => "Visual interaction requires a screenshot; no image was returned.",
-                };
-                return TaskOutcome {
-                    completed: false,
-                    summary: msg.into(),
-                    steps_taken,
-                    replans,
-                };
-            }
+        if !visual_observation_available(visual_needed_before_capture, use_vlm_tier2) {
+            let reason = if vlm_client.is_none() {
+                "the visual model is unavailable"
+            } else if ocr_capture.is_none() {
+                "screenshot capture failed"
+            } else {
+                "the capture did not include an image"
+            };
+            return TaskOutcome {
+                completed: false,
+                summary: format!(
+                    "This task requires visual observation, but {reason}; stopped instead of guessing from AX-only state."
+                ),
+                steps_taken,
+                replans,
+            };
         }
 
         if instruction_requests_ui_action(active_instruction)
@@ -498,6 +556,11 @@ pub async fn run_task_loop_with_ocr_and_router<
         }
         let state_payload = StatePayload::Full(&state_snapshot);
         let interrupts = exec.interrupts().clone();
+        let task_session_history = build_task_progress_history(
+            cfg.session_history.as_deref(),
+            cfg.task_progress.as_ref(),
+            active_instruction,
+        );
 
         let executed_actions_before_turn = executed_actions.len();
         let plan_fut = async {
@@ -531,8 +594,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                         "{prompt}\nLast action effect (do not repeat a completed click): {effect}"
                     );
                 }
-                if let Some(history) = cfg
-                    .session_history
+                if let Some(history) = task_session_history
                     .as_deref()
                     .filter(|value| !value.trim().is_empty())
                 {
@@ -645,7 +707,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 };
                 match parsed {
                     crate::ui_tars::UiTarsDecision::Finished(summary) => {
-                        Ok(PlannedTurn::Finished(summary))
+                        Ok(PlannedTurn::Finished(summary, CompletionTier::Visual))
                     }
                     crate::ui_tars::UiTarsDecision::HandBack(reason) => {
                         Ok(PlannedTurn::HandBack(reason))
@@ -682,7 +744,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     &stream_cache,
                     ocr_capture.as_ref(),
                     last_error.as_deref(),
-                    cfg.session_history.as_deref(),
+                    task_session_history.as_deref(),
                     action_tx,
                 );
                 let snap_elements = state_snapshot.elements.clone();
@@ -784,7 +846,7 @@ pub async fn run_task_loop_with_ocr_and_router<
 
                 if let Some((completed, msg)) = early_outcome {
                     return Ok::<_, crate::llm::LlmError>(if completed {
-                        PlannedTurn::Finished(msg)
+                        PlannedTurn::Finished(msg, CompletionTier::Text)
                     } else {
                         PlannedTurn::Clarify(msg)
                     });
@@ -896,6 +958,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                 consecutive_waits = 0;
                 let planned_len = script.lines.len();
                 let outcome = crate::script::run_script(exec, &script).await;
+                if !outcome.completed_steps.is_empty() {
+                    completion_validator.reset();
+                }
                 steps_taken += outcome.completed_steps.len();
                 let feedback = outcome.format_feedback();
                 println!(
@@ -906,13 +971,6 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let _ = raw_script;
                 match outcome.stop_reason {
                     crate::script::ScriptStopReason::Done => {
-                        if let Some(goal) = pending_resume_goal.take() {
-                            cfg.force_visual = false;
-                            last_error = Some(format!(
-                                "Effect: SkydiveScript finished ({feedback}); now continue with: {goal}"
-                            ));
-                            continue;
-                        }
                         let summary = if outcome.completed_steps.is_empty() {
                             "SkydiveScript reported the task complete".into()
                         } else {
@@ -921,13 +979,46 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 outcome.completed_steps.len()
                             )
                         };
-                        publish_agent_status(exec.bridge(), "reply", &summary).await;
-                        return TaskOutcome {
-                            completed: true,
-                            summary,
-                            steps_taken,
-                            replans,
-                        };
+                        match completion_validator.validate(
+                            active_instruction,
+                            CompletionTier::Visual,
+                            ocr_capture
+                                .as_ref()
+                                .is_some_and(|capture| capture.image_base64.is_some()),
+                        ) {
+                            CompletionDecision::Verified => {
+                                if let Some(goal) = pending_resume_goal.take() {
+                                    cfg.force_visual = false;
+                                    completion_validator.reset();
+                                    last_error = Some(format!(
+                                        "Effect: visual subtask verified ({summary}; goal: {goal}). Continue with the original request and remaining milestones."
+                                    ));
+                                    continue;
+                                }
+                                publish_agent_status(exec.bridge(), "reply", &summary).await;
+                                return TaskOutcome {
+                                    completed: true,
+                                    summary,
+                                    steps_taken,
+                                    replans,
+                                };
+                            }
+                            CompletionDecision::NeedsConfirmation => {
+                                cfg.force_visual = true;
+                                last_error = Some(format!(
+                                    "Effect: UI-TARS proposed completion for \"{active_instruction}\", but this is not yet accepted. Re-observe the screen and verify the entire requested result. Repair anything missing; only report done if the visible result satisfies the goal."
+                                ));
+                                continue;
+                            }
+                            CompletionDecision::MissingObservation => {
+                                return TaskOutcome {
+                                    completed: false,
+                                    summary: "UI-TARS reported completion, but no screenshot was available to verify it.".into(),
+                                    steps_taken,
+                                    replans,
+                                };
+                            }
+                        }
                     }
                     crate::script::ScriptStopReason::Interrupted { reason } => {
                         return TaskOutcome {
@@ -1000,7 +1091,6 @@ pub async fn run_task_loop_with_ocr_and_router<
                 println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
                 cfg.force_visual = false;
                 force_tier1_next_turn = true;
-                pending_resume_goal = None;
                 last_error = Some(if reason.is_empty() {
                     "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls."
                         .into()
@@ -1009,26 +1099,61 @@ pub async fn run_task_loop_with_ocr_and_router<
                 });
                 continue;
             }
-            Ok(PlannedTurn::Finished(summary)) => {
-                if let Some(goal) = pending_resume_goal.take() {
-                    cfg.force_visual = false;
-                    last_error = Some(format!(
-                        "Effect: Tier 2 visual steps finished ({summary}); now continue with: {goal}"
-                    ));
-                    continue;
-                }
+            Ok(PlannedTurn::Finished(summary, tier)) => {
                 let summary = if summary.is_empty() {
-                    "UI-TARS reported the task complete".into()
+                    match tier {
+                        CompletionTier::Text => "Text planner reported the task complete".into(),
+                        CompletionTier::Visual => "UI-TARS reported the task complete".into(),
+                    }
                 } else {
                     summary
                 };
-                publish_agent_status(exec.bridge(), "reply", &summary).await;
-                return TaskOutcome {
-                    completed: true,
-                    summary,
-                    steps_taken,
-                    replans,
+                let observation_available = match tier {
+                    CompletionTier::Text => exec.cache().current().is_some(),
+                    CompletionTier::Visual => ocr_capture
+                        .as_ref()
+                        .is_some_and(|capture| capture.image_base64.is_some()),
                 };
+                match completion_validator.validate(
+                    active_instruction,
+                    tier,
+                    observation_available,
+                ) {
+                    CompletionDecision::Verified => {
+                        if let Some(goal) = pending_resume_goal.take() {
+                            cfg.force_visual = false;
+                            completion_validator.reset();
+                            last_error = Some(format!(
+                                "Effect: resumed goal verified ({goal}; {summary}). Continue with the original request and remaining milestones."
+                            ));
+                            continue;
+                        }
+                        publish_agent_status(exec.bridge(), "reply", &summary).await;
+                        return TaskOutcome {
+                            completed: true,
+                            summary,
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    CompletionDecision::NeedsConfirmation => {
+                        if tier == CompletionTier::Visual {
+                            cfg.force_visual = true;
+                        }
+                        last_error = Some(format!(
+                            "Effect: the {tier:?} planner proposed completion for \"{active_instruction}\", but this is not yet accepted. Re-observe the UI and verify the entire requested result. Continue or repair anything missing; only report completion after confirmation."
+                        ));
+                        continue;
+                    }
+                    CompletionDecision::MissingObservation => {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: "The planner reported completion, but no fresh observation was available to verify it.".into(),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                }
             }
             Ok(PlannedTurn::Clarify(question)) => {
                 return TaskOutcome {
@@ -1098,6 +1223,7 @@ pub async fn run_task_loop_with_ocr_and_router<
         };
 
         if plan_out.plan.actions.is_empty()
+            && !plan_out.plan.done
             && steps_taken == 0
             && instruction_requests_ui_action(instruction)
         {
@@ -1203,6 +1329,38 @@ pub async fn run_task_loop_with_ocr_and_router<
                     }
                 }
             }
+            if plan_out.plan.done {
+                match completion_validator.validate(
+                    active_instruction,
+                    CompletionTier::Text,
+                    exec.cache().current().is_some(),
+                ) {
+                    CompletionDecision::Verified => {
+                        if let Some(goal) = pending_resume_goal.take() {
+                            cfg.force_visual = false;
+                            completion_validator.reset();
+                            last_error = Some(format!(
+                                "Effect: resumed goal verified ({goal}). Continue with the original request and remaining milestones."
+                            ));
+                            continue;
+                        }
+                    }
+                    CompletionDecision::NeedsConfirmation => {
+                        last_error = Some(format!(
+                            "Effect: the text planner proposed completion for \"{active_instruction}\", but this is not yet accepted. Re-observe the current UI and verify the requested result. Continue working if anything is missing; only report done after confirming the goal."
+                        ));
+                        continue;
+                    }
+                    CompletionDecision::MissingObservation => {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: "The text planner reported completion, but no fresh UI snapshot was available to verify it.".into(),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                }
+            }
             if plan_out.plan.done && !executed_actions.is_empty() {
                 let bundle = if !initial_bundle_id.is_empty() {
                     initial_bundle_id.clone()
@@ -1222,6 +1380,11 @@ pub async fn run_task_loop_with_ocr_and_router<
             };
         }
 
+        if !plan_out.plan.actions.is_empty()
+            || executed_actions.len() > executed_actions_before_turn
+        {
+            completion_validator.reset();
+        }
         exec.interrupts().resume_from_pause();
         let mut batch_failed = false;
         let action_count = plan_out.plan.actions.len();
@@ -2086,6 +2249,53 @@ fn instruction_requests_ui_action(instruction: &str) -> bool {
         })
 }
 
+fn build_task_progress_history(
+    existing_history: Option<&str>,
+    progress: Option<&TaskProgress>,
+    active_goal: &str,
+) -> Option<String> {
+    let mut sections = Vec::new();
+    if let Some(history) = existing_history.map(str::trim).filter(|value| !value.is_empty()) {
+        sections.push(history.to_string());
+    }
+    if let Some(progress) = progress {
+        let mut state = format!(
+            "Persistent task state:\nOriginal request: {}\nCurrent milestone: {}",
+            progress.original_goal,
+            if active_goal.trim().is_empty() {
+                progress.current_goal.as_str()
+            } else {
+                active_goal.trim()
+            }
+        );
+        if !progress.completed_goals.is_empty() {
+            state.push_str("\nCompleted milestones:");
+            for goal in &progress.completed_goals {
+                state.push_str(&format!("\n- {goal}"));
+            }
+        }
+        if !progress.remaining_goals.is_empty() {
+            state.push_str("\nRemaining milestones:");
+            for goal in &progress.remaining_goals {
+                state.push_str(&format!("\n- {goal}"));
+            }
+        }
+        state.push_str(
+            "\nDo not restart completed milestones. Complete the current milestone while preserving the remaining goals.",
+        );
+        sections.push(state);
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+fn visual_observation_available(visual_required: bool, vlm_image_available: bool) -> bool {
+    !visual_required || vlm_image_available
+}
+
 fn should_capture_visually(
     force_visual: bool,
     defer_until_navigation: bool,
@@ -2224,5 +2434,99 @@ mod tests {
             Some("Postcondition failed: expected control"),
             false
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod completion_validator_tests {
+    use super::{
+        build_task_progress_history, visual_observation_available, CompletionDecision,
+        CompletionTier, CompletionValidator, TaskProgress,
+    };
+
+    #[test]
+    fn one_done_signal_is_only_a_proposal() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate("draw a complete API diagram", CompletionTier::Visual, true),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate("draw a complete API diagram", CompletionTier::Visual, true),
+            CompletionDecision::Verified
+        );
+    }
+
+    #[test]
+    fn completion_confirmation_must_match_goal_and_tier() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate("open Excalidraw", CompletionTier::Visual, true),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate("open Excalidraw", CompletionTier::Text, true),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate("create a diagram", CompletionTier::Visual, true),
+            CompletionDecision::NeedsConfirmation
+        );
+    }
+
+    #[test]
+    fn completion_cannot_be_verified_without_an_observation() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate("click Compose", CompletionTier::Text, false),
+            CompletionDecision::MissingObservation
+        );
+        assert_eq!(
+            validator.validate("click Compose", CompletionTier::Text, true),
+            CompletionDecision::NeedsConfirmation
+        );
+    }
+
+    #[test]
+    fn action_progress_invalidates_a_previous_done_proposal() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate("create a diagram", CompletionTier::Visual, true),
+            CompletionDecision::NeedsConfirmation
+        );
+        validator.reset();
+        assert_eq!(
+            validator.validate("create a diagram", CompletionTier::Visual, true),
+            CompletionDecision::NeedsConfirmation
+        );
+    }
+
+    #[test]
+    fn visual_observations_cannot_be_replaced_by_ax_only_state() {
+        assert!(!visual_observation_available(true, false));
+        assert!(visual_observation_available(true, true));
+        assert!(visual_observation_available(false, false));
+    }
+
+    #[test]
+    fn task_progress_context_contains_completed_current_and_remaining_goals() {
+        let progress = TaskProgress {
+            original_goal: "Open Excalidraw and make a diagram".into(),
+            completed_goals: vec!["Open Excalidraw".into()],
+            current_goal: "Create the diagram".into(),
+            remaining_goals: vec!["Verify the diagram".into()],
+        };
+        let history = build_task_progress_history(
+            Some("Earlier user context"),
+            Some(&progress),
+            "Create the diagram",
+        )
+        .expect("task progress should produce context");
+        assert!(history.contains("Earlier user context"));
+        assert!(history.contains("Original request: Open Excalidraw and make a diagram"));
+        assert!(history.contains("Completed milestones:\n- Open Excalidraw"));
+        assert!(history.contains("Current milestone: Create the diagram"));
+        assert!(history.contains("Remaining milestones:\n- Verify the diagram"));
     }
 }

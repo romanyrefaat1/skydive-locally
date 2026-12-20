@@ -1471,6 +1471,44 @@ fn default_split_strategy() -> CommandStepStrategy {
     CommandStepStrategy::Planner
 }
 
+/// Classifies an already-separated step using its complete meaning rather than
+/// only its first verb. Spatial/canvas intent takes priority over verbs such as
+/// "create", "edit", or "make".
+fn classify_step_strategy(instruction: &str) -> CommandStepStrategy {
+    let lower = instruction.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+
+    let contains_any = |terms: &[&str]| {
+        words
+            .iter()
+            .any(|word| terms.iter().any(|term| word == term))
+    };
+
+    let spatial_intent = contains_any(&[
+        "draw", "drawing", "drag", "resize", "reposition", "sketch",
+        "canvas", "whiteboard", "diagram", "flowchart", "excalidraw",
+        "shape", "shapes", "arrow", "arrows", "connector", "connectors",
+        "chart", "graph", "mindmap",
+    ]);
+    if spatial_intent {
+        return CommandStepStrategy::Visual;
+    }
+
+    let first = words.first().copied().unwrap_or("");
+    if matches!(
+        first,
+        "open" | "launch" | "visit" | "navigate" | "switch"
+            | "scroll" | "minimize" | "maximize"
+    ) {
+        CommandStepStrategy::Function
+    } else {
+        CommandStepStrategy::Planner
+    }
+}
+
 impl CommandSplitter {
     pub fn model_name(&self) -> &str {
         &self.model
@@ -1558,9 +1596,12 @@ impl CommandSplitter {
             .into_iter()
             .take(5)
             .map(|step| match step {
-                SplitStepInput::Text(instruction) => CommandStep {
-                    instruction,
-                    strategy: CommandStepStrategy::Planner,
+                SplitStepInput::Text(instruction) => {
+                    let strategy = classify_step_strategy(&instruction);
+                    CommandStep {
+                        instruction,
+                        strategy,
+                    }
                 },
                 SplitStepInput::Detailed {
                     instruction,
@@ -1675,17 +1716,9 @@ impl CommandSplitter {
         let steps = parts
             .into_iter()
             .map(|part| {
-                let first = part.split_whitespace().next().unwrap_or("").to_lowercase();
-                let strategy = if matches!(
-                    first.as_str(),
-                    "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize"
-                ) {
-                    CommandStepStrategy::Function
-                } else {
-                    CommandStepStrategy::Planner
-                };
+                let strategy = classify_step_strategy(&part);
                 CommandStep {
-                    instruction: part.to_string(),
+                    instruction: part,
                     strategy,
                 }
             })
@@ -1749,16 +1782,7 @@ impl CommandSplitter {
                 }
                 break;
             }
-            let strategy = if matches!(
-                first.as_str(),
-                "open" | "launch" | "visit" | "scroll" | "minimize" | "maximize"
-            ) {
-                CommandStepStrategy::Function
-            } else if matches!(first.as_str(), "draw" | "drag") {
-                CommandStepStrategy::Visual
-            } else {
-                CommandStepStrategy::Planner
-            };
+            let strategy = classify_step_strategy(s);
             steps.push(CommandStep {
                 instruction: s.to_string(),
                 strategy,
