@@ -1261,6 +1261,7 @@ pub async fn run_task_loop_with_ocr_and_router<
             && plan_out.plan.actions.is_empty()
             && executed_actions.len() > executed_actions_before_turn
         {
+            completion_validator.reset();
             let done_summary: Vec<String> = executed_actions
                 .iter()
                 .skip(executed_actions_before_turn)
@@ -1620,13 +1621,36 @@ pub async fn run_task_loop_with_ocr_and_router<
                     .filter(|s| !s.is_empty())
                     .unwrap_or(plan_out.plan.summary.as_str())
                     .to_string();
-                publish_agent_status(exec.bridge(), "reply", &reply_text).await;
-                return TaskOutcome {
-                    completed: true,
-                    summary: reply_text,
-                    steps_taken,
-                    replans,
-                };
+                match completion_validator.validate(
+                    active_instruction,
+                    CompletionTier::Text,
+                    exec.cache().current().is_some(),
+                ) {
+                    CompletionDecision::Verified => {
+                        publish_agent_status(exec.bridge(), "reply", &reply_text).await;
+                        return TaskOutcome {
+                            completed: true,
+                            summary: reply_text,
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    CompletionDecision::NeedsConfirmation => {
+                        last_error = Some(format!(
+                            "Effect: the text planner proposed a reply/completion for \"{active_instruction}\", but it is not yet accepted. Refresh the current UI and verify the requested result before replying again."
+                        ));
+                        batch_failed = true;
+                        break;
+                    }
+                    CompletionDecision::MissingObservation => {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: "The text planner proposed a reply, but no fresh UI snapshot was available to verify it.".into(),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                }
             }
             let mut action = action;
             let mut resolved_open_target = false;
@@ -1852,12 +1876,37 @@ pub async fn run_task_loop_with_ocr_and_router<
                 break;
             } else {
                 if resolved_open_target && plan_out.plan.done && idx + 1 == action_count {
-                    return TaskOutcome {
-                        completed: true,
-                        summary: plan_out.plan.summary,
-                        steps_taken,
-                        replans,
-                    };
+                    match completion_validator.validate(
+                        active_instruction,
+                        CompletionTier::Text,
+                        exec.cache().current().is_some(),
+                    ) {
+                        CompletionDecision::Verified => {
+                            let summary = plan_out.plan.summary;
+                            publish_agent_status(exec.bridge(), "reply", &summary).await;
+                            return TaskOutcome {
+                                completed: true,
+                                summary,
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                        CompletionDecision::NeedsConfirmation => {
+                            last_error = Some(format!(
+                                "Effect: opened the requested target for \"{active_instruction}\". Refresh the UI and confirm the goal is actually satisfied before finishing."
+                            ));
+                            batch_failed = true;
+                            break;
+                        }
+                        CompletionDecision::MissingObservation => {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: "The open action succeeded, but no fresh UI snapshot was available to verify completion.".into(),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                    }
                 }
                 let effect = res
                     .observed_value
