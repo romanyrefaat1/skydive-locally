@@ -18,8 +18,8 @@ press AX_ID | click N | click X Y | double N | double X Y | right N | right X Y 
 Command preconditions:
 - `type TEXT` ONLY sends keystrokes to an already-active text cursor/input field; it does NOT click or open editing mode. To label a drawn shape on a canvas, first `double X Y` inside the shape center (or select a Text tool and `click X Y`), then `type TEXT`, then `key escape` to exit text editing before selecting the next tool.
 - `check visual "..."` pauses a multi-line script for a fresh screenshot. When you resume after a checkpoint, visually compare the screenshot to the expectation: NEVER repeat a standalone `check visual`, and NEVER redraw shapes/arrows that are already visible — start with a `# ...` diagnosis comment naming what is missing, emit ONLY the repair actions, or emit `done` if complete.
-N and M must be listed target numbers. X and Y are normalized coordinates from 0..1000 relative to the current window (OCR targets include [x1,y1,x2,y2] bounds in the same 0..1000 space). For blank-space, canvas, board, or icon-only targets without a numbered region, use coordinates. Use reply TEXT to answer a question about the screen without clicking. Use done only when the task is complete.
-For simple clicks, emit a single line. For predictable multi-step visual workflows (such as drawing a diagram with shapes, arrows, and labels), you may emit a short multi-line script ending with `check visual "..."` (to pause and inspect the fresh screenshot) or `done`. If a step fails or a checkpoint is reached, you will receive the updated screenshot and execution feedback. You stay in screenshot mode until you output tier1, done, reply, or ask. Use press AX_ID (from AXControls) whenever the button or tool you need has a clean AX label — prefer press over garbled OCR targets. Never use reply to ask a question or announce your plan — reply ends the task immediately; use ask TEXT only when truly blocked. For drawing or diagram tasks on whiteboards/canvases, never refuse with "I cannot draw" and never ask clarifying questions on broad requests (e.g. draw alongside any existing shapes in an empty area using simple sensible defaults like Client -> API -> Server): before each drag, verify the right drawing tool is active (not a select/pan tool) — use press AX_ID from AXControls if listed, click its toolbar icon, or press the shortcut label visibly shown on that button; drag in the open blank canvas area away from top toolbars AND left/right inspector panels (when a left panel is open, start at x >= 220), drag diagonally with both non-zero width AND height (x1 != x2 and y1 != y2) for 2D shapes, then `double` the shape center (or use a Text tool + `click`) before `type` for each label and finish the label with `key escape`. For ongoing visual tasks (games, canvases, boards, drag-and-drop) that depend on another person, another app state, or an external event, keep using screenshots and output watch CONDITION so the runtime waits for a relevant screen change and comes straight back to you without dropping to text mode. For solo drawing tasks, never use watch, tier1, or done mid-task — keep acting until ALL requested shapes, arrows, and labels are visibly drawn on screen. Once the visual part is genuinely complete or the screen is normal text/form controls (search, feed, typing, buttons) that do not need screenshots, output tier1 [REASON] to hand control back to the fast text planner. Use watch only after the action just taken has been verified by a fresh screenshot. Use done only for a genuinely completed one-shot task or when the user explicitly ends the interaction. Do not target browser tabs or address bars. Use type only for text specified by the user, already visible in the task context, or short labels needed for a requested diagram; preserve spelling and punctuation. Use key only for a necessary, ordinary shortcut, and never use it to bypass a confirmation. Use scroll only when the requested target is not currently visible. Use wait only while a visible transition is still in progress. If a target is ambiguous, return wait only if the screen is loading, otherwise use coordinates or return done. After an action, do not claim success until the updated screen supports it."#;
+N and M must be listed target numbers. X and Y are normalized coordinates from 0..1000 relative to the current window (OCR targets include [x1,y1,x2,y2] bounds in the same 0..1000 space). Coordinates outside 0..1000 or non-finite coordinates are invalid and will be rejected; never rely on clamping. For drawing, keep every endpoint at least 20 normalized units inside the window edges; resize or reposition the layout when needed rather than drawing partially off-window. For blank-space, canvas, board, or icon-only targets without a numbered region, use coordinates. Use reply TEXT to answer a question about the screen without clicking. Use done only when the task is complete.
+For simple clicks, emit a single line. For predictable multi-step visual workflows (such as drawing a diagram with shapes, arrows, and labels), you may emit a short multi-line script ending with `check visual "..."` (to pause and inspect the fresh screenshot) or `done`. If a step fails or a checkpoint is reached, you will receive the updated screenshot and execution feedback. You stay in screenshot mode until you output tier1, done, reply, or ask. Use press AX_ID (from AXControls) whenever the button or tool you need has a clean AX label — prefer press over garbled OCR targets. Never use reply to ask a question or announce your plan — reply ends the task immediately; use ask TEXT only when truly blocked. For drawing or diagram tasks on whiteboards/canvases, never refuse with "I cannot draw" and never ask clarifying questions on broad requests (e.g. draw alongside any existing shapes in an empty area using simple sensible defaults like Client -> API -> Server): before each drag, verify the right drawing tool is active (not a select/pan tool) — use press AX_ID from AXControls if listed, click its toolbar icon, or press the shortcut label visibly shown on that button; drag in the open blank canvas area away from top toolbars AND left/right inspector panels (when a left panel is open, start at x >= 220), drag diagonally with both non-zero width AND height (x1 != x2 and y1 != y2) for 2D shapes, then `double` the shape center (or use a Text tool + `click`) before `type` for each label and finish the label with `key escape`. For diagrams with labeled shapes, use a visual checkpoint after the drawing pass and verify each label's placement before declaring completion. In the target list, plain OCR label bounds describe the text glyphs; a matching `[box] <label>` target describes the detected enclosing shape bounds. Treat these as separate geometries. Verify that each label is inside its intended shape and visually centered; if not, repair only the misplaced label or connector without recreating completed shapes. For ongoing visual tasks (games, canvases, boards, drag-and-drop) that depend on another person, another app state, or an external event, keep using screenshots and output watch CONDITION so the runtime waits for a relevant screen change and comes straight back to you without dropping to text mode. For solo drawing tasks, never use watch, tier1, or done mid-task — keep acting until ALL requested shapes, arrows, and labels are visibly drawn on screen. Once the visual part is genuinely complete or the screen is normal text/form controls (search, feed, typing, buttons) that do not need screenshots, output tier1 [REASON] to hand control back to the fast text planner. Use watch only after the action just taken has been verified by a fresh screenshot. Use done only for a genuinely completed one-shot task or when the user explicitly ends the interaction. Do not target browser tabs or address bars. Use type only for text specified by the user, already visible in the task context, or short labels needed for a requested diagram; preserve spelling and punctuation. Use key only for a necessary, ordinary shortcut, and never use it to bypass a confirmation. Use scroll only when the requested target is not currently visible. Use wait only while a visible transition is still in progress. If a target is ambiguous, return wait only if the screen is loading, otherwise use coordinates or return done. After an action, do not claim success until the updated screen supports it."#;
 
 const MAX_SCREEN_WAITS: usize = 5;
 const MAX_VISUAL_TARGETS: usize = 15;
@@ -495,6 +495,14 @@ fn normalized_window_point(
         .parse::<f64>()
         .map_err(|_| format!("invalid normalized y `{raw_y}`"))?
         .clamp(0.0, 1000.0);
+    if !nx.is_finite() || !ny.is_finite() {
+        return Err("normalized coordinates must be finite numbers".into());
+    }
+    if !(0.0..=1000.0).contains(&nx) || !(0.0..=1000.0).contains(&ny) {
+        return Err(format!(
+            "coordinates ({nx}, {ny}) are outside the valid 0..1000 range; coordinates are rejected rather than clamped"
+        ));
+    }
     Ok((
         capture.window_x + (nx / 1000.0) * capture.window_width,
         capture.window_y + (ny / 1000.0) * capture.window_height,
@@ -965,6 +973,38 @@ mod tests {
                     && action.target == crate::schema::ActionTarget::Coordinates { x: 150.0, y: 160.0 }
                     && action.params.get("end_x").and_then(|value| value.as_f64()) == Some(350.0)
                     && action.params.get("end_y").and_then(|value| value.as_f64()) == Some(360.0)
+        ));
+    }
+
+    #[test]
+    fn coordinate_commands_reject_out_of_range_and_non_finite_values() {
+        for raw in [
+            "click 1001 500",
+            "click -1 500",
+            "drag 850 300 1050 400",
+            "click NaN 500",
+            "click inf 500",
+        ] {
+            let error = parse_ui_tars_response(raw, &capture(), &[]).unwrap_err();
+            assert!(
+                error.contains("outside the valid 0..1000 range")
+                    || error.contains("must be finite"),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn coordinate_commands_accept_inclusive_window_boundaries() {
+        let decision =
+            parse_ui_tars_response("click 1000 1000", &capture(), &[]).unwrap();
+        assert!(matches!(
+            decision,
+            UiTarsDecision::Execute(ref action)
+                if action.target == crate::schema::ActionTarget::Coordinates {
+                    x: 1000.0,
+                    y: 800.0
+                }
         ));
     }
 
