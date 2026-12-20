@@ -186,7 +186,7 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
     rules.push(format!("script_command ::= {}", all_commands.join(" | ")));
 
     format!(
-        r#"root ::= script | one_shot
+        r##"root ::= script | one_shot
 script ::= script_line ("\n" script_line)*
 script_line ::= script_command | comment
 comment ::= "#" [^\n\r]*
@@ -197,7 +197,7 @@ unsigned_number ::= [0-9]+ ("." [0-9]+)?
 line_text ::= [^\n\r]+
 quoted_text ::= ["] [^"\n\r]* ["]
 {}
-"#,
+"##,
         rules.join("\n")
     )
 }
