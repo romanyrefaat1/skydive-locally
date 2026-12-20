@@ -1,0 +1,2 @@
+Task: Open Excalidraw and draw a simple diagram explaining APIs for a beginner. Show how a client communicates with a server through an API.
+Targets: 

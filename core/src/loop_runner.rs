@@ -69,9 +69,7 @@ impl CompletionValidator {
             {
                 CompletionDecision::Verified
             }
-            Some(previous)
-                if previous.goal == goal && previous.tier == tier =>
-            {
+            Some(previous) if previous.goal == goal && previous.tier == tier => {
                 self.pending = Some(previous);
                 CompletionDecision::NeedsConfirmation
             }
@@ -2327,7 +2325,10 @@ fn build_task_progress_history(
     active_goal: &str,
 ) -> Option<String> {
     let mut sections = Vec::new();
-    if let Some(history) = existing_history.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(history) = existing_history
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         sections.push(history.to_string());
     }
     if let Some(progress) = progress {
@@ -2509,7 +2510,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod completion_validator_tests {
     use super::{
@@ -2521,11 +2521,21 @@ mod completion_validator_tests {
     fn one_done_signal_is_only_a_proposal_until_a_later_turn() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("draw a complete API diagram", CompletionTier::Visual, 1, true),
+            validator.validate(
+                "draw a complete API diagram",
+                CompletionTier::Visual,
+                1,
+                true
+            ),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("draw a complete API diagram", CompletionTier::Visual, 2, true),
+            validator.validate(
+                "draw a complete API diagram",
+                CompletionTier::Visual,
+                2,
+                true
+            ),
             CompletionDecision::Verified
         );
     }

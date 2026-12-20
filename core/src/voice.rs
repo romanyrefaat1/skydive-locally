@@ -1187,19 +1187,20 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                     } else {
                         let _ = exec.refresh_state(true).await;
                         if let Some(snap) = exec.cache().current().cloned() {
-                            let matched_route = if step.strategy == CommandStepStrategy::Visual || !use_fastpath {
-                                None
-                            } else if let Some(ax_route) =
-                                try_ax_dom_click_route(step_instruction, &snap)
-                            {
-                                Some(("AX/DOM Click", ax_route))
-                            } else if let Some(r) = router {
-                                r.match_ax_element_for_step(step_instruction, &snap.elements)
-                                    .await
-                                    .map(|emb_route| ("Embedding 0.6B AX/DOM", emb_route))
-                            } else {
-                                None
-                            };
+                            let matched_route =
+                                if step.strategy == CommandStepStrategy::Visual || !use_fastpath {
+                                    None
+                                } else if let Some(ax_route) =
+                                    try_ax_dom_click_route(step_instruction, &snap)
+                                {
+                                    Some(("AX/DOM Click", ax_route))
+                                } else if let Some(r) = router {
+                                    r.match_ax_element_for_step(step_instruction, &snap.elements)
+                                        .await
+                                        .map(|emb_route| ("Embedding 0.6B AX/DOM", emb_route))
+                                } else {
+                                    None
+                                };
                             if let Some((tag, ax_route)) = matched_route {
                                 println!(
                                     "[Splitter Step {}/{}] {} (conf={:.2}) -> {:?}",
@@ -1751,238 +1752,241 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\n[Phase 3] Stopping voice mode...");
-                let _ = exec.bridge().stop_voice().await;
-                break;
-            }
-            maybe_ev = event_rx.recv() => {
-                let Some(ev) = maybe_ev else { break; };
-                match ev {
-                    NativeEvent::VoiceStatus { state, detail } => {
-                        if let Some(d) = detail {
-                            println!("[VoiceStatus] {state}: {d}");
-                        } else {
-                            println!("[VoiceStatus] {state}");
-                        }
-                    }
-
-                    NativeEvent::VoicePartial { text, duration_ms } => {
-                        println!("[Partial {}ms] {}", duration_ms, text);
-                        if PENDING_CLARIFICATION.lock().unwrap().is_some() {
-                            continue;
-                        }
-                        let partial_norm = SpeculativePlanner::normalize(&text);
-                        let stabilized = !partial_norm.is_empty() && partial_norm == prev_partial_norm;
-                        prev_partial_norm = partial_norm.clone();
-                        let early_fastpath_enabled = std::env::var("ENABLE_FASTPATH")
-                            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-                            .unwrap_or(false);
-                        if early_fastpath_enabled
-                            && early_executed.is_none()
-                            && duration_ms >= 900
-                        {
-                            let mut route = try_deterministic_route(&text, exec.bridge()).await;
-                            if route.is_none() {
-                                let base_url = std::env::var("OMLX_URL")
-                                    .unwrap_or_else(|_| "http://127.0.0.1:8000".into());
-                                if let Some(fast) = CommandSplitter::discover_omlx(&base_url).await {
-                                    if let Some(extracted) = fast.extract_fast_action(&text).await {
-                                        println!("[Voice][EarlyFastModel] '{}' -> '{}'", text, extracted);
-                                        route = try_deterministic_route(&extracted, exec.bridge()).await;
-                                    }
-                                }
-                            }
-                            if let Some(route) = route {
-                                if matches!(
-                                    route.action.action,
-                                    ActionType::OpenApp | ActionType::OpenUrl | ActionType::Scroll
-                                ) {
-                                    println!(
-                                        "[Voice][Early] Executing {:?} during speech: {:?}",
-                                        route.intent, route.action.action
-                                    );
-                                    exec.interrupts().reset_all();
-                                    let res = exec.execute(route.action).await;
-                                    if res.success {
-                                        early_executed = Some(partial_norm);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        if speculative_llm_enabled
-                            && early_executed.is_none()
-                            && duration_ms >= 1_300
-                        {
-                            if let Some((draft_norm, nav_action)) = speculative.take_ready_safe_nav_action().await {
-                                println!(
-                                    "[Voice][EarlyLLM] Executing safe navigation during speech: {:?}",
-                                    nav_action.action
-                                );
-                                exec.interrupts().reset_all();
-                                let res = exec.execute(nav_action).await;
-                                if res.success {
-                                    early_executed = Some(draft_norm);
-                                }
-                            }
-                        }
-                        if voice_history.is_empty() {
-                            speculative
-                                .on_partial(
-                                    &text,
-                                    duration_ms,
-                                    exec,
-                                    Arc::clone(&planner),
-                                    speculative_llm_enabled,
-                                )
-                                .await;
-                        }
-                    }
-                    NativeEvent::VoiceFinal { text, duration_ms } => {
-                        println!("[Final {}ms] {}", duration_ms, text);
-                        prev_partial_norm.clear();
-                        if let Some(pending) = PENDING_CLARIFICATION.lock().unwrap().take() {
-                            if text.trim().is_empty() {
-                                *PENDING_CLARIFICATION.lock().unwrap() = Some(pending);
-                                continue;
-                            }
-                            early_executed = None;
-                            let _ = speculative.take_matching_or_cancel(&text).await;
-                            if is_voice_stop_phrase(&text) {
-                                println!("[Voice] Clarification cancelled.");
-                                continue;
-                            }
-                            let clarification_history_entry = format!(
-                                "Request: {} | Agent asked: {} | User answered: {}",
-                                pending.paused_step, pending.paused_question, text
-                            );
-                            let mut clarification_cfg = loop_cfg.clone();
-                            clarification_cfg.session_history = voice_history_prompt(&voice_history);
-                            resume_clarified_voice_task(
-                                pending,
-                                &text,
-                                exec,
-                                planner.as_ref(),
-                                router,
-                                clarification_cfg,
-                            )
-                            .await;
-                            push_voice_history(&mut voice_history, &clarification_history_entry);
-                            continue;
-                        }
-                        if is_filler_utterance(&text) {
-                            println!("[Voice] Ignoring short/filler transcript: {:?}", text);
-                            early_executed = None;
-                            let _ = speculative.take_matching_or_cancel(&text).await;
-                            continue;
-                        }
-                        let mut text = text;
-                        if let Some(early_norm) = early_executed.take() {
-                            let final_norm = SpeculativePlanner::normalize(&text);
-                            if final_norm == early_norm {
-                                println!("[Voice][Early] Final transcript already executed during speech.");
-                                push_voice_history(&mut voice_history, &text);
-                                let _ = speculative.take_matching_or_cancel(&text).await;
-                                continue;
-                            } else if let Some(rest) = final_norm.strip_prefix(&early_norm) {
-                                let tail = rest
-                                    .trim()
-                                    .trim_start_matches("and ")
-                                    .trim_start_matches("then ")
-                                    .trim();
-                                if !tail.is_empty() {
-                                    println!("[Voice][Early] Continuing with remaining tail: {:?}", tail);
-                                    text = tail.to_string();
-                                }
-                            }
-                        }
-                        let mut dispatch_timing = TimingSpan::start(
-                            None,
-                            "voice.final_event_dispatch_prepare",
-                            serde_json::json!({"transcript_chars": text.len()}),
-                        );
-                        let hit = speculative.take_matching_or_cancel(&text).await;
-                        let prewarmed_ocr = if let Some(snap) = exec.cache().current() {
-                            speculative.take_cached_ocr(&snap.bundle_id, snap.window_title.as_deref()).await
-                        } else {
-                            None
-                        };
-                        dispatch_timing.finish("ready");
-                        let mut next_cmd: Option<(String, Option<PlanOutput>, Option<VisionCapture>)> = Some((text, hit, prewarmed_ocr));
-                        let interrupts = exec.interrupts().clone();
-                        while let Some((cmd, cmd_hit, cmd_ocr)) = next_cmd.take() {
-                            let mut task_cfg = loop_cfg.clone();
-                            task_cfg.session_history = voice_history_prompt(&voice_history);
-                            let fut = execute_instruction(
-                                &cmd,
-                                exec,
-                                planner.as_ref(),
-                                router,
-                                task_cfg,
-                                cmd_hit,
-                                cmd_ocr,
-                            );
-                            tokio::pin!(fut);
-                            let mut partial_stop_sent = false;
-                            loop {
-                                tokio::select! {
-                                    _ = &mut fut => break,
-                                    _ = tokio::signal::ctrl_c() => {
-                                        interrupts.trigger_emergency_stop();
-                                        println!("\n[Phase 3] Interrupted while thinking.");
-                                        return;
-                                    }
-                                    maybe_ev = event_rx.recv() => {
-                                        let Some(ev) = maybe_ev else { return; };
-                                        match ev {
-                                            NativeEvent::VoicePartial { text: barge_text, .. } => {
-                                                if !partial_stop_sent && is_voice_stop_phrase(&barge_text) {
-                                                    partial_stop_sent = true;
-                                                    println!("[Voice] Interrupted mid-speech by voice ({barge_text:?}).");
-                                                    interrupts.trigger_cancel_think();
-                                                }
-                                            }
-                                            NativeEvent::VoiceFinal { text: barge_text, duration_ms } => {
-                                                if is_voice_stop_phrase(&barge_text) {
-                                                    if !partial_stop_sent {
-                                                        println!("[Voice] Interrupted by voice ({barge_text:?}).");
-                                                    }
-                                                    interrupts.trigger_cancel_think();
-                                                } else if is_valid_barge_in_command(&barge_text, duration_ms) {
-                                                    let cleaned = crate::router::normalize_asr_command(&barge_text);
-                                                    println!("[Voice] Barge-in command: {cleaned:?}");
-                                                    push_voice_history(&mut voice_history, &cmd);
-                                                    interrupts.trigger_cancel_think();
-                                                    next_cmd = Some((cleaned, None, None));
-                                                } else {
-                                                    println!("[Voice] Ignoring non-command speech during execution: {barge_text:?}");
-                                                }
-                                            }
-                                            NativeEvent::EmergencyStopPressed { .. } => {
-                                                println!("[Phase 3] Emergency stop pressed; exiting.");
-                                                interrupts.trigger_emergency_stop();
-                                                return;
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            if next_cmd.is_none() {
-                                push_voice_history(&mut voice_history, &cmd);
-                            }
-                        }
-                    }
-                    NativeEvent::EmergencyStopPressed { .. } => {
-                        println!("[Phase 3] Emergency stop pressed; exiting voice loop.");
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("\n[Phase 3] Stopping voice mode...");
                         let _ = exec.bridge().stop_voice().await;
                         break;
                     }
-                    _ => {}
+                    maybe_ev = event_rx.recv() => {
+                        let Some(ev) = maybe_ev else { break; };
+                        match ev {
+                            NativeEvent::VoiceStatus { state, detail } => {
+                                if let Some(d) = detail {
+                                    println!("[VoiceStatus] {state}: {d}");
+                                } else {
+                                    println!("[VoiceStatus] {state}");
+                                }
+                            }
+
+                            NativeEvent::VoicePartial { text, duration_ms } => {
+                                println!("[Partial {}ms] {}", duration_ms, text);
+                                if PENDING_CLARIFICATION.lock().unwrap().is_some() {
+                                    continue;
+                                }
+                                let partial_norm = SpeculativePlanner::normalize(&text);
+                                let stabilized = !partial_norm.is_empty() && partial_norm == prev_partial_norm;
+                                prev_partial_norm = partial_norm.clone();
+                                let early_fastpath_enabled = std::env::var("ENABLE_FASTPATH")
+                                    .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+                                    .unwrap_or(false);
+                                if early_fastpath_enabled
+                                    && early_executed.is_none()
+                                    && duration_ms >= 900
+                                {
+                                    let mut route = try_deterministic_route(&text, exec.bridge()).await;
+                                    if route.is_none() {
+                                        let base_url = std::env::var("OMLX_URL")
+                                            .unwrap_or_else(|_| "http://127.0.0.1:8000".into());
+                                        if let Some(fast) = CommandSplitter::discover_omlx(&base_url).await {
+                                            if let Some(extracted) = fast.extract_fast_action(&text).await {
+                                                println!("[Voice][EarlyFastModel] '{}' -> '{}'", text, extracted);
+                                                route = try_deterministic_route(&extracted, exec.bridge()).await;
+                                            }
+                                        }
+                                    }
+                                    if let Some(route) = route {
+                                        if matches!(
+                                            route.action.action,
+                                            ActionType::OpenApp | ActionType::OpenUrl | ActionType::Scroll
+                                        ) {
+                                            println!(
+                                                "[Voice][Early] Executing {:?} during speech: {:?}",
+                                                route.intent, route.action.action
+                                            );
+                                            exec.interrupts().reset_all();
+                                            let res = exec.execute(route.action).await;
+                                            if res.success {
+                                                early_executed = Some(partial_norm);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if speculative_llm_enabled
+                                    && early_executed.is_none()
+                                    && duration_ms >= 1_300
+                                {
+                                    if let Some((draft_norm, nav_action)) = speculative.take_ready_safe_nav_action().await {
+                                        println!(
+                                            "[Voice][EarlyLLM] Executing safe navigation during speech: {:?}",
+                                            nav_action.action
+                                        );
+                                        exec.interrupts().reset_all();
+                                        let res = exec.execute(nav_action).await;
+                                        if res.success {
+                                            early_executed = Some(draft_norm);
+                                        }
+                                    }
+                                }
+                                if voice_history.is_empty() {
+                                    speculative
+                                        .on_partial(
+                                            &text,
+                                            duration_ms,
+                                            exec,
+                                            Arc::clone(&planner),
+                                            speculative_llm_enabled,
+                                        )
+                                        .await;
+                                }
+                            }
+                            NativeEvent::VoiceFinal { text, duration_ms } => {
+                                println!("[Final {}ms] {}", duration_ms, text);
+                                prev_partial_norm.clear();
+                                let pending_clarification = {
+            PENDING_CLARIFICATION.lock().unwrap().take()
+        };
+        if let Some(pending) = pending_clarification {
+                                    if text.trim().is_empty() {
+                                        *PENDING_CLARIFICATION.lock().unwrap() = Some(pending);
+                                        continue;
+                                    }
+                                    early_executed = None;
+                                    let _ = speculative.take_matching_or_cancel(&text).await;
+                                    if is_voice_stop_phrase(&text) {
+                                        println!("[Voice] Clarification cancelled.");
+                                        continue;
+                                    }
+                                    let clarification_history_entry = format!(
+                                        "Request: {} | Agent asked: {} | User answered: {}",
+                                        pending.paused_step, pending.paused_question, text
+                                    );
+                                    let mut clarification_cfg = loop_cfg.clone();
+                                    clarification_cfg.session_history = voice_history_prompt(&voice_history);
+                                    resume_clarified_voice_task(
+                                        pending,
+                                        &text,
+                                        exec,
+                                        planner.as_ref(),
+                                        router,
+                                        clarification_cfg,
+                                    )
+                                    .await;
+                                    push_voice_history(&mut voice_history, &clarification_history_entry);
+                                    continue;
+                                }
+                                if is_filler_utterance(&text) {
+                                    println!("[Voice] Ignoring short/filler transcript: {:?}", text);
+                                    early_executed = None;
+                                    let _ = speculative.take_matching_or_cancel(&text).await;
+                                    continue;
+                                }
+                                let mut text = text;
+                                if let Some(early_norm) = early_executed.take() {
+                                    let final_norm = SpeculativePlanner::normalize(&text);
+                                    if final_norm == early_norm {
+                                        println!("[Voice][Early] Final transcript already executed during speech.");
+                                        push_voice_history(&mut voice_history, &text);
+                                        let _ = speculative.take_matching_or_cancel(&text).await;
+                                        continue;
+                                    } else if let Some(rest) = final_norm.strip_prefix(&early_norm) {
+                                        let tail = rest
+                                            .trim()
+                                            .trim_start_matches("and ")
+                                            .trim_start_matches("then ")
+                                            .trim();
+                                        if !tail.is_empty() {
+                                            println!("[Voice][Early] Continuing with remaining tail: {:?}", tail);
+                                            text = tail.to_string();
+                                        }
+                                    }
+                                }
+                                let mut dispatch_timing = TimingSpan::start(
+                                    None,
+                                    "voice.final_event_dispatch_prepare",
+                                    serde_json::json!({"transcript_chars": text.len()}),
+                                );
+                                let hit = speculative.take_matching_or_cancel(&text).await;
+                                let prewarmed_ocr = if let Some(snap) = exec.cache().current() {
+                                    speculative.take_cached_ocr(&snap.bundle_id, snap.window_title.as_deref()).await
+                                } else {
+                                    None
+                                };
+                                dispatch_timing.finish("ready");
+                                let mut next_cmd: Option<(String, Option<PlanOutput>, Option<VisionCapture>)> = Some((text, hit, prewarmed_ocr));
+                                let interrupts = exec.interrupts().clone();
+                                while let Some((cmd, cmd_hit, cmd_ocr)) = next_cmd.take() {
+                                    let mut task_cfg = loop_cfg.clone();
+                                    task_cfg.session_history = voice_history_prompt(&voice_history);
+                                    let fut = execute_instruction(
+                                        &cmd,
+                                        exec,
+                                        planner.as_ref(),
+                                        router,
+                                        task_cfg,
+                                        cmd_hit,
+                                        cmd_ocr,
+                                    );
+                                    tokio::pin!(fut);
+                                    let mut partial_stop_sent = false;
+                                    loop {
+                                        tokio::select! {
+                                            _ = &mut fut => break,
+                                            _ = tokio::signal::ctrl_c() => {
+                                                interrupts.trigger_emergency_stop();
+                                                println!("\n[Phase 3] Interrupted while thinking.");
+                                                return;
+                                            }
+                                            maybe_ev = event_rx.recv() => {
+                                                let Some(ev) = maybe_ev else { return; };
+                                                match ev {
+                                                    NativeEvent::VoicePartial { text: barge_text, .. } => {
+                                                        if !partial_stop_sent && is_voice_stop_phrase(&barge_text) {
+                                                            partial_stop_sent = true;
+                                                            println!("[Voice] Interrupted mid-speech by voice ({barge_text:?}).");
+                                                            interrupts.trigger_cancel_think();
+                                                        }
+                                                    }
+                                                    NativeEvent::VoiceFinal { text: barge_text, duration_ms } => {
+                                                        if is_voice_stop_phrase(&barge_text) {
+                                                            if !partial_stop_sent {
+                                                                println!("[Voice] Interrupted by voice ({barge_text:?}).");
+                                                            }
+                                                            interrupts.trigger_cancel_think();
+                                                        } else if is_valid_barge_in_command(&barge_text, duration_ms) {
+                                                            let cleaned = crate::router::normalize_asr_command(&barge_text);
+                                                            println!("[Voice] Barge-in command: {cleaned:?}");
+                                                            push_voice_history(&mut voice_history, &cmd);
+                                                            interrupts.trigger_cancel_think();
+                                                            next_cmd = Some((cleaned, None, None));
+                                                        } else {
+                                                            println!("[Voice] Ignoring non-command speech during execution: {barge_text:?}");
+                                                        }
+                                                    }
+                                                    NativeEvent::EmergencyStopPressed { .. } => {
+                                                        println!("[Phase 3] Emergency stop pressed; exiting.");
+                                                        interrupts.trigger_emergency_stop();
+                                                        return;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if next_cmd.is_none() {
+                                        push_voice_history(&mut voice_history, &cmd);
+                                    }
+                                }
+                            }
+                            NativeEvent::EmergencyStopPressed { .. } => {
+                                println!("[Phase 3] Emergency stop pressed; exiting voice loop.");
+                                let _ = exec.bridge().stop_voice().await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-            }
-        }
     }
 }
 

@@ -1,9 +1,0 @@
---- a/core/src/voice.rs
-+++ b/core/src/voice.rs
-@@ -1034,6 +1034,7 @@
-                         .collect::<Vec<_>>()
-                 );
-+                exec.interrupts().reset_all();
-                 let mut prewarm_usable = true;
-                 for (idx, step) in steps.iter().enumerate() {
-                     if let Err(reason) = exec.interrupts().check() {

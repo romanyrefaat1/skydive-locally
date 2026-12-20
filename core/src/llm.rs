@@ -1127,7 +1127,9 @@ impl VlmClient {
             "stream": false
         });
         let grammar_enabled = self.uses_omlx_grammar()
-            && std::env::var("VLM_GRAMMAR").map(|v| v != "0").unwrap_or(true);
+            && std::env::var("VLM_GRAMMAR")
+                .map(|v| v != "0")
+                .unwrap_or(true);
         if self.uses_omlx_grammar() {
             if grammar_enabled {
                 body["structured_outputs"] = serde_json::json!({
@@ -1173,19 +1175,15 @@ impl VlmClient {
         let choice = val
             .get("choices")
             .and_then(|choices| choices.get(0))
-            .ok_or_else(|| {
-                LlmError::InvalidJson("Missing choices[0] in VLM response".into())
-            })?;
+            .ok_or_else(|| LlmError::InvalidJson("Missing choices[0] in VLM response".into()))?;
         let finish_reason = choice
             .get("finish_reason")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown");
         println!("[VLM][grammar] finish_reason={finish_reason}");
-        let message = choice
-            .get("message")
-            .ok_or_else(|| {
-                LlmError::InvalidJson("Missing choices[0].message in VLM response".into())
-            })?;
+        let message = choice.get("message").ok_or_else(|| {
+            LlmError::InvalidJson("Missing choices[0].message in VLM response".into())
+        })?;
         let raw_text = message
             .get("content")
             .and_then(serde_json::Value::as_str)
@@ -1484,10 +1482,23 @@ fn classify_step_strategy(instruction: &str) -> CommandStepStrategy {
     };
 
     let spatial_intent = contains_any(&[
-        "draw", "drawing", "drag", "resize", "reposition", "sketch",
-        "canvas", "whiteboard", "diagram", "flowchart",
-        "shape", "shapes", "connector", "connectors",
-        "chart", "graph", "mindmap",
+        "draw",
+        "drawing",
+        "drag",
+        "resize",
+        "reposition",
+        "sketch",
+        "canvas",
+        "whiteboard",
+        "diagram",
+        "flowchart",
+        "shape",
+        "shapes",
+        "connector",
+        "connectors",
+        "chart",
+        "graph",
+        "mindmap",
     ]);
     if spatial_intent {
         return CommandStepStrategy::Visual;
@@ -1496,8 +1507,7 @@ fn classify_step_strategy(instruction: &str) -> CommandStepStrategy {
     let first = words.first().copied().unwrap_or("");
     if matches!(
         first,
-        "open" | "launch" | "visit" | "navigate" | "switch"
-            | "scroll" | "minimize" | "maximize"
+        "open" | "launch" | "visit" | "navigate" | "switch" | "scroll" | "minimize" | "maximize"
     ) {
         CommandStepStrategy::Function
     } else {
@@ -1598,7 +1608,7 @@ impl CommandSplitter {
                         instruction,
                         strategy,
                     }
-                },
+                }
                 SplitStepInput::Detailed {
                     instruction,
                     strategy,
@@ -1608,7 +1618,7 @@ impl CommandSplitter {
                         instruction,
                         strategy,
                     }
-                },
+                }
             })
             .map(|step| CommandStep {
                 instruction: step.instruction.trim().to_string(),

@@ -595,7 +595,6 @@ fn ui_tars_can_watch_and_click_unlabelled_coordinates() {
     }
 }
 
-
 #[test]
 fn deterministic_splitter_classifies_spatial_steps_by_the_whole_instruction() {
     use agent_core::llm::{CommandSplitter, CommandStepStrategy};
@@ -608,10 +607,8 @@ fn deterministic_splitter_classifies_spatial_steps_by_the_whole_instruction() {
     assert_eq!(plan[0].strategy, CommandStepStrategy::Function);
     assert_eq!(plan[1].strategy, CommandStepStrategy::Visual);
 
-    let mixed = CommandSplitter::deterministic_split_clauses(
-        "open Safari and click Compose",
-    )
-    .expect("explicit conjunctions should split");
+    let mixed = CommandSplitter::deterministic_split_clauses("open Safari and click Compose")
+        .expect("explicit conjunctions should split");
     assert_eq!(mixed[0].strategy, CommandStepStrategy::Function);
     assert_eq!(mixed[1].strategy, CommandStepStrategy::Planner);
 
