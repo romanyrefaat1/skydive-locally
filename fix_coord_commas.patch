@@ -1,0 +1,37 @@
+--- a/core/src/ui_tars.rs
++++ b/core/src/ui_tars.rs
+@@ -322,11 +322,24 @@
+         return Ok(UiTarsDecision::Wait(Duration::from_secs_f64(seconds)));
+     }
+ 
++    let coord_tokens: Vec<String> = if matches!(name.as_str(), "click" | "double" | "right" | "drag" | "circle") {
++        rest.iter()
++            .flat_map(|tok| tok.split(','))
++            .map(str::trim)
++            .filter(|tok| !tok.is_empty())
++            .map(str::to_string)
++            .collect()
++    } else {
++        rest.iter().map(|s| (*s).to_string()).collect()
++    };
++    let rest_refs: Vec<&str> = coord_tokens.iter().map(String::as_str).collect();
++    let rest = rest_refs.as_slice();
++
+     let mut params = BTreeMap::new();
+     let mut target = ActionTarget::None;
+     let action = match name.as_str() {
+         "press" => {
+-            let [id] = rest.as_slice() else {
++            let [id] = rest else {
+                 return Err("press expects a single AX/DOM element id".into());
+             };
+             target = ActionTarget::ElementId {
+@@ -335,7 +348,7 @@
+             ActionType::PressElement
+         }
+         "click" | "double" | "right" => {
+-            let (x, y) = match rest.as_slice() {
++            let (x, y) = match rest {
+                 [index] => target_center(index, capture, targets)?,
+                 [raw_x, raw_y] => normalized_window_point(raw_x, raw_y, capture)?,
+                 _ => {

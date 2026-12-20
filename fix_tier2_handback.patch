@@ -1,0 +1,40 @@
+diff --git a/core/src/loop_runner.rs b/core/src/loop_runner.rs
+--- a/core/src/loop_runner.rs
++++ b/core/src/loop_runner.rs
+@@ -100,6 +100,7 @@ pub async fn run_task_loop<B, C, V, E>(
+     let mut last_error: Option<String> = None;
+     let mut pending_resume_goal: Option<String> = None;
+     let mut pending_watch_condition: Option<String> = None;
++    let mut suppress_visual_next_turn = false;
+     let mut executed_actions_before_turn: Vec<String> = Vec::new();
+     let mut last_browser_url: Option<String> = None;
+ 
+@@ -308,11 +309,13 @@ pub async fn run_task_loop<B, C, V, E>(
+             .current()
+             .map(|snap| needs_visual_vlm(active_instruction, snap, ocr_capture.as_ref()))
+             .unwrap_or(false);
+-        let visual_needed_before_capture = should_capture_visually(
+-            cfg.force_visual,
+-            defer_visual_until_navigation,
+-            last_error.as_deref(),
+-            target_needs_visual,
+-        );
++        let visual_needed_before_capture = if suppress_visual_next_turn {
++            suppress_visual_next_turn = false;
++            false
++        } else {
++            should_capture_visually(
++                cfg.force_visual,
++                defer_visual_until_navigation,
++                last_error.as_deref(),
++                target_needs_visual,
++            )
++        };
+         let wants_vlm_image = vlm_client.is_some() && visual_needed_before_capture;
+@@ -837,6 +840,7 @@ pub async fn run_task_loop<B, C, V, E>(
+                 println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
+                 cfg.force_visual = false;
++                suppress_visual_next_turn = true;
+                 pending_resume_goal = None;
+                 last_error = Some(if reason.is_empty() {
+                     "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls.".into()

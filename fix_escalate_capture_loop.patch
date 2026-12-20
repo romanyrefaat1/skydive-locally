@@ -1,0 +1,14 @@
+diff --git a/core/src/loop_runner.rs b/core/src/loop_runner.rs
+--- a/core/src/loop_runner.rs
++++ b/core/src/loop_runner.rs
+@@ -348,6 +348,10 @@ pub async fn run_task_loop<B, C, V, E>(
+                     eprintln!(
+                         "[Vision] OCR capture failed; falling back to AX-only planning: {error}"
+                     );
++                    cfg.force_visual = false;
++                    last_error = Some(format!(
++                        "Screen capture failed ({error}). Do not call escalate again on this window; use `open <app or website>` to focus the target app/page first, or ask the user."
++                    ));
+                     None
+                 }
+             };

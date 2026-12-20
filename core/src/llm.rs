@@ -1620,7 +1620,15 @@ impl CommandSplitter {
             if s.is_empty() || s.eq_ignore_ascii_case("SINGLE") {
                 continue;
             }
-            let first = s.split_whitespace().next().unwrap_or("").to_lowercase();
+            let lower = s.to_lowercase();
+            if lower.contains("you are a helpful assistant")
+                || lower.contains("only respond with")
+                || lower == "open macos"
+                || lower == "open os"
+            {
+                return None;
+            }
+            let first = lower.split_whitespace().next().unwrap_or("").to_string();
             if first == "delegate" {
                 let goal = s["delegate".len()..].trim();
                 if !goal.is_empty() {
@@ -1667,6 +1675,25 @@ impl CommandSplitter {
     }
 
     pub async fn split_plan(&self, instruction: &str) -> Option<Vec<CommandStep>> {
+        let current = instruction
+            .rsplit("<CURRENT_REQUEST>")
+            .next()
+            .unwrap_or(instruction)
+            .split("</CURRENT_REQUEST>")
+            .next()
+            .unwrap_or(instruction)
+            .trim();
+        let current_lower = current.to_lowercase();
+        if current_lower.ends_with('?')
+            || current_lower.starts_with("what ")
+            || current_lower.starts_with("why ")
+            || current_lower.starts_with("how ")
+            || current_lower.starts_with("if you ")
+            || current_lower.starts_with("don't tell ")
+            || current_lower.starts_with("dont tell ")
+        {
+            return None;
+        }
         if let Some(steps) = Self::deterministic_split_clauses(instruction) {
             println!(
                 "[Splitter] Deterministic clause split into {} steps",

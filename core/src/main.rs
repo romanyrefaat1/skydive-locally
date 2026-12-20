@@ -499,12 +499,12 @@ async fn run_text_session<B, C, E>(
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
-                "<SESSION_HISTORY>\nThese are earlier user messages from this same live session. Use them only to understand references and preserve ongoing tasks; do not repeat actions already completed.\n{history_text}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{instruction}\n</CURRENT_REQUEST>"
+                "<SESSION_HISTORY>\nThese are earlier user messages and brief `Saw:` notes from this same live session. Use them to understand references and avoid repeating useless or empty clicks.\n{history_text}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{instruction}\n</CURRENT_REQUEST>"
             )
         };
 
         println!("\n[TextSession] Task: {instruction}");
-        execute_text_instruction(
+        let observed = execute_text_instruction(
             &contextual_instruction,
             exec,
             planner,
@@ -517,7 +517,25 @@ async fn run_text_session<B, C, E>(
             publish_agent_status(exec.bridge(), "ready", "Ready for another task").await;
         }
 
-        history.push_back(instruction);
+        let history_entry = match observed.as_deref() {
+            Some(summary) => {
+                let compact = summary
+                    .replace("**", "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let short: String = compact.chars().take(160).collect();
+                if short.is_empty() {
+                    instruction
+                } else if compact.chars().count() > 160 {
+                    format!("{instruction} | Saw: {short}...")
+                } else {
+                    format!("{instruction} | Saw: {short}")
+                }
+            }
+            None => instruction,
+        };
+        history.push_back(history_entry);
         while history.len() > MAX_HISTORY_TURNS {
             history.pop_front();
         }

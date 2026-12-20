@@ -504,7 +504,8 @@ pub async fn execute_text_instruction<B: NativeBridge, C: LlmClient, E: Embedder
     planner: &Planner<C>,
     router: Option<&SemanticRouter<E>>,
     loop_cfg: LoopConfig,
-) {
+) -> Option<String> {
+    let mut observed: Option<String> = None;
     execute_instruction_inner(
         instruction,
         exec,
@@ -514,8 +515,10 @@ pub async fn execute_text_instruction<B: NativeBridge, C: LlmClient, E: Embedder
         None,
         None,
         false,
+        Some(&mut observed),
     )
     .await;
+    observed
 }
 
 pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
@@ -536,6 +539,7 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         speculative_hit,
         prewarmed_ocr,
         true,
+        None,
     )
     .await;
 }
@@ -582,6 +586,7 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     mut speculative_hit: Option<PlanOutput>,
     mut prewarmed_ocr: Option<VisionCapture>,
     is_voice: bool,
+    mut last_observation: Option<&mut Option<String>>,
 ) {
     publish_agent_status(
         exec.bridge(),
@@ -1149,7 +1154,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                     } else {
                         let _ = exec.refresh_state(true).await;
                         if let Some(snap) = exec.cache().current().cloned() {
-                            let matched_route = if let Some(ax_route) =
+                            let matched_route = if !use_fastpath {
+                                None
+                            } else if let Some(ax_route) =
                                 try_ax_dom_click_route(step_instruction, &snap)
                             {
                                 Some(("AX/DOM Click", ax_route))
@@ -1258,6 +1265,18 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                         exec.interrupts().reset_all();
                                         continue;
                                     }
+                                }
+                                let summary_trim = outcome.summary.trim();
+                                let is_already_done = summary_trim.eq_ignore_ascii_case("done")
+                                    || summary_trim.ends_with(": Done")
+                                    || summary_trim.ends_with(": done");
+                                if is_already_done && idx + 1 < steps.len() {
+                                    eprintln!(
+                                        "[Splitter] Step {}/{} already satisfied (Done), continuing to next step.",
+                                        idx + 1,
+                                        steps.len()
+                                    );
+                                    break;
                                 }
                                 eprintln!(
                                     "[Splitter] Step {}/{} did not complete: {}",
@@ -1376,6 +1395,12 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
             "[Voice] Outcome: completed={} steps={} replans={} summary={}",
             outcome.completed, outcome.steps_taken, outcome.replans, outcome.summary
         );
+        if let Some(slot) = last_observation.as_deref_mut() {
+            let trimmed = outcome.summary.trim();
+            if !trimmed.is_empty() {
+                *slot = Some(trimmed.to_string());
+            }
+        }
         break;
     }
 }

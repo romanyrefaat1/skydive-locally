@@ -348,6 +348,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                     eprintln!(
                         "[Vision] OCR capture failed; falling back to AX-only planning: {error}"
                     );
+                    cfg.force_visual = false;
+                    last_error = Some(format!(
+                        "Screen capture failed ({error}). Do not call escalate again on this window; use `open <app or website>` to focus the target app/page first, or ask the user."
+                    ));
                     None
                 }
             };
@@ -515,6 +519,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                     ));
                 }
                 let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
+                let ax_controls = crate::ui_tars::format_ax_controls(&state_snapshot);
+                if !ax_controls.is_empty() {
+                    prompt = format!("{prompt}\nAXControls: {ax_controls}");
+                }
                 if let Some(effect) = last_error.as_deref().filter(|value| !value.trim().is_empty()) {
                     prompt = format!(
                         "{prompt}\nLast action effect (do not repeat a completed click): {effect}"

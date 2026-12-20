@@ -1,3 +1,5 @@
+run-command
+
 # Rust build output
 core/target/
 

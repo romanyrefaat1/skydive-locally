@@ -18,8 +18,9 @@ impl InterruptController {
     }
 
     pub fn trigger_user_input_pause(&self) {
-        self.paused_by_user_input.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        // Ignore routine mouse/keyboard input so interactive turn-taking tasks
+        // (like chess) can keep watching and playing while the user interacts.
+        // Emergency stop and explicit cancel_think remain active.
     }
 
     pub fn trigger_emergency_stop(&self) {

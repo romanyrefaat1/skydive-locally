@@ -1,0 +1,93 @@
+diff --git a/core/src/router.rs b/core/src/router.rs
+index ccf04ef..b9020b4 100644
+--- a/core/src/router.rs
++++ b/core/src/router.rs
+@@ -846,42 +846,6 @@ impl<E: Embedder> SemanticRouter<E> {
+         instruction: &str,
+         elements: &[UiElement],
+     ) -> Option<RouteMatch> {
+-        let lower = instruction.trim().to_lowercase();
+-        let first = lower.split_whitespace().next().unwrap_or("");
+-        if matches!(
+-            first,
+-            "type"
+-                | "write"
+-                | "enter"
+-                | "open"
+-                | "launch"
+-                | "visit"
+-                | "scroll"
+-                | "minimize"
+-                | "maximize"
+-                | "close"
+-                | "quit"
+-                | "draw"
+-                | "drag"
+-                | "search"
+-                | "find"
+-                | "fill"
+-                | "complete"
+-                | "submit"
+-                | "sign"
+-                | "log"
+-                | "login"
+-                | "authenticate"
+-                | "reply"
+-                | "post"
+-                | "create"
+-                | "send"
+-                | "delete"
+-                | "remove"
+-                | "clear"
+-        ) {
+-            return None;
+-        }
+         let q = clean_click_query(instruction);
+         let query_text = if q.is_empty() {
+             instruction.trim().to_string()
+@@ -1016,6 +980,7 @@ impl<E: Embedder> SemanticRouter<E> {
+         let qvec: &[f32] = clean_query_vec.as_deref().unwrap_or(fallback_query_vec);
+         let cache = self.label_cache.lock().unwrap();
+         let mut best: Option<(usize, f32)> = None;
++        let mut second_best: f32 = f32::NEG_INFINITY;
+         for (idx, lbl) in labels.iter().enumerate() {
+             if let Some(v) = cache.get(lbl) {
+                 let mut sim = cosine_similarity(qvec, v);
+@@ -1049,12 +1014,21 @@ impl<E: Embedder> SemanticRouter<E> {
+                     sim += 0.04;
+                 }
+                 if best.map(|(_, b)| sim > b).unwrap_or(true) {
++                    if let Some((_, prev)) = best {
++                        second_best = prev;
++                    }
+                     best = Some((idx, sim));
++                } else if sim > second_best {
++                    second_best = sim;
+                 }
+             }
+         }
+         let (idx, sim) = best?;
+-        if sim >= 0.65 {
++        // Require a clear margin over the runner-up when multiple controls exist
++        // so ambiguous or non-click steps on dense UIs fall back to the planner/VLM.
++        const MIN_AMBIGUITY_MARGIN: f32 = 0.06;
++        let ambiguous = second_best.is_finite() && (sim - second_best) < MIN_AMBIGUITY_MARGIN;
++        if sim >= 0.65 && !ambiguous {
+             Some((candidates[idx].clone(), sim))
+         } else {
+             None
+diff --git a/core/src/voice.rs b/core/src/voice.rs
+index 7b8db48..d4ab8ea 100644
+--- a/core/src/voice.rs
++++ b/core/src/voice.rs
+@@ -1154,7 +1154,9 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
+                     } else {
+                         let _ = exec.refresh_state(true).await;
+                         if let Some(snap) = exec.cache().current().cloned() {
+-                            let matched_route = if let Some(ax_route) =
++                            let matched_route = if !use_fastpath {
++                                None
++                            } else if let Some(ax_route) =
+                                 try_ax_dom_click_route(step_instruction, &snap)
+                             {
+                                 Some(("AX/DOM Click", ax_route))
