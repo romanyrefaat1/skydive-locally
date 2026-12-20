@@ -408,9 +408,10 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
 
         let targets = select_visual_targets(&capture, &snapshot, instruction);
         let user_prompt = build_action_prompt(instruction, &targets);
+        let constraints = build_action_constraints(&snapshot, &targets);
         let system_prompt = build_system_prompt(!vlm.uses_omlx_grammar());
         let response = match vlm
-            .complete_ui_tars_action(&system_prompt, &user_prompt, image)
+            .complete_ui_tars_action(&system_prompt, &user_prompt, image, &constraints)
             .await
         {
             Ok(response) => response,
@@ -422,7 +423,53 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
                 )
             }
         };
-        let decision = match parse_ui_tars_response(&response.raw_text, &capture, &targets) {
+        let raw_output = if response.tool_calls.is_empty() {
+            response.raw_text.clone()
+        } else {
+            match tool_calls_to_output(&response.tool_calls) {
+                Ok(output) => output,
+                Err(error) => return outcome(
+                    false,
+                    format!("Could not decode hosted action tools: {error}"),
+                    steps_taken,
+                ),
+            }
+        };
+        if tool_calls_are_script(&response.tool_calls) {
+            let script = match crate::script::parse_script(&raw_output, &capture, &targets) {
+                Ok(script) => script,
+                Err(error) => return outcome(
+                    false,
+                    format!("Could not parse UI-TARS action script: {error}"),
+                    steps_taken,
+                ),
+            };
+            if script.lines.len() > max_actions.saturating_sub(steps_taken) {
+                return outcome(
+                    false,
+                    format!("UI-TARS script exceeds the remaining {}-action allowance", max_actions.saturating_sub(steps_taken)),
+                    steps_taken,
+                );
+            }
+            let script_outcome = crate::script::run_script(exec, &script).await;
+            steps_taken += script_outcome.completed_steps.len();
+            match script_outcome.stop_reason {
+                crate::script::ScriptStopReason::Done | crate::script::ScriptStopReason::Completed => {
+                    return outcome(true, script_outcome.format_feedback(), steps_taken);
+                }
+                crate::script::ScriptStopReason::CheckPoint { .. } => {
+                    history.push(script_outcome.format_feedback());
+                    continue;
+                }
+                crate::script::ScriptStopReason::ActionFailed { error } => {
+                    return outcome(false, format!("UI-TARS script failed: {error}"), steps_taken);
+                }
+                crate::script::ScriptStopReason::Interrupted { reason } => {
+                    return outcome(false, format!("UI-TARS script interrupted: {reason}"), steps_taken);
+                }
+            }
+        }
+        let decision = match parse_ui_tars_response(&raw_output, &capture, &targets) {
             Ok(decision) => decision,
             Err(error) => {
                 return outcome(
