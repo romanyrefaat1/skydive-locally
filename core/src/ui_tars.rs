@@ -1444,7 +1444,7 @@ mod tests {
         ];
         assert_eq!(
             super::tool_calls_to_output(&calls).unwrap(),
-            "press ax_rectangle\\ndouble 350 400\\ntype Client\\ncheck visual \\"Client label is centered\\""
+            "press ax_rectangle\ndouble 350 400\ntype Client\ncheck visual \\"Client label is centered\\""
         );
         assert!(super::tool_calls_are_script(&calls));
     }
