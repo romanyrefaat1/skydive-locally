@@ -35,8 +35,15 @@ pub struct LlmResponse {
 }
 
 #[derive(Debug, Clone)]
+pub struct VlmToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct VlmActionResponse {
     pub raw_text: String,
+    pub tool_calls: Vec<VlmToolCall>,
     pub inference_ms: u64,
     pub prompt_tokens: Option<u64>,
     pub cached_prompt_tokens: Option<u64>,
@@ -878,6 +885,21 @@ impl VlmClient {
         &self.model
     }
 
+    /// Local loopback endpoints default to oMLX grammar mode. VLM_PROVIDER
+    /// can explicitly select omlx or hosted/tools when endpoint inference is wrong.
+    pub fn uses_omlx_grammar(&self) -> bool {
+        match std::env::var("VLM_PROVIDER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "omlx" => true,
+            "hosted" | "tools" => false,
+            _ => is_local_omlx_url(&self.base_url),
+        }
+    }
+
     pub fn from_env() -> Option<Self> {
         let model = std::env::var("VLM_MODEL")
             .ok()
@@ -1073,6 +1095,7 @@ impl VlmClient {
         system_prompt: &str,
         user_prompt: &str,
         image_base64: &str,
+        constraints: &crate::ui_tars::UiTarsActionConstraints,
     ) -> Result<VlmActionResponse, LlmError> {
         let _timing = TimingSpan::start(
             None,
@@ -1099,6 +1122,14 @@ impl VlmClient {
             "max_tokens": 512,
             "stream": false
         });
+        if self.uses_omlx_grammar() {
+            body["structured_outputs"] = serde_json::json!({
+                "grammar": crate::ui_tars::build_action_grammar(constraints)
+            });
+        } else {
+            body["tools"] = crate::ui_tars::build_action_tools(constraints);
+            body["tool_choice"] = serde_json::json!("auto");
+        }
         if is_local_omlx_url(&self.base_url) {
             body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
         }
@@ -1130,23 +1161,66 @@ impl VlmClient {
             log_llm_error("ui-tars", &self.model, format!("HTTP {status}: {val}"));
             return Err(LlmError::Provider(format!("HTTP {status}: {val}")));
         }
-        let raw_text = val
+        let message = val
             .get("choices")
             .and_then(|choices| choices.get(0))
             .and_then(|choice| choice.get("message"))
-            .and_then(|message| message.get("content"))
-            .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                LlmError::InvalidJson("Missing choices[0].message.content in oMLX response".into())
-            })?
+                LlmError::InvalidJson("Missing choices[0].message in VLM response".into())
+            })?;
+        let raw_text = message
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
             .trim()
             .to_string();
+        let tool_calls = message
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array)
+            .map(|calls| {
+                calls.iter()
+                    .map(|call| {
+                        let function = call.get("function").ok_or_else(|| {
+                            LlmError::InvalidJson("Tool call is missing function metadata".into())
+                        })?;
+                        let name = function.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| LlmError::InvalidJson("Tool call is missing function name".into()))?
+                            .to_string();
+                        let args = function.get("arguments").ok_or_else(|| {
+                            LlmError::InvalidJson(format!("Tool call {name} is missing arguments"))
+                        })?;
+                        let arguments = match args {
+                            serde_json::Value::String(value) => value.clone(),
+                            value => serde_json::to_string(value).map_err(|error| {
+                                LlmError::InvalidJson(format!("Could not serialize tool arguments: {error}"))
+                            })?,
+                        };
+                        Ok(VlmToolCall { name, arguments })
+                    })
+                    .collect::<Result<Vec<_>, LlmError>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if raw_text.is_empty() && tool_calls.is_empty() {
+            return Err(LlmError::InvalidJson(
+                "VLM response contained neither assistant text nor function tool calls".into()
+            ));
+        }
         let usage = val.get("usage");
         let prompt_tokens = usage
             .and_then(|value| value.get("prompt_tokens"))
             .and_then(serde_json::Value::as_u64);
         let cached_prompt_tokens = usage.and_then(cached_prompt_tokens);
-        log_llm_response("ui-tars", &self.model, &raw_text, inference_ms);
+        if tool_calls.is_empty() {
+            log_llm_response("ui-tars", &self.model, &raw_text, inference_ms);
+        } else {
+            let calls = tool_calls.iter()
+                .map(|call| format!("{}({})", call.name, call.arguments))
+                .collect::<Vec<_>>()
+                .join("; ");
+            log_llm_response("ui-tars-tools", &self.model, &calls, inference_ms);
+        }
         match (prompt_tokens, cached_prompt_tokens) {
             (Some(total), Some(cached)) => println!(
                 "[VLM][prompt-cache] server reports {cached}/{total} prompt tokens reused"
@@ -1157,6 +1231,7 @@ impl VlmClient {
         }
         Ok(VlmActionResponse {
             raw_text,
+            tool_calls,
             inference_ms,
             prompt_tokens,
             cached_prompt_tokens,
