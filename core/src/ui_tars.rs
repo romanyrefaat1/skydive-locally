@@ -423,7 +423,7 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
         let mut user_prompt = build_action_prompt(instruction, &targets);
         let ax_controls = format_ax_controls(&snapshot);
         if !ax_controls.is_empty() {
-            user_prompt = format!("{user_prompt}\\nAXControls: {ax_controls}");
+            user_prompt = format!("{user_prompt}\nAXControls: {ax_controls}");
         }
         let constraints = build_action_constraints(&snapshot, &targets);
         let system_prompt = build_system_prompt(!vlm.uses_omlx_grammar());
