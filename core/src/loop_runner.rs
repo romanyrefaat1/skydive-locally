@@ -518,11 +518,6 @@ pub async fn run_task_loop_with_ocr_and_router<
                     &state_snapshot,
                     active_instruction,
                 );
-                if targets.is_empty() {
-                    return Err(crate::llm::LlmError::InvalidJson(
-                        "UI-TARS found no numbered visual targets to act on".into(),
-                    ));
-                }
                 let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
                 let ax_controls = crate::ui_tars::format_ax_controls(&state_snapshot);
                 if !ax_controls.is_empty() {
