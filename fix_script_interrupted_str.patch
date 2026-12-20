@@ -1,0 +1,11 @@
+--- a/core/src/script.rs
++++ b/core/src/script.rs
+@@ -222,7 +222,7 @@
+         if let Err(reason) = exec.interrupts().check() {
+             return ScriptOutcome {
+                 completed_steps,
+-                stop_reason: ScriptStopReason::Interrupted { reason },
++                stop_reason: ScriptStopReason::Interrupted { reason: reason.to_string() },
+                 stopped_at_line: Some(item.line_number),
+                 remaining_lines: remaining(idx),
+             };

@@ -22,6 +22,7 @@ pub struct TaskOutcome {
 
 enum PlannedTurn {
     Ready(PlanOutput, String),
+    Script(crate::script::SkydiveScript, String),
     Wait(Duration),
     Watch(String),
     HandBack(String),
@@ -108,6 +109,7 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut executed_actions: Vec<Action> = Vec::new();
     let mut last_browser_url: Option<String> = None;
     let mut pending_resume_goal: Option<String> = None;
+    let mut force_tier1_next_turn = false;
     let mut pending_watch_condition: Option<String> = None;
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
     let mut pending_writing_ready = false;
@@ -308,12 +310,15 @@ pub async fn run_task_loop_with_ocr_and_router<
             .current()
             .map(|snap| needs_visual_vlm(active_instruction, snap, ocr_capture.as_ref()))
             .unwrap_or(false);
-        let visual_needed_before_capture = should_capture_visually(
-            cfg.force_visual,
-            defer_visual_until_navigation,
-            last_error.as_deref(),
-            target_needs_visual,
-        );
+        let suppress_visual_this_turn = force_tier1_next_turn;
+        force_tier1_next_turn = false;
+        let visual_needed_before_capture = !suppress_visual_this_turn
+            && should_capture_visually(
+                cfg.force_visual,
+                defer_visual_until_navigation,
+                last_error.as_deref(),
+                target_needs_visual,
+            );
         let wants_vlm_image = vlm_client.is_some() && visual_needed_before_capture;
         let missing_ocr = visual_needed_before_capture && ocr_capture.is_none();
         let missing_image = wants_vlm_image
@@ -540,6 +545,17 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let response = vlm
                     .complete_ui_tars_action(crate::ui_tars::SYSTEM_PROMPT, &prompt, image)
                     .await?;
+                let non_trivial_lines = response
+                    .raw_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("```"))
+                    .count();
+                if non_trivial_lines > 1 {
+                    let script = crate::script::parse_script(&response.raw_text, capture, &targets)
+                        .map_err(crate::llm::LlmError::InvalidJson)?;
+                    return Ok(PlannedTurn::Script(script, response.raw_text));
+                }
                 let parsed = match crate::ui_tars::parse_ui_tars_response(
                     &response.raw_text,
                     capture,
@@ -818,6 +834,63 @@ pub async fn run_task_loop_with_ocr_and_router<
                 consecutive_waits = 0;
                 (out, model)
             }
+            Ok(PlannedTurn::Script(script, raw_script)) => {
+                consecutive_waits = 0;
+                let planned_len = script.lines.len();
+                let outcome = crate::script::run_script(exec, &script).await;
+                steps_taken += outcome.completed_steps.len();
+                let feedback = outcome.format_feedback();
+                println!(
+                    "[SkydiveScript] ran {}/{} step(s): {feedback}",
+                    outcome.completed_steps.len(),
+                    planned_len
+                );
+                let _ = raw_script;
+                match outcome.stop_reason {
+                    crate::script::ScriptStopReason::Done => {
+                        if let Some(goal) = pending_resume_goal.take() {
+                            cfg.force_visual = false;
+                            last_error = Some(format!(
+                                "Effect: SkydiveScript finished ({feedback}); now continue with: {goal}"
+                            ));
+                            continue;
+                        }
+                        let summary = if outcome.completed_steps.is_empty() {
+                            "SkydiveScript reported the task complete".into()
+                        } else {
+                            format!(
+                                "Completed {} step(s) via SkydiveScript",
+                                outcome.completed_steps.len()
+                            )
+                        };
+                        publish_agent_status(exec.bridge(), "reply", &summary).await;
+                        return TaskOutcome {
+                            completed: true,
+                            summary,
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    crate::script::ScriptStopReason::Interrupted { reason } => {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: format!("Stopped: {reason}"),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    crate::script::ScriptStopReason::ActionFailed { .. } => {
+                        replans += 1;
+                        last_error = Some(feedback);
+                        continue;
+                    }
+                    crate::script::ScriptStopReason::CheckPoint { .. }
+                    | crate::script::ScriptStopReason::Completed => {
+                        last_error = Some(feedback);
+                        continue;
+                    }
+                }
+            }
             Ok(PlannedTurn::Wait(duration)) => {
                 consecutive_waits += 1;
                 let settle = exec.bridge().wait_for_screen_settle(200, 600).await.ok();
@@ -844,6 +917,7 @@ pub async fn run_task_loop_with_ocr_and_router<
             Ok(PlannedTurn::HandBack(reason)) => {
                 println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
                 cfg.force_visual = false;
+                force_tier1_next_turn = true;
                 pending_resume_goal = None;
                 last_error = Some(if reason.is_empty() {
                     "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls.".into()

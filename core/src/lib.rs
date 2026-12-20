@@ -9,6 +9,7 @@ pub mod planner;
 pub mod policy;
 pub mod router;
 pub mod schema;
+pub mod script;
 pub mod state;
 pub mod trace;
 pub mod ui_tars;
