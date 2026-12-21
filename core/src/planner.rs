@@ -35,6 +35,7 @@ replace_part <element_id|focused> <old> -> <new>
 writing_llm <task or summary/rewrite request>
 key <combo>
 open <app name, website, or url>
+open_folder <folder>
 scroll up|down
 reply <answer>
 ask <short_question>
@@ -45,6 +46,7 @@ done
 Rules:
 - Use exact IDs from <ACTIONABLE_AX_ELEMENTS> (press/type). Never invent IDs.
 - Use `open <target>` for any app or website (including switching to apps listed in <VISIBLE_WINDOWS>); NEVER use `escalate` just to switch apps. It checks installed apps first and opens the top organic Google result if not installed.
+- Use `open_folder <folder>` for downloads, desktop, documents, pictures, music, movies, or applications. Never pass a filesystem path to `open`.
 - For every text insertion, use `type <element_id|focused> <text>`. Prefer the listed AX/DOM ID for the intended editable input; use `focused` only when the focused element is a real editable text control. Never infer an input from a focused container or browser chrome.
 - Never press an input/textarea already marked focused (and never click a tab matching the current window title when a text area is focused); type directly into that editor using its ID or `focused`.
 - When summarizing/rewriting content from the current page to save or paste in another app, call `writing_llm <task>` BEFORE leaving the source page so it generates in the background while you navigate.
@@ -521,7 +523,7 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
         // Never strip " done" from free-text commands (type, replace_all, replace_part, reply, ask).
         let supports_trailing_done = matches!(
             verb.as_str(),
-            "press" | "click" | "key" | "shortcut" | "open" | "open_app" | "open_url" | "scroll"
+            "press" | "click" | "key" | "shortcut" | "open" | "open_app" | "open_url" | "open_folder" | "scroll"
         );
         let (rest, trailing_done) = if supports_trailing_done
             && rest_raw.to_lowercase().ends_with(" done")
@@ -553,6 +555,7 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                     | "open"
                     | "open_app"
                     | "open_url"
+                    | "open_folder"
                     | "scroll"
                     | "reply"
                     | "ask"
@@ -676,6 +679,24 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
                     p.insert("open_target".into(), serde_json::json!(target));
                     actions.push(mk(ActionType::OpenApp, ActionTarget::None, p));
                 }
+            }
+            "open_folder" if !rest.is_empty() => {
+                let folder = rest.trim().to_ascii_lowercase();
+                if !matches!(
+                    folder.as_str(),
+                    "downloads"
+                        | "desktop"
+                        | "documents"
+                        | "pictures"
+                        | "music"
+                        | "movies"
+                        | "applications"
+                ) {
+                    return None;
+                }
+                let mut p = BTreeMap::new();
+                p.insert("folder".into(), serde_json::json!(folder));
+                actions.push(mk(ActionType::OpenFolder, ActionTarget::None, p));
             }
             "open_app" if !rest.is_empty() => {
                 actions.push(mk(

@@ -210,6 +210,23 @@ fn planner_limits_each_turn_to_one_action_before_reobservation() {
 }
 
 #[test]
+fn line_dsl_opens_only_supported_macos_user_folders() {
+    use agent_core::planner::parse_line_dsl_plan;
+    use agent_core::schema::{ActionTarget, ActionType};
+
+    let plan = parse_line_dsl_plan("open_folder downloads").expect("folder command parses");
+    assert_eq!(plan.actions.len(), 1);
+    assert_eq!(plan.actions[0].action, ActionType::OpenFolder);
+    assert_eq!(plan.actions[0].target, ActionTarget::None);
+    assert_eq!(
+        plan.actions[0].params.get("folder").and_then(|v| v.as_str()),
+        Some("downloads")
+    );
+
+    assert!(parse_line_dsl_plan("open_folder /Volumes/Local/Downloads").is_none());
+}
+
+#[test]
 fn phonetic_lm_disambiguates_right_write_and_screen_names() {
     use agent_core::phonetic_lm::PhoneticLm;
     let lm = PhoneticLm::new();

@@ -173,11 +173,11 @@ public final class NativeActionExecutor {
             case "applications": .applicationDirectory
             default: nil
             }
-            let url: URL
-            if let dir, let found = FileManager.default.urls(for: dir, in: .userDomainMask).first {
-                url = found
-            } else {
-                url = URL(fileURLWithPath: NSHomeDirectory())
+            guard let dir else {
+                throw NativeActionError.invalidParams("Unsupported folder '\(folder)'")
+            }
+            guard let url = FileManager.default.urls(for: dir, in: .userDomainMask).first else {
+                throw NativeActionError.targetNotFound("user \(folder) folder")
             }
             guard NSWorkspace.shared.open(url) else {
                 throw NativeActionError.unsupportedAction("Failed to open folder \(url.path)")
