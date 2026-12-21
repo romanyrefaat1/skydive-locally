@@ -1,7 +1,7 @@
 use crate::bridge::NativeBridge;
 use crate::schema::{
     Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, Precondition,
-    UiElement,
+    UiElement, UiSnapshot,
 };
 use crate::trace::TimingSpan;
 use std::collections::BTreeMap;
@@ -48,6 +48,44 @@ pub trait Embedder: Send + Sync {
         &'a self,
         texts: &'a [String],
     ) -> crate::llm::BoxFuture<'a, Result<Vec<Vec<f32>>, crate::llm::LlmError>>;
+}
+
+fn default_tree_search_top_k() -> usize { 10 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TreeSearchRequest {
+    pub query: String,
+    #[serde(default = "default_tree_search_top_k")]
+    pub top_k: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TreeSearchHit {
+    pub id: String,
+    pub score: f32,
+    pub role: String,
+    pub title: Option<String>,
+    pub label: Option<String>,
+    pub value: Option<String>,
+    pub identifier: Option<String>,
+    pub parent_context: Option<String>,
+    pub enabled: bool,
+    pub actions: Vec<String>,
+    pub bounds: Option<crate::schema::Rect>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TreeSearchResult {
+    pub query: String,
+    pub requested_top_k: usize,
+    pub snapshot_timestamp_ms: u64,
+    pub app_name: String,
+    pub bundle_id: String,
+    pub window_title: Option<String>,
+    pub indexed_elements: usize,
+    pub total_elements: usize,
+    pub truncated_elements: usize,
+    pub hits: Vec<TreeSearchHit>,
 }
 
 pub struct OllamaEmbedder {
@@ -263,6 +301,9 @@ pub struct SemanticRouter<E: Embedder> {
     prototypes: Vec<(FastIntent, Vec<f32>)>,
     min_confidence: f32,
     label_cache: std::sync::Mutex<std::collections::HashMap<String, Vec<f32>>>,
+    // Reuse accessibility-node embeddings across multiple searches and replans.
+    // Keys include the semantic text, so changed labels/values naturally invalidate entries.
+    tree_embedding_cache: std::sync::Mutex<std::collections::HashMap<String, Vec<f32>>>,
 }
 
 impl<E: Embedder> SemanticRouter<E> {
@@ -311,7 +352,164 @@ impl<E: Embedder> SemanticRouter<E> {
             prototypes,
             min_confidence: 0.62,
             label_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            tree_embedding_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    /// Searches the complete element set in the current accessibility snapshot.
+    /// All requested queries are embedded in one batch, while element vectors are cached
+    /// across replans so a second search on the same tree only embeds the new query text.
+    pub async fn search_accessibility_tree(
+        &self,
+        snapshot: &UiSnapshot,
+        requests: &[TreeSearchRequest],
+    ) -> Result<Vec<TreeSearchResult>, crate::llm::LlmError> {
+        const MAX_REQUESTS: usize = 4;
+        const MAX_INDEX_ELEMENTS: usize = 2_000;
+        const MAX_CACHE_ENTRIES: usize = 4_096;
+        const EMBED_BATCH_SIZE: usize = 128;
+
+        let mut seen_queries = std::collections::HashSet::new();
+        let mut clean_requests: Vec<TreeSearchRequest> = requests
+            .iter()
+            .take(MAX_REQUESTS)
+            .filter_map(|request| {
+                let query = request.query.trim();
+                if query.is_empty() { return None; }
+                let normalized = query.to_ascii_lowercase();
+                if !seen_queries.insert(normalized) { return None; }
+                Some(TreeSearchRequest {
+                    query: query.chars().take(240).collect(),
+                    top_k: request.top_k.clamp(1, 20),
+                })
+            })
+            .collect();
+        if clean_requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let elements: Vec<&UiElement> = snapshot.elements.iter()
+            .take(MAX_INDEX_ELEMENTS)
+            .collect();
+        let descriptions: Vec<String> = elements.iter().map(|element| {
+            let clip = |value: Option<&str>, max_chars: usize| -> String {
+                value.unwrap_or_default().trim().chars().take(max_chars).collect()
+            };
+            let title = clip(element.title.as_deref(), 120);
+            let label = clip(element.label.as_deref(), 120);
+            let identifier = clip(element.identifier.as_deref(), 100);
+            let parent = clip(element.parent_context.as_deref(), 120);
+            let role_lower = element.role.to_ascii_lowercase();
+            let sensitive_role = role_lower.contains("secure")
+                || role_lower.contains("password")
+                || matches!(role_lower.as_str(), "axtextfield" | "axtextarea" | "axsearchfield" | "axcombobox");
+            let value = if sensitive_role { String::new() } else {
+                clip(element.value.as_deref(), 120)
+            };
+            format!(
+                "App: {}. Window: {}. Role: {}. Title: {}. Label: {}. Value: {}. Identifier: {}. Parent: {}.",
+                snapshot.app_name,
+                snapshot.window_title.as_deref().unwrap_or(""),
+                element.role,
+                title,
+                label,
+                value,
+                identifier,
+                parent
+            )
+        }).collect();
+
+        let cache_keys: Vec<String> = elements.iter().zip(descriptions.iter()).map(|(element, description)| {
+            format!("{}:{}:{}:{}", snapshot.bundle_id, snapshot.pid, element.id, description)
+        }).collect();
+        let mut element_vectors: Vec<Option<Vec<f32>>> = vec![None; elements.len()];
+        let mut missing: Vec<(usize, String, String)> = Vec::new();
+        {
+            let cache = self.tree_embedding_cache.lock().unwrap_or_else(|p| p.into_inner());
+            for (index, key) in cache_keys.iter().enumerate() {
+                if let Some(vector) = cache.get(key) {
+                    element_vectors[index] = Some(vector.clone());
+                } else {
+                    missing.push((index, key.clone(), descriptions[index].clone()));
+                }
+            }
+        }
+
+        for batch in missing.chunks(EMBED_BATCH_SIZE) {
+            let texts: Vec<String> = batch.iter().map(|(_, _, text)| text.clone()).collect();
+            let vectors = self.embedder.embed(&texts).await?;
+            if vectors.len() != batch.len() {
+                return Err(crate::llm::LlmError::Provider(format!(
+                    "Embedding count mismatch: expected {}, received {}",
+                    batch.len(), vectors.len()
+                )));
+            }
+            let mut cache = self.tree_embedding_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.len().saturating_add(vectors.len()) > MAX_CACHE_ENTRIES {
+                cache.clear();
+            }
+            for ((index, key, _), vector) in batch.iter().zip(vectors.into_iter()) {
+                cache.insert(key.clone(), vector.clone());
+                element_vectors[*index] = Some(vector);
+            }
+        }
+
+        let query_texts: Vec<String> = clean_requests.iter().map(|request| request.query.clone()).collect();
+        let query_vectors = self.embedder.embed(&query_texts).await?;
+        if query_vectors.len() != clean_requests.len() {
+            return Err(crate::llm::LlmError::Provider(format!(
+                "Query embedding count mismatch: expected {}, received {}",
+                clean_requests.len(), query_vectors.len()
+            )));
+        }
+
+        let indexed_vectors: Vec<(usize, Vec<f32>)> = element_vectors.into_iter().enumerate()
+            .filter_map(|(index, vector)| vector.map(|vector| (index, vector)))
+            .collect();
+        let mut results = Vec::with_capacity(clean_requests.len());
+        for (request, query_vector) in clean_requests.drain(..).zip(query_vectors.into_iter()) {
+            let mut ranked: Vec<(usize, f32)> = indexed_vectors.iter()
+                .map(|(index, vector)| (*index, cosine_similarity(&query_vector, vector)))
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let hits = ranked.into_iter().take(request.top_k).map(|(index, score)| {
+                let element = elements[index];
+                TreeSearchHit {
+                    id: element.id.clone(),
+                    score,
+                    role: element.role.clone(),
+                    title: element.title.clone(),
+                    label: element.label.clone(),
+                    value: element.value.clone().filter(|_| {
+                        let role = element.role.to_ascii_lowercase();
+                        !role.contains("secure")
+                            && !role.contains("password")
+                            && !matches!(role.as_str(), "axtextfield" | "axtextarea" | "axsearchfield" | "axcombobox")
+                    }),
+                    identifier: element.identifier.clone(),
+                    parent_context: element.parent_context.clone(),
+                    enabled: element.enabled,
+                    actions: element.actions.clone(),
+                    bounds: element.bounds.clone(),
+                }
+            }).collect();
+            results.push(TreeSearchResult {
+                query: request.query,
+                requested_top_k: request.top_k,
+                snapshot_timestamp_ms: snapshot.timestamp_ms,
+                app_name: snapshot.app_name.clone(),
+                bundle_id: snapshot.bundle_id.clone(),
+                window_title: snapshot.window_title.clone(),
+                indexed_elements: elements.len(),
+                total_elements: snapshot.elements.len(),
+                truncated_elements: snapshot.elements.len().saturating_sub(elements.len()),
+                hits,
+            });
+        }
+        Ok(results)
     }
 
     pub async fn try_route<B: NativeBridge>(

@@ -165,6 +165,12 @@ impl StreamingActionExtractor {
                     self.finished_array = true;
                     break;
                 }
+                if line_lower.starts_with("search ") || line_lower.starts_with("verify_search ") {
+                    // Search turns are read-only. Do not stream-execute any later action
+                    // line from the same response, even if the model mixes formats.
+                    self.finished_array = true;
+                    break;
+                }
                 if line.eq_ignore_ascii_case("done") || line_lower.starts_with("done ") {
                     self.finished_array = true;
                     break;
@@ -177,6 +183,14 @@ impl StreamingActionExtractor {
         }
 
         if !self.in_actions_array {
+            if let Some(search_idx) = self.buf.find("\"searches\"") {
+                if let Some(actions_idx) = self.buf.find("\"actions\"") {
+                    if search_idx < actions_idx {
+                        self.finished_array = true;
+                        return out;
+                    }
+                }
+            }
             if let Some(key_idx) = self.buf.find("\"actions\"") {
                 let rest = &self.buf[key_idx + 9..];
                 if let Some(colon_rel) = rest.find(':') {

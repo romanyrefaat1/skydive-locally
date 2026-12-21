@@ -15,8 +15,9 @@ public final class AccessibilityObserver {
     private let lock = NSLock()
     private let captureLock = NSLock()
     private var pendingDebounce: DispatchWorkItem?
-    private let maxDepth = 28
-    private let maxElements = 80
+    private let maxDepth = 32
+    // Include non-actionable Finder/table rows and their visible text descendants.
+    private let maxElements = 240
 
     public var onSnapshotChanged: ((UiSnapshotDTO) -> Void)?
 
@@ -384,9 +385,22 @@ public final class AccessibilityObserver {
             || role == "AXComboBox"
             || role == "AXSearchField"
         let hasDescriptor = title != nil || label != nil || valueStr != nil || (identifier != nil && !(identifier?.isEmpty ?? true))
+        let inStructuredList = (parentContext ?? "").localizedCaseInsensitiveContains("list")
+            || (parentContext ?? "").localizedCaseInsensitiveContains("sidebar")
+            || (parentContext ?? "").localizedCaseInsensitiveContains("row")
+        let isStructuredContent = hasDescriptor && (
+            role == "AXRow"
+            || role == "AXCell"
+            || role == "AXColumn"
+            || role == "AXHeader"
+            || role == "AXOutlineRow"
+            || role == "AXListItem"
+            || (role == "AXStaticText" && inStructuredList)
+        )
 
         let isRelevant = focused
             || isTextInput
+            || isStructuredContent
             || (enabled && (
                 actions.contains("AXPress")
                 || role == "AXButton"
@@ -433,6 +447,7 @@ public final class AccessibilityObserver {
             case "AXSheet", "AXDialog": baseName = "dialog"
             case "AXOutline": baseName = "sidebar"
             case "AXTable", "AXList": baseName = "list"
+            case "AXRow", "AXOutlineRow", "AXListItem": baseName = "row"
             case "AXTabGroup": baseName = "tabs"
             default: baseName = nil
             }
@@ -478,7 +493,7 @@ public final class AccessibilityObserver {
             (root, rootPath, 0, nil)
         ]
         var cursor = 0
-        let maxVisitedNodes = 800
+        let maxVisitedNodes = 2_000
         while cursor < queue.count && collected.count < maxCollect && cursor < maxVisitedNodes {
             let item = queue[cursor]
             cursor += 1
@@ -516,9 +531,21 @@ public final class AccessibilityObserver {
                 || role == "AXComboBox"
                 || role == "AXSearchField"
             let hasDescriptor = title != nil || label != nil || valueStr != nil || (identifier != nil && !(identifier?.isEmpty ?? true))
+            let inStructuredList = (item.parentContext ?? "").localizedCaseInsensitiveContains("list")
+                || (item.parentContext ?? "").localizedCaseInsensitiveContains("sidebar")
+                || (item.parentContext ?? "").localizedCaseInsensitiveContains("row")
+            let isStructuredContent = hasDescriptor && (
+                role == "AXRow"
+                || role == "AXCell"
+                || role == "AXColumn"
+                || role == "AXHeader"
+                || role == "AXOutlineRow"
+                || (role == "AXStaticText" && inStructuredList)
+            )
 
             let isRelevant = focused
                 || isTextInput
+                || isStructuredContent
                 || (enabled && (
                     actions.contains("AXPress")
                     || role == "AXButton"
@@ -565,6 +592,7 @@ public final class AccessibilityObserver {
                 case "AXSheet", "AXDialog": baseName = "dialog"
                 case "AXOutline": baseName = "sidebar"
                 case "AXTable", "AXList": baseName = "list"
+                case "AXRow", "AXOutlineRow", "AXListItem": baseName = "row"
                 case "AXTabGroup": baseName = "tabs"
                 default: baseName = nil
                 }
