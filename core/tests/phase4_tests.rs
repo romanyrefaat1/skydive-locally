@@ -202,6 +202,8 @@ fn planner_limits_each_turn_to_one_action_before_reobservation() {
         summary: "Open the site, then interact with it".into(),
         actions: vec![action.clone(), action],
         watch_condition: None,
+        searches: Vec::new(),
+        verify_search: None,
     };
 
     limit_plan_to_next_action(&mut plan);
