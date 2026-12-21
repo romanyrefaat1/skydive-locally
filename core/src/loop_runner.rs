@@ -3908,7 +3908,7 @@ mod tree_search_context_tests {
                 truncated_elements: 0,
                 hits: (0..20)
                     .map(|rank| TreeSearchHit {
-                        id: format!("q{query_index}_hit_{rank}"),
+                        id: format!("q{}_hit_{rank}", query_index + 1),
                         score: 1.0 - rank as f32 / 100.0,
                         role: "AXRow".into(),
                         title: Some(format!("file_{query_index}_{rank}.txt")),
