@@ -247,6 +247,22 @@ impl<B: NativeBridge> AgentExecutor<B> {
             PolicyDecision::Allow => {}
         }
 
+        // 3b. In browsers, `type TEXT` often arrives with ActionTarget::None while a contenteditable
+        // composer reports [focused] on its outer container. Attach that element ID so the native
+        // daemon clicks its real center before pasting.
+        let mut action = action;
+        if action.action == ActionType::TypeText
+            && matches!(action.target, ActionTarget::None)
+            && active_bundle.is_some_and(|b| !b.starts_with("com.apple.") || b == "com.apple.Safari")
+        {
+            if let Some(snap) = self.cache.current() {
+                if let Some(focused) = snap.elements.iter().find(|e| e.focused && e.bounds.is_some()) {
+                    println!("[TypeText] Attaching focused browser target {} ({:?})", focused.id, focused.title.as_deref().or(focused.label.as_deref()));
+                    action.target = ActionTarget::ElementId { id: focused.id.clone() };
+                }
+            }
+        }
+
         // 4. Deterministic precondition check.
         if let Err(reason) = self.check_preconditions(&action) {
             return ActionResult {
@@ -324,11 +340,70 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 .await
         };
         let verification_ms = verify_start.elapsed().as_millis() as u64;
-        let final_observed = match (observed_value, diff_summary) {
-            (Some(obs), Some(diff)) => Some(format!("{obs} | {diff}")),
-            (Some(obs), None) => Some(obs),
-            (None, Some(diff)) => Some(diff),
-            (None, None) => None,
+        let mut open_url_status: Option<String> = None;
+        if action.action == ActionType::OpenUrl {
+            let url = action
+                .params
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("page");
+            if verified {
+                let mut still_loading = false;
+                let mut ready_state = String::from("unknown");
+                for _ in 0..20 {
+                    let snap = self.cache.current();
+                    let (loading, state_str) = match snap {
+                        Some(sn) => match sn.page_ready_state.as_deref() {
+                            Some(rs) => (rs == "loading", rs.to_string()),
+                            None => {
+                                let ax_loading = sn.elements.iter().any(|e| {
+                                    let label = e
+                                        .title
+                                        .as_deref()
+                                        .or(e.label.as_deref())
+                                        .unwrap_or("");
+                                    label.to_ascii_lowercase().contains("stop loading")
+                                });
+                                (ax_loading, if ax_loading { "loading" } else { "complete" }.to_string())
+                            }
+                        },
+                        None => (false, "unknown".to_string()),
+                    };
+                    still_loading = loading;
+                    ready_state = state_str;
+                    if !still_loading {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let _ = self.refresh_state(true).await;
+                }
+                open_url_status = Some(if still_loading {
+                    format!(
+                        "Effect: OpenUrl {url} is still loading (document.readyState={ready_state}; do NOT call open again)"
+                    )
+                } else {
+                    format!(
+                        "Effect: OpenUrl loaded {url} (document.readyState={ready_state} — page ready, do NOT call open again; interact with AXControls)"
+                    )
+                });
+            } else {
+                let reason = verify_err
+                    .as_deref()
+                    .unwrap_or("navigation could not be verified");
+                open_url_status = Some(format!(
+                    "Effect: OpenUrl failed to load {url} ({reason})"
+                ));
+            }
+        }
+        let final_observed = match (observed_value, diff_summary, open_url_status) {
+            (Some(obs), Some(diff), Some(status)) => Some(format!("{obs} | {diff} | {status}")),
+            (Some(obs), None, Some(status)) => Some(format!("{obs} | {status}")),
+            (None, Some(diff), Some(status)) => Some(format!("{diff} | {status}")),
+            (None, None, Some(status)) => Some(status),
+            (Some(obs), Some(diff), None) => Some(format!("{obs} | {diff}")),
+            (Some(obs), None, None) => Some(obs),
+            (None, Some(diff), None) => Some(diff),
+            (None, None, None) => None,
         };
 
         ActionResult {

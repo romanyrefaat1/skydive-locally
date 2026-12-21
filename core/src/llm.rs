@@ -1098,7 +1098,7 @@ impl VlmClient {
         &self,
         system_prompt: &str,
         user_prompt: &str,
-        image_base64: &str,
+        image_base64: Option<&str>,
         constraints: &crate::ui_tars::UiTarsActionConstraints,
     ) -> Result<VlmActionResponse, LlmError> {
         let _timing = TimingSpan::start(
@@ -1113,13 +1113,16 @@ impl VlmClient {
                 { "role": "system", "content": system_prompt },
                 {
                     "role": "user",
-                    "content": [
-                        { "type": "text", "text": user_prompt },
-                        {
-                            "type": "image_url",
-                            "image_url": { "url": format!("data:image/jpeg;base64,{image_base64}") }
-                        }
-                    ]
+                    "content": match image_base64 {
+                        Some(img) => serde_json::json!([
+                            { "type": "text", "text": user_prompt },
+                            {
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:image/jpeg;base64,{img}") }
+                            }
+                        ]),
+                        None => serde_json::json!(user_prompt),
+                    }
                 }
             ],
             "temperature": 0.0,
@@ -1149,8 +1152,11 @@ impl VlmClient {
             "ui-tars",
             &self.model,
             &format!(
-                "system:\n{system_prompt}\nuser:\n{user_prompt}\n[annotated screenshot attached; {} bytes of base64 image omitted]",
-                image_base64.len()
+                "system:\n{system_prompt}\nuser:\n{user_prompt}\n{}",
+                match image_base64 {
+                    Some(img) => format!("[annotated screenshot attached; {} bytes of base64 image omitted]", img.len()),
+                    None => "[no screenshot attached; lazy AX-only turn]".to_string(),
+                }
             ),
         );
         let start = Instant::now();

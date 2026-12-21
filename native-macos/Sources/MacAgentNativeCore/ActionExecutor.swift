@@ -490,6 +490,22 @@ public final class NativeActionExecutor {
     }
 
     private func postTypeString(_ text: String) throws {
+        // For longer text (e.g. posts, emails, notes), paste via clipboard so rich-text
+        // editors like Facebook's Lexical composer in Safari don't drop burst CGEvents.
+        if text.count > 24 {
+            let pasteboard = NSPasteboard.general
+            let previousString = pasteboard.string(forType: .string)
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            usleep(30_000)
+            try postShortcut("command+v")
+            usleep(120_000)
+            if let previousString {
+                pasteboard.clearContents()
+                pasteboard.setString(previousString, forType: .string)
+            }
+            return
+        }
         guard let src = CGEventSource(stateID: .hidSystemState) else {
             throw NativeActionError.unsupportedAction("Failed to create CGEventSource")
         }

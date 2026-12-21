@@ -195,6 +195,26 @@ impl PolicyEngine {
             }
         }
 
+        // 4b. Honor explicit confirmation flags (from `confirm` prefix or semantic risk gate).
+        if action
+            .params
+            .get("requires_confirmation")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            let reason = action
+                .params
+                .get("confirmation_reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Action '{:?}' requires confirmation", action.action));
+            return PolicyDecision::RequireConfirmation {
+                reason,
+                delay_ms: self.config.confirmation_delay_ms,
+            };
+        }
+
         // 5. Confirmation gate for sensitive/irreversible actions
         match tier {
             RiskTier::ReadOnly | RiskTier::Reversible => PolicyDecision::Allow,

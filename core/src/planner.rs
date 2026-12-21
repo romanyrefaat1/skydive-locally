@@ -1002,8 +1002,13 @@ pub fn validate_actions(actions: &[Action], cache: &StateCache) -> Result<(), Ll
             if first.action == ActionType::PressElement
                 && (!element.enabled || !element.actions.iter().any(|name| name == "AXPress"))
             {
+                let label = element
+                    .title
+                    .as_deref()
+                    .or(element.label.as_deref())
+                    .unwrap_or("this item");
                 return Err(LlmError::InvalidJson(format!(
-                    "Planner selected AX element '{id}' without an enabled AXPress action"
+                    "Planner selected AX element '{id}' (\"{label}\") without an enabled AXPress action. Do NOT call `press {id}` again; use `open {label}` if it is a website/app, or `escalate` to click it visually."
                 )));
             }
         }

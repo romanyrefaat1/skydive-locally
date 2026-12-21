@@ -244,6 +244,10 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut completion_validator = CompletionValidator::default();
     let mut force_tier1_next_turn = false;
     let mut force_visual_next_turn = false;
+    let mut marked_frame: Option<crate::schema::VisionCapture> = None;
+    let mut last_seen_capture: Option<crate::schema::VisionCapture> = None;
+    let mut pending_screenshot_request: Option<String> = None;
+    let mut active_crop_rect: Option<[f64; 4]> = None;
     let mut pending_watch_condition: Option<String> = None;
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
     let mut pending_writing_ready = false;
@@ -502,13 +506,17 @@ pub async fn run_task_loop_with_ocr_and_router<
             };
         }
 
-        let use_vlm_tier2 = visual_needed_before_capture
-            && vlm_client.is_some()
-            && ocr_capture
-                .as_ref()
-                .and_then(|c| c.image_base64.as_ref())
-                .is_some();
-        if !visual_observation_available(visual_needed_before_capture, use_vlm_tier2) {
+        let single_loop_mode = vlm_client.is_some()
+            && std::env::var("UNIFIED_SINGLE_LOOP")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+        let has_visual_image = ocr_capture
+            .as_ref()
+            .and_then(|c| c.image_base64.as_ref())
+            .is_some();
+        let use_vlm_tier2 = vlm_client.is_some()
+            && (single_loop_mode || (visual_needed_before_capture && has_visual_image));
+        if !visual_observation_available(visual_needed_before_capture, has_visual_image) {
             let reason = if vlm_client.is_none() {
                 "the visual model is unavailable"
             } else if ocr_capture.is_none() {
@@ -643,17 +651,138 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let vlm = vlm_client.as_ref().ok_or_else(|| {
                     crate::llm::LlmError::Provider("UI-TARS visual model is unavailable".into())
                 })?;
-                let capture = ocr_capture.as_ref().ok_or_else(|| {
-                    crate::llm::LlmError::Provider(
-                        "UI-TARS screenshot capture is unavailable".into(),
-                    )
-                })?;
-                let image = capture.image_base64.as_deref().ok_or_else(|| {
-                    crate::llm::LlmError::Provider("UI-TARS screenshot image is unavailable".into())
-                })?;
+                let empty_capture = crate::schema::VisionCapture {
+                    ocr_elements: Vec::new(),
+                    image_base64: None,
+                    window_width: 0.0,
+                    window_height: 0.0,
+                    window_x: 0.0,
+                    window_y: 0.0,
+                    image_pixel_width: 0.0,
+                    image_pixel_height: 0.0,
+                };
+                let capture = if visual_needed_before_capture {
+                    ocr_capture.as_ref().unwrap_or(&empty_capture)
+                } else {
+                    &empty_capture
+                };
+                let screenshot_req = pending_screenshot_request.take();
+                let mut cropped_image_owned: Option<String> = None;
+                let mut screenshot_note: Option<String> = None;
+                let mut turn_crop_rect: Option<[f64; 4]> = None;
+                if visual_needed_before_capture {
+                    if let Some(req) = screenshot_req.as_deref() {
+                        if req == "__diff__" {
+                            let baseline = marked_frame.as_ref().or(last_seen_capture.as_ref());
+                            if let Some(prev) = baseline {
+                                match compute_pixel_diff_crop_norm(prev, capture) {
+                                    PixelDiffResult::NoChange => {
+                                        println!("[Screenshot] pixel diff: no visual change");
+                                        screenshot_note = Some(
+                                            "Screenshot diff: No visual change since the marked/previous frame.".into(),
+                                        );
+                                    }
+                                    PixelDiffResult::ChangedRegion(diff_rect) => {
+                                        if let Some(b64) = capture.image_base64.as_deref().and_then(|img| {
+                                            crop_jpeg_base64_normalized(
+                                                img,
+                                                diff_rect,
+                                                capture.image_pixel_width,
+                                                capture.image_pixel_height,
+                                            )
+                                        }) {
+                                            println!(
+                                                "[Screenshot] pixel diff cropped to [{:.0},{:.0},{:.0},{:.0}]",
+                                                diff_rect[0], diff_rect[1], diff_rect[2], diff_rect[3]
+                                            );
+                                            cropped_image_owned = Some(b64);
+                                            turn_crop_rect = Some(diff_rect);
+                                        } else {
+                                            screenshot_note = Some(format!(
+                                                "Screenshot diff: pixels changed around [{:.0},{:.0},{:.0},{:.0}] (full frame attached).",
+                                                diff_rect[0], diff_rect[1], diff_rect[2], diff_rect[3]
+                                            ));
+                                        }
+                                    }
+                                    PixelDiffResult::ChangedUnknown => {
+                                        screenshot_note = Some(
+                                            "Screenshot diff: frame changed or resized (full frame attached).".into(),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Some(coords_str) = req.strip_prefix("__crop__:") {
+                            if let Some(crop_rect) = parse_norm_rect_csv(coords_str) {
+                                if let Some(b64) = capture.image_base64.as_deref().and_then(|img| {
+                                    crop_jpeg_base64_normalized(
+                                        img,
+                                        crop_rect,
+                                        capture.image_pixel_width,
+                                        capture.image_pixel_height,
+                                    )
+                                }) {
+                                    println!(
+                                        "[Screenshot] cropped to [{:.0},{:.0},{:.0},{:.0}]",
+                                        crop_rect[0], crop_rect[1], crop_rect[2], crop_rect[3]
+                                    );
+                                    cropped_image_owned = Some(b64);
+                                    turn_crop_rect = Some(crop_rect);
+                                }
+                            }
+                        } else if let Some(target_tok) = req.strip_prefix("__crop_target__:") {
+                            let visual_targets_tmp = crate::ui_tars::select_visual_targets(
+                                capture,
+                                &state_snapshot,
+                                active_instruction,
+                            );
+                            if let Some(crop_rect) = resolve_target_crop_norm(
+                                target_tok,
+                                capture,
+                                &state_snapshot,
+                                &visual_targets_tmp,
+                            ) {
+                                if let Some(b64) = capture.image_base64.as_deref().and_then(|img| {
+                                    crop_jpeg_base64_normalized(
+                                        img,
+                                        crop_rect,
+                                        capture.image_pixel_width,
+                                        capture.image_pixel_height,
+                                    )
+                                }) {
+                                    println!(
+                                        "[Screenshot] cropped target `{target_tok}` to [{:.0},{:.0},{:.0},{:.0}]",
+                                        crop_rect[0], crop_rect[1], crop_rect[2], crop_rect[3]
+                                    );
+                                    cropped_image_owned = Some(b64);
+                                    turn_crop_rect = Some(crop_rect);
+                                }
+                            }
+                        }
+                    }
+                    if capture.image_base64.is_some() {
+                        last_seen_capture = Some(capture.clone());
+                    }
+                }
+                active_crop_rect = turn_crop_rect;
+                let image: Option<&str> = if visual_needed_before_capture {
+                    if screenshot_note.as_deref().is_some_and(|n| n.contains("No visual change")) {
+                        None
+                    } else {
+                        cropped_image_owned
+                            .as_deref()
+                            .or(capture.image_base64.as_deref())
+                    }
+                } else {
+                    None
+                };
+                if visual_needed_before_capture && image.is_none() && !single_loop_mode {
+                    return Err(crate::llm::LlmError::Provider(
+                        "UI-TARS screenshot image is unavailable".into(),
+                    ));
+                }
                 // Observation ablation: preserve the screenshot while optionally
                 // withholding OCR detections and the accessibility tree from the VLM.
-                let mut visual_capture = (*capture).clone();
+                let mut visual_capture = capture.clone();
                 let mut visual_snapshot = state_snapshot.clone();
                 if vlm_observation_mode == VlmObservationMode::ScreenshotOnly {
                     visual_capture.ocr_elements.clear();
@@ -669,6 +798,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let ax_controls = crate::ui_tars::format_ax_controls(&visual_snapshot);
                 if !ax_controls.is_empty() {
                     prompt = format!("{prompt}\nAXControls: {ax_controls}");
+                }
+                if let Some(note) = screenshot_note.as_deref() {
+                    prompt = format!("{prompt}\n{note}");
+                }
+                if let Some([cx1, cy1, cx2, cy2]) = active_crop_rect {
+                    prompt = format!(
+                        "{prompt}\nCropped view: full-window region [{cx1:.0},{cy1:.0},{cx2:.0},{cy2:.0}] (0..1000). Emit pointer coordinates relative to this crop (0..1000); they will be auto-mapped back to the full window."
+                    );
                 }
                 if let Some(effect) = last_error
                     .as_deref()
@@ -702,14 +839,31 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let has_tool_calls = !response.tool_calls.is_empty();
                 let tool_script = crate::ui_tars::tool_calls_are_script(&response.tool_calls);
                 let trimmed_lower = raw_output.trim().to_ascii_lowercase();
-                if (trimmed_lower.starts_with("check ")
-                    || trimmed_lower == "screenshot"
-                    || trimmed_lower.starts_with("screenshot "))
+                let is_screenshot_cmd =
+                    trimmed_lower == "screenshot" || trimmed_lower.starts_with("screenshot ");
+                let is_special_screenshot =
+                    is_screenshot_cmd && crate::script::is_special_screenshot_command(&raw_output);
+                let is_visual_check_request =
+                    trimmed_lower.starts_with("check ") || is_screenshot_cmd;
+                if is_visual_check_request
+                    && !is_special_screenshot
                     && !has_tool_calls
+                    && image.is_some()
                 {
                     let msg = "DUPLICATE_VISUAL_CHECK: You already requested a visual check on the current screenshot. Inspect the attached screenshot now and emit ONLY the missing/repair actions starting with a `# plan:` comment. If you cannot proceed, emit `ask <short question>` instead of `done`."
                         .to_string();
                     return Err(crate::llm::LlmError::InvalidJson(msg));
+                }
+                let mut parse_capture = visual_capture.clone();
+                if let Some([cx1, cy1, cx2, cy2]) = active_crop_rect {
+                    let crop_w = ((cx2 - cx1).max(1.0) / 1000.0) * visual_capture.window_width;
+                    let crop_h = ((cy2 - cy1).max(1.0) / 1000.0) * visual_capture.window_height;
+                    parse_capture.window_x =
+                        visual_capture.window_x + (cx1 / 1000.0) * visual_capture.window_width;
+                    parse_capture.window_y =
+                        visual_capture.window_y + (cy1 / 1000.0) * visual_capture.window_height;
+                    parse_capture.window_width = crop_w;
+                    parse_capture.window_height = crop_h;
                 }
                 let non_trivial_lines = crate::script::count_script_lines(&raw_output);
                 let is_multiline_reply = trimmed_lower.starts_with("reply ");
@@ -717,12 +871,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                     .lines()
                     .any(|line| line.trim_start().starts_with('#'));
                 if tool_script
+                    || is_special_screenshot
+                    || (is_visual_check_request && image.is_none())
                     || (non_trivial_lines > 1 && !is_multiline_reply)
                     || (has_script_comments && !is_multiline_reply)
                 {
                     let (script, raw_script) = match crate::script::parse_script(
                         &raw_output,
-                        &visual_capture,
+                        &parse_capture,
                         &targets,
                     ) {
                         Ok(script) => (script, raw_output),
@@ -745,7 +901,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     .map_err(crate::llm::LlmError::InvalidJson)?
                             };
                             let retry_script =
-                                crate::script::parse_script(&retry_output, &visual_capture, &targets)
+                                crate::script::parse_script(&retry_output, &parse_capture, &targets)
                                     .map_err(crate::llm::LlmError::InvalidJson)?;
                             (retry_script, retry_output)
                         }
@@ -754,7 +910,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 }
                 let parsed = match crate::ui_tars::parse_ui_tars_response(
                     &raw_output,
-                    &visual_capture,
+                    &parse_capture,
                     &targets,
                 ) {
                     Ok(decision) => decision,
@@ -783,13 +939,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                             || crate::script::count_script_lines(&retry_output) > 1
                         {
                             let retry_script =
-                                crate::script::parse_script(&retry_output, &visual_capture, &targets)
+                                crate::script::parse_script(&retry_output, &parse_capture, &targets)
                                     .map_err(crate::llm::LlmError::InvalidJson)?;
                             return Ok(PlannedTurn::Script(retry_script, retry_output));
                         }
                         crate::ui_tars::parse_ui_tars_response(
                             &retry_output,
-                            &visual_capture,
+                            &parse_capture,
                             &targets,
                         )
                         .map_err(crate::llm::LlmError::InvalidJson)?
@@ -798,7 +954,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                 };
                 match parsed {
                     crate::ui_tars::UiTarsDecision::Finished(summary) => {
-                        Ok(PlannedTurn::Finished(summary, CompletionTier::Visual))
+                        let tier = if image.is_some() {
+                            CompletionTier::Visual
+                        } else {
+                            CompletionTier::Text
+                        };
+                        Ok(PlannedTurn::Finished(summary, tier))
                     }
                     crate::ui_tars::UiTarsDecision::HandBack(reason) => {
                         Ok(PlannedTurn::HandBack(reason))
@@ -1052,12 +1213,19 @@ pub async fn run_task_loop_with_ocr_and_router<
         let (plan_out, plan_model) = match plan_res {
             Ok(PlannedTurn::Ready(out, model)) => {
                 consecutive_waits = 0;
+                active_crop_rect = None;
                 (out, model)
             }
             Ok(PlannedTurn::Script(script, raw_script)) => {
                 consecutive_waits = 0;
                 let planned_len = script.lines.len();
-                let outcome = crate::script::run_script(exec, &script).await;
+                let outcome = crate::script::run_script_with_mark(
+                    exec,
+                    &script,
+                    Some(&mut marked_frame),
+                )
+                .await;
+                active_crop_rect = None;
                 let completed_ui_actions = script
                     .lines
                     .iter()
@@ -1096,13 +1264,19 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 outcome.completed_steps.len()
                             )
                         };
+                        let script_has_image = ocr_capture
+                            .as_ref()
+                            .is_some_and(|capture| capture.image_base64.is_some());
+                        let script_done_tier = if script_has_image {
+                            CompletionTier::Visual
+                        } else {
+                            CompletionTier::Text
+                        };
                         match completion_validator.validate(
                             active_instruction,
-                            CompletionTier::Visual,
+                            script_done_tier,
                             turn,
-                            ocr_capture
-                                .as_ref()
-                                .is_some_and(|capture| capture.image_base64.is_some()),
+                            script_has_image || exec.cache().current().is_some(),
                             ui_actions_taken,
                             visual_checkpoints_taken,
                             instruction_requires_visible_change(active_instruction),
@@ -1191,9 +1365,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                         }
                         continue;
                     }
-                    crate::script::ScriptStopReason::CheckPoint { capability, .. } => {
+                    crate::script::ScriptStopReason::CheckPoint { capability, expectation } => {
                         if capability == crate::script::CheckCapability::Visual {
-                            if completed_ui_actions == 0
+                            let is_special = expectation == "__diff__"
+                                || expectation.starts_with("__crop__:")
+                                || expectation.starts_with("__crop_target__:");
+                            if !is_special
+                                && completed_ui_actions == 0
                                 && consecutive_visual_checkpoints_no_progress >= 1
                             {
                                 last_error = Some(format!(
@@ -1202,10 +1380,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 continue;
                             }
                             visual_checkpoints_taken += 1;
-                            if completed_ui_actions == 0 {
+                            if completed_ui_actions == 0 && !is_special {
                                 consecutive_visual_checkpoints_no_progress += 1;
-                            } else {
+                            } else if completed_ui_actions > 0 {
                                 consecutive_visual_checkpoints_no_progress = 0;
+                            }
+                            if is_special {
+                                pending_screenshot_request = Some(expectation.clone());
                             }
                             force_visual_next_turn = true;
                         }
@@ -1244,16 +1425,27 @@ pub async fn run_task_loop_with_ocr_and_router<
                 continue;
             }
             Ok(PlannedTurn::HandBack(reason)) => {
-                println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
                 completion_validator.reset();
                 cfg.force_visual = false;
-                force_tier1_next_turn = true;
-                last_error = Some(if reason.is_empty() {
-                    "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls."
-                        .into()
+                if single_loop_mode {
+                    println!("[SingleLoop] Switching to lazy AX-only turn: {reason}");
+                    force_tier1_next_turn = false;
+                    last_error = Some(if reason.is_empty() {
+                        "Effect: switched to lazy AX-only turn (no screenshot attached). Call `screenshot` if visual inspection is needed."
+                            .into()
+                    } else {
+                        format!("Effect: switched to lazy AX-only turn ({reason}). Call `screenshot` if visual inspection is needed.")
+                    });
                 } else {
-                    format!("Effect: Tier 2 handed control back to Tier 1 ({reason}); continue using AX/DOM controls.")
-                });
+                    println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
+                    force_tier1_next_turn = true;
+                    last_error = Some(if reason.is_empty() {
+                        "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls."
+                            .into()
+                    } else {
+                        format!("Effect: Tier 2 handed control back to Tier 1 ({reason}); continue using AX/DOM controls.")
+                    });
+                }
                 continue;
             }
             Ok(PlannedTurn::Finished(summary, tier)) => {
@@ -2809,6 +3001,313 @@ fn capture_result_phase(
         Ok(_) => "success",
         Err(crate::bridge::BridgeError::Timeout(_)) => "timeout",
         Err(_) => "error",
+    }
+}
+
+
+fn parse_norm_rect_csv(csv: &str) -> Option<[f64; 4]> {
+    let parts: Vec<&str> = csv.split(',').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let vals = [
+        parts[0].trim().parse::<f64>().ok()?,
+        parts[1].trim().parse::<f64>().ok()?,
+        parts[2].trim().parse::<f64>().ok()?,
+        parts[3].trim().parse::<f64>().ok()?,
+    ];
+    if vals.iter().all(|v| v.is_finite() && (0.0..=1000.0).contains(v)) {
+        Some(vals)
+    } else {
+        None
+    }
+}
+
+fn rect_to_norm(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    capture: &crate::schema::VisionCapture,
+    pad: f64,
+) -> Option<[f64; 4]> {
+    if capture.window_width <= 0.0 || capture.window_height <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let x1 = (((x - capture.window_x) / capture.window_width) * 1000.0 - pad).clamp(0.0, 1000.0);
+    let y1 = (((y - capture.window_y) / capture.window_height) * 1000.0 - pad).clamp(0.0, 1000.0);
+    let x2 = (((x + w - capture.window_x) / capture.window_width) * 1000.0 + pad).clamp(0.0, 1000.0);
+    let y2 = (((y + h - capture.window_y) / capture.window_height) * 1000.0 + pad).clamp(0.0, 1000.0);
+    if x2 - x1 < 5.0 || y2 - y1 < 5.0 {
+        None
+    } else {
+        Some([x1, y1, x2, y2])
+    }
+}
+
+fn resolve_target_crop_norm(
+    token: &str,
+    capture: &crate::schema::VisionCapture,
+    snapshot: &crate::schema::UiSnapshot,
+    targets: &[crate::ui_tars::VisualTarget],
+) -> Option<[f64; 4]> {
+    if let Ok(index) = token.parse::<usize>() {
+        if targets.iter().any(|t| t.index == index) {
+            let el = capture.ocr_elements.get(index.checked_sub(1)?)?;
+            return rect_to_norm(el.x, el.y, el.width, el.height, capture, 24.0);
+        }
+        return None;
+    }
+    let el = snapshot.elements.iter().find(|e| e.id == token)?;
+    let bounds = el.bounds?;
+    rect_to_norm(bounds.x, bounds.y, bounds.width, bounds.height, capture, 16.0)
+}
+
+enum PixelDiffResult {
+    NoChange,
+    ChangedRegion([f64; 4]),
+    ChangedUnknown,
+}
+
+fn decode_jpeg_to_small_bmp(image_b64: &str, max_dim: u32, tag: &str) -> Option<Vec<u8>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let jpg_path = std::env::temp_dir().join(format!("skydive_diff_{tag}_{pid}_{ts}.jpg"));
+    let bmp_path = std::env::temp_dir().join(format!("skydive_diff_{tag}_{pid}_{ts}.bmp"));
+
+    let mut dec = Command::new("/usr/bin/base64")
+        .args(["-d", "-o", jpg_path.to_str()?])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = dec.stdin.take() {
+        stdin.write_all(image_b64.as_bytes()).ok()?;
+    }
+    if !dec.wait().ok()?.success() {
+        let _ = std::fs::remove_file(&jpg_path);
+        return None;
+    }
+
+    let status = Command::new("/usr/bin/sips")
+        .args([
+            "-s",
+            "format",
+            "bmp",
+            "-Z",
+            &max_dim.to_string(),
+            jpg_path.to_str()?,
+            "--out",
+            bmp_path.to_str()?,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    let _ = std::fs::remove_file(&jpg_path);
+    if !status.success() {
+        let _ = std::fs::remove_file(&bmp_path);
+        return None;
+    }
+
+    let bytes = std::fs::read(&bmp_path).ok();
+    let _ = std::fs::remove_file(&bmp_path);
+    bytes
+}
+
+fn parse_bmp_header(bytes: &[u8]) -> Option<(usize, usize, usize, usize, usize, bool)> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let raw_height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+    if width <= 0 || raw_height == 0 || (bpp != 24 && bpp != 32) {
+        return None;
+    }
+    let w = width as usize;
+    let h = raw_height.unsigned_abs() as usize;
+    let bottom_up = raw_height > 0;
+    let stride = ((w * bpp + 31) / 32) * 4;
+    let bytes_per_px = bpp / 8;
+    if bytes.len() < data_offset.checked_add(stride.checked_mul(h)?)? {
+        return None;
+    }
+    Some((data_offset, w, h, stride, bytes_per_px, bottom_up))
+}
+
+/// Computes a pixel-level bounding box diff between two `VisionCapture` frames.
+/// Downscales both frames to 320px max dimension via macOS built-in `/usr/bin/sips`
+/// so JPEG recompression noise is suppressed and comparison takes < 1 ms in pure Rust.
+fn compute_pixel_diff_crop_norm(
+    before: &crate::schema::VisionCapture,
+    after: &crate::schema::VisionCapture,
+) -> PixelDiffResult {
+    let (Some(b_img), Some(a_img)) = (before.image_base64.as_deref(), after.image_base64.as_deref())
+    else {
+        return PixelDiffResult::ChangedUnknown;
+    };
+    if b_img == a_img {
+        return PixelDiffResult::NoChange;
+    }
+    let (Some(b_bmp), Some(a_bmp)) = (
+        decode_jpeg_to_small_bmp(b_img, 320, "before"),
+        decode_jpeg_to_small_bmp(a_img, 320, "after"),
+    ) else {
+        return PixelDiffResult::ChangedUnknown;
+    };
+    let (Some((b_off, bw, bh, b_stride, b_px, b_up)), Some((a_off, aw, ah, a_stride, a_px, a_up))) =
+        (parse_bmp_header(&b_bmp), parse_bmp_header(&a_bmp))
+    else {
+        return PixelDiffResult::ChangedUnknown;
+    };
+    if bw != aw || bh != ah || b_px != a_px {
+        return PixelDiffResult::ChangedUnknown;
+    }
+
+    const PIXEL_DIFF_THRESHOLD: i32 = 36;
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut changed = 0usize;
+
+    for y in 0..bh {
+        let b_row = b_off + (if b_up { bh - 1 - y } else { y }) * b_stride;
+        let a_row = a_off + (if a_up { ah - 1 - y } else { y }) * a_stride;
+        for x in 0..bw {
+            let bi = b_row + x * b_px;
+            let ai = a_row + x * a_px;
+            let mut delta = (b_bmp[bi] as i32 - a_bmp[ai] as i32).abs()
+                + (b_bmp[bi + 1] as i32 - a_bmp[ai + 1] as i32).abs()
+                + (b_bmp[bi + 2] as i32 - a_bmp[ai + 2] as i32).abs();
+            if b_px == 4 {
+                delta += (b_bmp[bi + 3] as i32 - a_bmp[ai + 3] as i32).abs();
+            }
+            if delta > PIXEL_DIFF_THRESHOLD {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                changed += 1;
+            }
+        }
+    }
+
+    if changed == 0 {
+        return PixelDiffResult::NoChange;
+    }
+
+    let pad = 28.0;
+    let x1 = ((min_x as f64 / bw as f64) * 1000.0 - pad).clamp(0.0, 1000.0);
+    let y1 = ((min_y as f64 / bh as f64) * 1000.0 - pad).clamp(0.0, 1000.0);
+    let x2 = (((max_x + 1) as f64 / bw as f64) * 1000.0 + pad).clamp(0.0, 1000.0);
+    let y2 = (((max_y + 1) as f64 / bh as f64) * 1000.0 + pad).clamp(0.0, 1000.0);
+    if x2 - x1 < 8.0 || y2 - y1 < 8.0 {
+        PixelDiffResult::ChangedUnknown
+    } else {
+        PixelDiffResult::ChangedRegion([x1, y1, x2, y2])
+    }
+}
+
+/// Crops a base64-encoded JPEG image to a normalized `0..1000` rectangle using macOS built-in
+/// `/usr/bin/base64` and `/usr/bin/sips` (zero extra Cargo dependencies).
+fn crop_jpeg_base64_normalized(
+    image_b64: &str,
+    crop_norm: [f64; 4],
+    pixel_w: f64,
+    pixel_h: f64,
+) -> Option<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if pixel_w <= 0.0 || pixel_h <= 0.0 {
+        return None;
+    }
+    let [nx1, ny1, nx2, ny2] = crop_norm;
+    let x1 = nx1.clamp(0.0, 1000.0);
+    let y1 = ny1.clamp(0.0, 1000.0);
+    let x2 = nx2.clamp(0.0, 1000.0);
+    let y2 = ny2.clamp(0.0, 1000.0);
+    let px = ((x1 / 1000.0) * pixel_w).round() as i64;
+    let py = ((y1 / 1000.0) * pixel_h).round() as i64;
+    let pw = (((x2 - x1) / 1000.0) * pixel_w).round() as i64;
+    let ph = (((y2 - y1) / 1000.0) * pixel_h).round() as i64;
+    if pw < 8 || ph < 8 {
+        return None;
+    }
+
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let in_path = std::env::temp_dir().join(format!("skydive_crop_in_{pid}_{ts}.jpg"));
+    let out_path = std::env::temp_dir().join(format!("skydive_crop_out_{pid}_{ts}.jpg"));
+
+    let mut dec = Command::new("/usr/bin/base64")
+        .args(["-d", "-o", in_path.to_str()?])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = dec.stdin.take() {
+        stdin.write_all(image_b64.as_bytes()).ok()?;
+    }
+    if !dec.wait().ok()?.success() {
+        let _ = std::fs::remove_file(&in_path);
+        return None;
+    }
+
+    let status = Command::new("/usr/bin/sips")
+        .args([
+            "--cropOffset",
+            &py.max(0).to_string(),
+            &px.max(0).to_string(),
+            "--cropToHeightWidth",
+            &ph.max(8).to_string(),
+            &pw.max(8).to_string(),
+            in_path.to_str()?,
+            "--out",
+            out_path.to_str()?,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    let _ = std::fs::remove_file(&in_path);
+    if !status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        return None;
+    }
+
+    let enc = Command::new("/usr/bin/base64")
+        .args(["-i", out_path.to_str()?])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let _ = std::fs::remove_file(&out_path);
+    if !enc.status.success() {
+        return None;
+    }
+    let b64: String = String::from_utf8(enc.stdout)
+        .ok()?
+        .lines()
+        .collect::<Vec<_>>()
+        .join("");
+    if b64.is_empty() {
+        None
+    } else {
+        Some(b64)
     }
 }
 

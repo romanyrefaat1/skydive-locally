@@ -14,3 +14,4 @@ pub mod state;
 pub mod trace;
 pub mod ui_tars;
 pub mod voice;
+pub mod risk_gate;

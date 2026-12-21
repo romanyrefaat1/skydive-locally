@@ -17,6 +17,7 @@ pub enum CheckCapability {
 pub enum ScriptStmt {
     Action(Action),
     Wait(Duration),
+    ScreenshotMark,
     Check {
         capability: CheckCapability,
         expectation: String,
@@ -185,6 +186,19 @@ fn parse_script_line(
     capture: &VisionCapture,
     targets: &[VisualTarget],
 ) -> Result<ScriptStmt, String> {
+    if let Some(rest) = line.strip_prefix("confirm ").or_else(|| line.strip_prefix("Confirm ")) {
+        let mut stmt = parse_script_line(rest.trim(), capture, targets)?;
+        if let ScriptStmt::Action(ref mut action) = stmt {
+            action
+                .params
+                .insert("requires_confirmation".into(), serde_json::json!(true));
+            action.params.insert(
+                "confirmation_reason".into(),
+                serde_json::json!("Model flagged this step as requiring confirmation"),
+            );
+        }
+        return Ok(stmt);
+    }
     let command = line.split_whitespace().next().unwrap_or_default();
     if !crate::ui_tars::is_script_command(command) {
         return Err(format!(
@@ -194,19 +208,32 @@ fn parse_script_line(
     }
     let lower = line.to_ascii_lowercase();
     if lower == "screenshot" || lower.starts_with("screenshot ") {
-        let expectation = if lower == "screenshot" {
-            "inspect current screen state".to_string()
+        let raw_arg = if lower == "screenshot" {
+            ""
         } else {
-            let reason = line["screenshot".len()..]
+            line["screenshot".len()..]
                 .trim()
                 .trim_matches('"')
                 .trim_matches('\'')
-                .trim();
-            if reason.is_empty() {
-                "inspect current screen state".to_string()
-            } else {
-                reason.to_string()
-            }
+                .trim()
+        };
+        let arg_lower = raw_arg.to_ascii_lowercase();
+        if arg_lower == "mark" {
+            return Ok(ScriptStmt::ScreenshotMark);
+        }
+        let expectation = if raw_arg.is_empty() {
+            "inspect current screen state".to_string()
+        } else if arg_lower == "diff" {
+            "__diff__".to_string()
+        } else if let Some(coords) = parse_screenshot_crop_coords(raw_arg) {
+            format!(
+                "__crop__:{:.1},{:.1},{:.1},{:.1}",
+                coords[0], coords[1], coords[2], coords[3]
+            )
+        } else if is_screenshot_target_token(raw_arg, targets) {
+            format!("__crop_target__:{raw_arg}")
+        } else {
+            raw_arg.to_string()
         };
         return Ok(ScriptStmt::Check {
             capability: CheckCapability::Visual,
@@ -247,6 +274,59 @@ fn parse_script_line(
             "`{command}` is a one-shot decision and cannot appear inside a script"
         )),
     }
+}
+
+/// Returns true when a `screenshot ...` command requests a mark, diff, or crop
+/// (which should never be suppressed as a duplicate full-window visual check).
+pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("screenshot ") else {
+        return false;
+    };
+    let arg = rest.trim().trim_matches('"').trim_matches('\'').trim();
+    if arg == "mark" || arg == "diff" {
+        return true;
+    }
+    if parse_screenshot_crop_coords(arg).is_some() {
+        return true;
+    }
+    // Single token without spaces: likely an AX ID (e.g. el_...) or OCR target index (e.g. 12)
+    !arg.is_empty()
+        && !arg.contains(char::is_whitespace)
+        && (arg.chars().all(|c| c.is_ascii_digit())
+            || arg.starts_with("el_")
+            || arg.starts_with("ax_"))
+}
+
+fn parse_screenshot_crop_coords(raw: &str) -> Option<[f64; 4]> {
+    let parts: Vec<&str> = raw.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|s| !s.is_empty()).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let x1 = parts[0].parse::<f64>().ok()?;
+    let y1 = parts[1].parse::<f64>().ok()?;
+    let x2 = parts[2].parse::<f64>().ok()?;
+    let y2 = parts[3].parse::<f64>().ok()?;
+    if ![x1, y1, x2, y2].iter().all(|v| v.is_finite() && (0.0..=1000.0).contains(v)) {
+        return None;
+    }
+    let (lo_x, hi_x) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+    let (lo_y, hi_y) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+    if hi_x - lo_x < 5.0 || hi_y - lo_y < 5.0 {
+        return None;
+    }
+    Some([lo_x, lo_y, hi_x, hi_y])
+}
+
+fn is_screenshot_target_token(raw: &str, targets: &[VisualTarget]) -> bool {
+    if raw.is_empty() || raw.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Ok(idx) = raw.parse::<usize>() {
+        return targets.iter().any(|t| t.index == idx);
+    }
+    raw.starts_with("el_") || raw.starts_with("ax_")
 }
 
 fn element_label(el: &UiElement) -> Option<&str> {
@@ -301,6 +381,14 @@ pub async fn run_script<B: NativeBridge>(
     exec: &mut AgentExecutor<B>,
     script: &SkydiveScript,
 ) -> ScriptOutcome {
+    run_script_with_mark(exec, script, None).await
+}
+
+pub async fn run_script_with_mark<B: NativeBridge>(
+    exec: &mut AgentExecutor<B>,
+    script: &SkydiveScript,
+    mut marked_frame: Option<&mut Option<VisionCapture>>,
+) -> ScriptOutcome {
     let mut completed_steps = Vec::new();
     let total = script.lines.len();
     let initial_labels: HashMap<String, (String, String)> = exec
@@ -348,6 +436,36 @@ pub async fn run_script<B: NativeBridge>(
                 tokio::time::sleep(*duration).await;
                 completed_steps.push(item.raw.clone());
             }
+            ScriptStmt::ScreenshotMark => {
+                if let Some(slot) = marked_frame.as_deref_mut() {
+                    let target_pid = exec.cache().current().map(|snapshot| snapshot.pid);
+                    match exec
+                        .bridge()
+                        .capture_ocr_for_pid_with_image_timeout(
+                            true,
+                            target_pid,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                    {
+                        Ok(capture) => {
+                            println!("[Screenshot] Marked baseline frame");
+                            *slot = Some(capture);
+                        }
+                        Err(error) => {
+                            return ScriptOutcome {
+                                completed_steps,
+                                stop_reason: ScriptStopReason::ActionFailed {
+                                    error: format!("screenshot mark failed: {error}"),
+                                },
+                                stopped_at_line: Some(item.line_number),
+                                remaining_lines: remaining(idx),
+                            };
+                        }
+                    }
+                }
+                completed_steps.push(item.raw.clone());
+            }
             ScriptStmt::Check {
                 capability,
                 expectation,
@@ -364,6 +482,41 @@ pub async fn run_script<B: NativeBridge>(
             }
             ScriptStmt::Action(action) => {
                 let mut resolved_action = action.clone();
+                if resolved_action.action == ActionType::OpenApp {
+                    if let Some(target_raw) = resolved_action
+                        .params
+                        .get("open_target")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    {
+                        let matched_bundle = crate::router::cached_list_apps(exec.bridge())
+                            .await
+                            .ok()
+                            .and_then(|apps| crate::router::match_installed_app(&target_raw, &apps))
+                            .map(|app| app.bundle_id);
+                        if let Some(bundle_id) = matched_bundle {
+                            println!(
+                                "[Open] Matched installed app '{}' -> {}",
+                                target_raw, bundle_id
+                            );
+                            resolved_action.target = crate::schema::ActionTarget::App { bundle_id };
+                            resolved_action.params.remove("open_target");
+                        } else if let Some(direct_url) = crate::router::extract_web_url(&target_raw) {
+                            println!(
+                                "[Open] Matched direct URL '{}' -> {}",
+                                target_raw, direct_url
+                            );
+                            resolved_action.action = ActionType::OpenUrl;
+                            resolved_action.target = crate::schema::ActionTarget::App {
+                                bundle_id: "com.apple.Safari".into(),
+                            };
+                            resolved_action.params.remove("open_target");
+                            resolved_action
+                                .params
+                                .insert("url".into(), serde_json::json!(direct_url));
+                        }
+                    }
+                }
                 if let Some(snapshot) = exec.cache().current() {
                     if let Err(error) = validate_and_rebind_press_target(
                         &mut resolved_action,
@@ -378,6 +531,8 @@ pub async fn run_script<B: NativeBridge>(
                         };
                     }
                 }
+                let mut resolved_action = resolved_action;
+                crate::risk_gate::annotate_if_risky(&mut resolved_action, exec.cache().current()).await;
                 let result = exec.execute(resolved_action).await;
                 if !result.success || !result.verified {
                     let error = result
