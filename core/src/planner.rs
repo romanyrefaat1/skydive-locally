@@ -45,8 +45,8 @@ done
 Rules:
 - Use exact IDs from <ACTIONABLE_AX_ELEMENTS> (press/type). Never invent IDs.
 - Use `open <target>` for any app or website (including switching to apps listed in <VISIBLE_WINDOWS>); NEVER use `escalate` just to switch apps. It checks installed apps first and opens the top organic Google result if not installed.
-- Never type webpage text into "smart search field"; use type focused <text> or escalate.
-- Never press an input/textarea already marked focused (and never click a tab matching the current window title when a text area is focused); type directly or output done.
+- For every text insertion, use `type <element_id|focused> <text>`. Prefer the listed AX/DOM ID for the intended editable input; use `focused` only when the focused element is a real editable text control. Never infer an input from a focused container or browser chrome.
+- Never press an input/textarea already marked focused (and never click a tab matching the current window title when a text area is focused); type directly into that editor using its ID or `focused`.
 - When summarizing/rewriting content from the current page to save or paste in another app, call `writing_llm <task>` BEFORE leaving the source page so it generates in the background while you navigate.
 - Execute directly for navigation, clicks, scrolling, reading, or user-provided text; if the user tells you to generate, randomize, or pick values yourself (e.g. "random", "sample", "your taste", "make them up"), invent realistic values (never *_here placeholders) and fill them without asking again.
 - Typing into a search box or form field does NOT submit it; emit `key return` (or press the Submit/Search button) afterwards when submitting is needed.

@@ -243,13 +243,26 @@ public final class NativeActionExecutor {
         case "type_text":
             let text = action.params?["text"]?.stringValue ?? ""
             let mode = action.params?["mode"]?.stringValue ?? "append"
+            guard let id = action.target.id, !id.isEmpty else {
+                throw NativeActionError.invalidParams("type_text requires a validated AX/DOM text-input target")
+            }
+            guard let targetDTO = observer.elementDTO(for: id) else {
+                throw NativeActionError.targetNotFound(id)
+            }
+            guard targetDTO.enabled, isTextInputRole(targetDTO.role) else {
+                throw NativeActionError.invalidParams("Target role \(targetDTO.role) is not an enabled text input")
+            }
+            guard observer.element(for: id) != nil || targetDTO.focused || targetDTO.bounds.map({ $0.width > 1 && $0.height > 1 }) == true else {
+                throw NativeActionError.invalidParams("Text input target has no usable on-screen bounds")
+            }
             var resolvedEl: AXUIElement? = nil
-            if let id = action.target.id, !id.isEmpty, observer.element(for: id) == nil,
-               let dto = observer.elementDTO(for: id), let b = dto.bounds, b.width > 1, b.height > 1 {
-                let speed = resolvedMouseSpeed(action.params?["speed"]?.numberValue)
-                try postMouseClick(x: b.x + b.width / 2.0, y: b.y + b.height / 2.0, rightButton: false, clicks: 1, speed: speed)
-                usleep(80_000)
-            } else if let id = action.target.id, !id.isEmpty, let el = observer.element(for: id) {
+            if observer.element(for: id) == nil {
+                if !targetDTO.focused, let b = targetDTO.bounds, b.width > 1, b.height > 1 {
+                    let speed = resolvedMouseSpeed(action.params?["speed"]?.numberValue)
+                    try postMouseClick(x: b.x + b.width / 2.0, y: b.y + b.height / 2.0, rightButton: false, clicks: 1, speed: speed)
+                    usleep(80_000)
+                }
+            } else if let el = observer.element(for: id) {
                 resolvedEl = el
                 _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 var settable: DarwinBoolean = false
@@ -268,7 +281,7 @@ public final class NativeActionExecutor {
                         return text
                     }
                 }
-                if let center = elementCenter(el) {
+                if !targetDTO.focused, let center = elementCenter(el) {
                     try? postMouseClick(x: center.x, y: center.y, rightButton: false, clicks: 1)
                     usleep(60_000)
                 }
@@ -470,6 +483,16 @@ public final class NativeActionExecutor {
             return nil
         }
         return CGPoint(x: pt.x + sz.width / 2.0, y: pt.y + sz.height / 2.0)
+    }
+
+    private func isTextInputRole(_ role: String) -> Bool {
+        switch role {
+        case "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField",
+             "DOM:input", "DOM:textarea", "DOM:textbox", "DOM:searchbox", "DOM:combobox":
+            return true
+        default:
+            return false
+        }
     }
 
     private func findFocusedOrBestInputElement() -> AXUIElement? {

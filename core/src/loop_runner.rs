@@ -1318,8 +1318,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                                         replans,
                                     };
                                 }
+                                cfg.force_visual = true;
+                                force_visual_next_turn = true;
                                 last_error = Some(format!(
-                                    "Effect: do not output done yet. This is a visible-change task. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. Add the missing requested content, then run check visual and inspect the fresh screenshot: {active_instruction}"
+                                    "Effect: do not output done yet. This is a visible-change task. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. Re-observe with a fresh screenshot, repair the missing content, then run check visual and inspect the result: {active_instruction}"
                                 ));
                                 continue;
                             }
@@ -1342,6 +1344,8 @@ pub async fn run_task_loop_with_ocr_and_router<
                         };
                     }
                     crate::script::ScriptStopReason::ActionFailed { .. } => {
+                        cfg.force_visual = true;
+                        force_visual_next_turn = true;
                         replans += 1;
                         if last_error.as_deref() == Some(feedback.as_str()) {
                             return TaskOutcome {
@@ -2366,6 +2370,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                         steps_taken,
                         replans,
                     };
+                }
+                if action.action == ActionType::TypeText {
+                    cfg.force_visual = true;
+                    force_visual_next_turn = true;
                 }
                 last_error = Some(action_error);
                 // Refresh state immediately so the next plan sees the real post-failure UI.

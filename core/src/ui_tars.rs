@@ -2,7 +2,7 @@ use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::executor::AgentExecutor;
 use crate::llm::{VlmClient, VlmToolCall};
 use crate::loop_runner::TaskOutcome;
-use crate::schema::{Action, ActionTarget, ActionType, UiSnapshot, VisionCapture};
+use crate::schema::{Action, ActionTarget, ActionType, UiElement, UiSnapshot, VisionCapture};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -49,7 +49,7 @@ const SCRIPT_COMMANDS: &[ScriptCommandSpec] = &[
     },
     ScriptCommandSpec {
         name: "type",
-        syntax: "type TEXT",
+        syntax: "type PLACE TEXT (PLACE is a listed AX/DOM input ID or focused)",
     },
     ScriptCommandSpec {
         name: "wait",
@@ -95,11 +95,11 @@ Example multi-line script (start multi-step scripts with a brief `# plan:` comme
 # plan: select tool, perform action, enter label, verify visually
 press ax_tool_id
 drag 150 300 300 400
-type Label
+type focused Label
 Script statements: {SCRIPT_COMMANDS}
 Single-line decisions (not script statements): reply TEXT | ask TEXT | watch CONDITION | tier1 [REASON]
 Command preconditions:
-- `type TEXT` ONLY sends keystrokes to an already-active text cursor/input field; it does NOT click or open editing mode. To label a drawn shape on a canvas, first `double X Y` inside the shape center (or select a Text tool and `click X Y`), then `type TEXT`, then `key escape` to exit text editing before selecting the next tool.
+- `type PLACE TEXT` inserts text into the selected editable destination. PLACE must be a listed AX/DOM text-input ID or `focused` when a real editable input is focused. The runtime refuses arbitrary focused containers. To label a drawn shape, activate its text tool and click inside the shape before `type focused TEXT`, then press Escape.
 - `screenshot [mark|diff|AX_ID|N|X1 Y1 X2 Y2|REASON]` or `check visual "..." ` controls screenshots: `screenshot` takes a full window image; `screenshot mark` saves a baseline frame without pausing a script; `screenshot diff` returns only the changed region since `mark` (or the last screenshot); `screenshot AX_ID|N` or `screenshot X1 Y1 X2 Y2` crops to that element/box (emit pointer coords relative to the crop `0..1000` — they are auto-mapped back to the full window). Request one when AX data is insufficient, multiple targets look ambiguous, spatial layout/geometry matters, an action had unexpected results, or you need to verify a visual change before `done`. When you resume after a checkpoint, NEVER repeat a standalone `screenshot` or `check visual` without acting first, and NEVER redraw shapes/arrows that are already visible — start with a `# ...` diagnosis comment naming what is missing, emit ONLY the repair actions, or emit `done` if complete.
 N and M must be listed target numbers. X and Y are normalized coordinates from 0..1000 relative to the current window (OCR targets include [x1,y1,x2,y2] bounds in the same 0..1000 space). Coordinates outside 0..1000 or non-finite coordinates are invalid and will be rejected; never rely on clamping. For drawing, keep every endpoint at least 20 normalized units inside the window edges; resize or reposition the layout when needed rather than drawing partially off-window. For blank-space, canvas, board, or icon-only targets without a numbered region, use coordinates. Use reply TEXT to answer a question about the screen without clicking. Use done only when the task is complete.
 For simple clicks, emit a single line. For predictable multi-step visual workflows (such as drawing a diagram with shapes, arrows, and labels), emit a multi-line script ending with `check visual "..." ` (to pause and inspect the fresh screenshot) or `done`. If a step fails or a checkpoint is reached, you will receive the updated screenshot and execution feedback. You stay in screenshot mode until you output tier1, done, reply, or ask. Use press AX_ID (from AXControls) whenever the button or tool you need has a clean AX label — prefer press over garbled OCR targets. Never use reply to ask a question or announce your plan — reply ends the task immediately; use ask TEXT only when truly blocked. For drawing or diagram tasks on whiteboards/canvases, never refuse with "I cannot draw" and never ask clarifying questions on broad requests (e.g. draw alongside any existing shapes in an empty area using simple sensible defaults like Client -> API -> Server): before each drag, verify the right drawing tool is active (not a select/pan tool) — use press AX_ID from AXControls if listed, click its toolbar icon, or press the shortcut label visibly shown on that button; drag in the open blank canvas area away from top toolbars AND left/right inspector panels (when a left panel is open, start at x >= 220), drag diagonally with both non-zero width AND height (x1 != x2 and y1 != y2) for 2D shapes, then `double` the shape center (or use a Text tool + `click`) before `type` for each label and finish the label with `key escape`. For diagrams with labeled shapes, use a visual checkpoint after the drawing pass and verify each label's placement before declaring completion. In the target list, plain OCR label bounds describe the text glyphs; a matching `[box] <label>` target describes the detected enclosing shape bounds. Treat these as separate geometries. Verify that each label is inside its intended shape and visually centered; if not, repair only the misplaced label or connector without recreating completed shapes. For ongoing visual tasks (games, canvases, boards, drag-and-drop) that depend on another person, another app state, or an external event, keep using screenshots and output watch CONDITION so the runtime waits for a relevant screen change and comes straight back to you without dropping to text mode. For solo drawing tasks, never use watch, tier1, or done mid-task — keep acting until ALL requested shapes, arrows, and labels are visibly drawn on screen. Once the visual part is genuinely complete or the screen is normal text/form controls (search, feed, typing, buttons) that do not need screenshots, output tier1 [REASON] to hand control back to the fast text planner. Use watch only after the action just taken has been verified by a fresh screenshot. Use done only for a genuinely completed one-shot task or when the user explicitly ends the interaction. For requests to create, draw, build, add, extend, edit, or otherwise modify visible UI content, treat the current screen as the starting baseline, not proof that the new request is complete. Identify every requested deliverable and compare it against the current screen. Existing content satisfies only requirements it visibly meets; a partial diagram does not satisfy a request to extend it. For visual modifications, perform the edits, then use a visual checkpoint and inspect the fresh screenshot against the requested deliverables before emitting done. Do not target browser tabs or address bars. Use type for text specified by the user, visible in the task context, short diagram labels, OR to compose original text when the user asks you to write/draft/summarize a post, message, email, or note on a topic (never click Send/Post/Publish unless explicitly requested). Use key only for a necessary, ordinary shortcut, and never use it to bypass a confirmation. Use scroll only when the requested target is not currently visible. Use wait only while a visible transition is still in progress. If a target is ambiguous or you are unsure how to proceed, return wait only if the screen is loading, use coordinates if visually grounded, or emit `ask <short question>` instead of `done`. After 3 consecutive questions with no progress, emit `reply <why you cannot complete it and what you currently see on screen>`. After an action, do not claim success until the updated screen supports it."#;
@@ -107,7 +107,7 @@ For simple clicks, emit a single line. For predictable multi-step visual workflo
 const HOSTED_SYSTEM_PROMPT: &str = r#"Use only the function tools supplied with this request. For multi-step tasks, request multiple tool calls in the exact order they should be executed. Do not emit raw SkydiveScript, command strings, JSON, headings, or explanatory prose.
 The function tool schemas describe the available actions and the currently valid accessibility IDs and visual target numbers. Use those exact target values; do not invent IDs or target numbers. Coordinate tools accept normalized window coordinates from 0 to 1000. Keep drawing endpoints at least 20 normalized units inside the window edges and keep drawn objects away from toolbars and inspector panels.
 Action preconditions:
-- `type(text)` ONLY types into an already-active text cursor/input field; it does NOT click or open editing mode. To label a shape, activate its drawing or text tool, position the cursor inside the shape with `click_coordinates(kind="double", ...)` (or use the text tool with a normal coordinate click), call `type(text)`, then call `key(keys="escape")` before selecting the next tool.
+- Use `type(place,text)` for all text insertion. PLACE must be a listed AX/DOM text-input ID, or `focused` only when an editable input is actually focused. Never target a generic container. For a shape label, activate the text tool and click the intended location before typing with `focused`.
 - `screenshot(reason)` or `check_visual(expectation)` ends the current action batch and requests a fresh screenshot. On the next turn, inspect that screenshot, do NOT repeat completed actions, and call only the tools needed to repair what's missing or wrong. Do not call screenshot/check_visual twice in a row without performing repair actions.
 - Use `check_ax(expectation)` when the relevant state is best verified through accessibility information.
 For simple tasks, call one relevant tool. For predictable multi-step visual tasks (such as diagrams with shapes, arrows, and labels), request an ordered sequence of tool calls and finish with `check_visual` or `done`. Verify the correct drawing tool is active before dragging. For 2D shapes, use non-zero width and height. For solo drawing tasks, do not call `watch` or `tier1` mid-task. Use `watch` only when progress depends on an external event or another actor. Use `tier1` only when the visual part is complete and the fast text planner should continue. Use `ask` only when genuinely blocked. Never use a shortcut to bypass a confirmation. After an action, do not claim success until the updated screen supports it."#;
@@ -146,46 +146,44 @@ pub struct VisualTarget {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UiTarsActionConstraints {
     pub ax_ids: Vec<String>,
+    pub text_input_ids: Vec<String>,
     pub target_numbers: Vec<usize>,
 }
 
+fn observed_target_id(element: &UiElement) -> Option<String> {
+    let label = element.title.as_deref().or(element.label.as_deref()).unwrap_or("").trim();
+    let id = element.id.trim();
+    if label.is_empty() || is_browser_chrome_label(label) || id.is_empty() || id.chars().any(char::is_whitespace) {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
 pub fn build_action_constraints(
     snapshot: &UiSnapshot,
     targets: &[VisualTarget],
 ) -> UiTarsActionConstraints {
-    let ax_ids = snapshot
-        .elements
-        .iter()
-        .filter(|element| {
-            element.enabled
-                && element.actions.iter().any(|action| {
-                    action.eq_ignore_ascii_case("AXPress") || action.eq_ignore_ascii_case("press")
-                })
-        })
-        .filter_map(|element| {
-            let label = element
-                .title
-                .as_deref()
-                .or(element.label.as_deref())
-                .unwrap_or("")
-                .trim();
-            let id = element.id.trim();
-            if label.is_empty()
-                || is_browser_chrome_label(label)
-                || id.is_empty()
-                || id.chars().any(char::is_whitespace)
-            {
-                None
-            } else {
-                Some(id.to_string())
-            }
-        })
+    let ax_ids = snapshot.elements.iter()
+        .filter(|element| element.enabled && element.actions.iter().any(|action| {
+            action.eq_ignore_ascii_case("AXPress") || action.eq_ignore_ascii_case("press")
+        }))
+        .filter_map(observed_target_id)
+        .take(32)
+        .collect();
+    let text_input_ids = snapshot.elements.iter()
+        .filter(|element| element.enabled && is_text_input_role(&element.role))
+        .filter_map(observed_target_id)
         .take(32)
         .collect();
     UiTarsActionConstraints {
         ax_ids,
+        text_input_ids,
         target_numbers: targets.iter().map(|target| target.index).collect(),
     }
+}
+
+fn is_text_input_role(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox")
 }
 
 fn ebnf_literal(value: &str) -> String {
@@ -205,6 +203,10 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         rules.push(format!("ax_id ::= {ids}"));
         rules.push("press_command ::= \"press \" ax_id".to_string());
         all_commands.push("press_command".to_string());
+    }
+    if !constraints.text_input_ids.is_empty() {
+        let ids = alternatives(constraints.text_input_ids.iter().map(|id| ebnf_literal(id)));
+        rules.push(format!("text_input_id ::= {ids}"));
     }
     if !constraints.target_numbers.is_empty() {
         let targets = alternatives(
@@ -233,7 +235,12 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         "circle_command ::= \"circle \" coordinate \" \" coordinate \" \" coordinate \" \" coordinate".to_string(),
         "scroll_command ::= \"scroll \" (\"up\" | \"down\")".to_string(),
         "key_command ::= \"key \" line_text".to_string(),
-        "type_command ::= \"type \" line_text".to_string(),
+        {
+            let mut places = vec![ebnf_literal("focused")];
+            if !constraints.text_input_ids.is_empty() { places.push("text_input_id".to_string()); }
+            rules.push(format!("type_place ::= {}", alternatives(places)));
+            "type_command ::= \"type \" type_place \" \" line_text".to_string()
+        },
         "wait_command ::= \"wait\" (\" \" unsigned_number)?".to_string(),
         "check_command ::= (\"check visual \" | \"check ax \") quoted_text".to_string(),
         "open_command ::= \"open \" line_text".to_string(),
@@ -310,6 +317,9 @@ fn hosted_function(
 
 pub fn build_action_tools(constraints: &UiTarsActionConstraints) -> serde_json::Value {
     let mut tools = Vec::new();
+    let mut type_places = vec!["focused".to_string()];
+    type_places.extend(constraints.text_input_ids.iter().cloned());
+    tools.push(hosted_function("type", "Type text into a currently observed AX/DOM input or the uniquely focused editable input.", json!({ "place": { "type": "string", "enum": type_places }, "text": { "type": "string", "minLength": 1 } }), &["place", "text"]));
     if !constraints.ax_ids.is_empty() {
         tools.push(hosted_function(
             "press",
@@ -382,8 +392,6 @@ pub fn build_action_tools(constraints: &UiTarsActionConstraints) -> serde_json::
         json!({ "keys": { "type": "string", "minLength": 1 } }),
         &["keys"],
     ));
-    tools.push(hosted_function("type", "Type one line into an already-active text cursor. This does not focus an input or open edit mode.",
-        json!({ "text": { "type": "string", "minLength": 1 } }), &["text"]));
     tools.push(hosted_function(
         "wait",
         "Wait briefly for a visible UI transition already in progress.",
@@ -530,7 +538,7 @@ pub fn tool_calls_to_output(calls: &[VlmToolCall]) -> Result<String, String> {
                 format!("scroll {direction}")
             }
             "key" => format!("key {}", one_line(tool_str(&args, "keys")?, "keys")?),
-            "type" => format!("type {}", one_line(tool_str(&args, "text")?, "text")?),
+            "type" => format!("type {} {}", one_line(tool_str(&args, "place")?, "place")?, one_line(tool_str(&args, "text")?, "text")?),
             "wait" => format!("wait {}", tool_num(&args, "seconds")?),
             "check_visual" => format!(
                 "check visual {}",
@@ -1099,13 +1107,13 @@ pub fn parse_ui_tars_response(
             ActionType::Scroll
         }
         "type" => {
-            let text = response
-                .strip_prefix("type ")
-                .or_else(|| response.strip_prefix("Type "))
-                .ok_or_else(|| "type action is missing text".to_string())?;
-            if text.is_empty() {
-                return Err("type action is missing text".into());
-            }
+            let tail = response.strip_prefix("type ").or_else(|| response.strip_prefix("Type ")).ok_or_else(|| "type action is missing destination and text".to_string())?;
+            let (place, text) = match tail.split_once(char::is_whitespace) {
+                Some((place, text)) if place == "focused" || place.starts_with("ax_") || place.starts_with("dom_") => (place, text.trim_start()),
+                _ => ("focused", tail),
+            };
+            if text.trim().is_empty() { return Err("type action is missing text".into()); }
+            if place != "focused" { target = ActionTarget::ElementId { id: place.to_string() }; }
             params.insert("text".into(), json!(text));
             ActionType::TypeText
         }
@@ -1549,7 +1557,7 @@ mod tests {
     };
     use crate::llm::VlmToolCall;
     use crate::planner::needs_visual_vlm;
-    use crate::schema::{OcrElement, UiSnapshot, VisionCapture};
+    use crate::schema::{OcrElement, Rect, UiElement, UiSnapshot, VisionCapture};
 
     fn capture() -> VisionCapture {
         VisionCapture {
@@ -1637,6 +1645,54 @@ mod tests {
     }
 
     #[test]
+    fn type_command_accepts_explicit_ax_dom_and_focused_destinations() {
+        let ax = parse_ui_tars_response("type ax_composer The world is changing", &capture(), &[]).unwrap();
+        assert!(matches!(ax, UiTarsDecision::Execute(ref action) if action.action == crate::schema::ActionType::TypeText && matches!(&action.target, crate::schema::ActionTarget::ElementId { id } if id.as_str() == "ax_composer") && action.params.get("text").and_then(|v| v.as_str()) == Some("The world is changing")));
+        let dom = parse_ui_tars_response("type dom_composer A post about AI", &capture(), &[]).unwrap();
+        assert!(matches!(dom, UiTarsDecision::Execute(ref action) if matches!(&action.target, crate::schema::ActionTarget::ElementId { id } if id.as_str() == "dom_composer")));
+        let focused = parse_ui_tars_response("type focused A post about AI", &capture(), &[]).unwrap();
+        assert!(matches!(focused, UiTarsDecision::Execute(ref action) if action.action == crate::schema::ActionType::TypeText && action.target == crate::schema::ActionTarget::None));
+    }
+
+    #[test]
+    fn text_input_targets_are_included_even_without_axpress() {
+        let mut snap = snapshot("com.apple.Safari");
+        snap.elements.push(UiElement {
+            id: "dom_composer".into(),
+            role: "DOM:textbox".into(),
+            subrole: None,
+            title: Some("Composer".into()),
+            label: Some("Composer".into()),
+            value: None,
+            identifier: None,
+            bounds: Some(Rect { x: 20.0, y: 30.0, width: 400.0, height: 120.0 }),
+            enabled: true,
+            focused: true,
+            actions: vec![],
+            parent_context: Some("webpage".into()),
+        });
+        let constraints = super::build_action_constraints(&snap, &[]);
+        assert!(constraints.text_input_ids.contains(&"dom_composer".to_string()));
+    }
+
+    #[test]
+    fn type_tool_requires_a_place_and_exposes_only_observed_inputs() {
+        let constraints = super::UiTarsActionConstraints {
+            ax_ids: vec!["ax_button".into()],
+            text_input_ids: vec!["dom_composer".into(), "ax_text_area".into()],
+            target_numbers: vec![],
+        };
+        let tools = super::build_action_tools(&constraints);
+        let tools = tools.as_array().unwrap();
+        let type_tool = tools.iter().find(|tool| tool["function"]["name"] == "type").unwrap();
+        let place = &type_tool["function"]["parameters"]["properties"]["place"]["enum"];
+        assert_eq!(place[0], "focused");
+        assert_eq!(place[1], "dom_composer");
+        assert_eq!(place[2], "ax_text_area");
+        assert!(type_tool["function"]["parameters"]["required"].as_array().unwrap().contains(&serde_json::json!("place")));
+    }
+
+    #[test]
     fn coordinate_commands_reject_out_of_range_and_non_finite_values() {
         for raw in [
             "click 1001 500",
@@ -1657,6 +1713,7 @@ mod tests {
     #[test]
     fn generated_prompt_uses_the_script_command_catalogue_without_exposing_a_step_limit() {
         let prompt = super::build_system_prompt(false);
+        assert!(prompt.contains("type PLACE TEXT"));
         assert!(prompt.contains("Script statements: press AX_ID"));
         assert!(prompt.contains(r#"check visual "EXPECTATION""#));
         assert!(prompt.contains("done"));
@@ -1669,6 +1726,7 @@ mod tests {
     fn action_grammar_restricts_ax_ids_and_target_numbers_to_current_observations() {
         let constraints = super::UiTarsActionConstraints {
             ax_ids: vec!["ax_rectangle".into(), "ax_arrow".into()],
+            text_input_ids: vec!["dom_composer".into()],
             target_numbers: vec![1, 3],
         };
         let grammar = super::build_action_grammar(&constraints);
@@ -1676,12 +1734,14 @@ mod tests {
         assert!(grammar.contains(r#"target_number ::= "1" | "3""#));
         assert!(!grammar.contains(r#"target_number ::= "1" | "2""#));
         assert!(grammar.contains("script_line ::= script_command | comment"));
+        assert!(grammar.contains(r#"type_place ::= "focused" | text_input_id"#));
     }
 
     #[test]
     fn hosted_tools_restrict_dynamic_target_enums() {
         let constraints = super::UiTarsActionConstraints {
             ax_ids: vec!["ax_rectangle".into()],
+            text_input_ids: vec!["dom_composer".into()],
             target_numbers: vec![2, 4],
         };
         let tools = super::build_action_tools(&constraints);
