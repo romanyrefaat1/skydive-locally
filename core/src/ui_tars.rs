@@ -229,18 +229,19 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         ]);
     }
 
+    let mut type_places = vec![ebnf_literal("focused")];
+    if !constraints.text_input_ids.is_empty() {
+        type_places.push("text_input_id".to_string());
+    }
+    rules.push(format!("type_place ::= {}", alternatives(type_places)));
+
     rules.extend([
         "click_coordinates_command ::= (\"click \" | \"double \" | \"right \") coordinate \" \" coordinate".to_string(),
         "drag_coordinates_command ::= \"drag \" coordinate \" \" coordinate \" \" coordinate \" \" coordinate".to_string(),
         "circle_command ::= \"circle \" coordinate \" \" coordinate \" \" coordinate \" \" coordinate".to_string(),
         "scroll_command ::= \"scroll \" (\"up\" | \"down\")".to_string(),
         "key_command ::= \"key \" line_text".to_string(),
-        {
-            let mut places = vec![ebnf_literal("focused")];
-            if !constraints.text_input_ids.is_empty() { places.push("text_input_id".to_string()); }
-            rules.push(format!("type_place ::= {}", alternatives(places)));
-            "type_command ::= \"type \" type_place \" \" line_text".to_string()
-        },
+        "type_command ::= \"type \" type_place \" \" line_text".to_string(),
         "wait_command ::= \"wait\" (\" \" unsigned_number)?".to_string(),
         "check_command ::= (\"check visual \" | \"check ax \") quoted_text".to_string(),
         "open_command ::= \"open \" line_text".to_string(),
