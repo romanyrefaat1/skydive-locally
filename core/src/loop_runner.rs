@@ -3,8 +3,9 @@ use crate::executor::AgentExecutor;
 use crate::llm::{LlmClient, LlmMessage, LlmRequest, OpenAiCompatClient, VlmClient};
 use crate::macro_cache::MacroCache;
 use crate::planner::{
-    has_actionable_ax_elements, navigation_precedes_interaction, needs_visual_vlm,
-    resolve_normalized_point_to_screen, PlanOutput, Planner, PlannerPlan, StatePayload,
+    has_actionable_ax_elements, navigation_precedes_interaction,
+    needs_visual_vlm_with_context, resolve_normalized_point_to_screen, PlanOutput, Planner,
+    PlannerPlan, StatePayload,
 };
 use crate::schema::{Action, ActionTarget, ActionType, VisionCapture};
 use crate::trace::{append_trace, redact_action, StepLatency, TimingScope, TimingSpan, TraceEntry};
@@ -484,7 +485,7 @@ pub async fn run_task_loop_with_ocr_and_router<
             .cache()
             .current()
             .map(|snap| {
-                needs_visual_vlm(
+                needs_visual_vlm_with_context(
                     active_instruction,
                     snap,
                     ocr_capture.as_ref(),
