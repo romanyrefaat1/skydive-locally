@@ -55,11 +55,11 @@ public final class VisionFallback {
         if !CGPreflightScreenCaptureAccess() {
             throw NSError(domain: "VisionFallback", code: 3, userInfo: [NSLocalizedDescriptionKey: "Screen Recording permission not granted"])
         }
-        let targetApp: NSRunningApplication?
+        let requestedApp: NSRunningApplication?
         if let targetPID {
-            targetApp = NSRunningApplication(processIdentifier: targetPID)
+            requestedApp = NSRunningApplication(processIdentifier: targetPID)
         } else {
-            targetApp = NSWorkspace.shared.frontmostApplication
+            requestedApp = nil
         }
         let normalizedMode = captureMode.lowercased()
         let isFullScreenCapture = normalizedMode == "full_screen" || normalizedMode == "fullscreen"

@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:trying-to-vibecode-skydive}/native-macos",
+            "name": "Debug MacAgentNative (native-macos)",
+            "target": "MacAgentNative",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug MacAgentNative (native-macos)"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:trying-to-vibecode-skydive}/native-macos",
+            "name": "Release MacAgentNative (native-macos)",
+            "target": "MacAgentNative",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release MacAgentNative (native-macos)"
+        }
+    ]
+}
