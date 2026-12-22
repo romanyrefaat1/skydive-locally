@@ -198,6 +198,8 @@ public struct IpcRequestDTO: Codable {
     public let include_image: Bool?
     public let target_pid: Int32?
     public let capture_mode: String?
+    public let target_window_title: String?
+    public let target_window_bounds: [Double]?
     public let crop_rect: [Double]?
     public let request_id: String?
     public let quiet_ms: UInt64?
