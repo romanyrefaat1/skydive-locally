@@ -539,13 +539,27 @@ pub async fn run_task_loop_with_ocr_and_router<
                         "timeout_ms": 3000
                     }),
                 );
-                let target_pid = exec.cache().current().map(|snapshot| snapshot.pid);
+                let target_window = exec.cache().current().cloned();
+                let target_pid = target_window.as_ref().map(|snapshot| snapshot.pid);
+                let target_window_title = target_window
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.window_title.clone());
+                let target_window_bounds = target_window.as_ref().and_then(|snapshot| {
+                    snapshot.window_bounds.map(|bounds| [
+                        bounds.x,
+                        bounds.y,
+                        bounds.width,
+                        bounds.height,
+                    ])
+                });
                 let result = exec
                     .bridge()
                     .capture_ocr_scoped_timeout(
                         include_image,
                         target_pid,
                         capture_mode.clone(),
+                        target_window_title,
+                        target_window_bounds,
                         capture_crop_rect,
                         std::time::Duration::from_secs(3),
                     )
