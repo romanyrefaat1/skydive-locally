@@ -853,7 +853,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let is_special_screenshot =
                     is_screenshot_cmd && crate::script::is_special_screenshot_command(&raw_output);
                 let is_visual_check_request =
-                    trimmed_lower.starts_with("check ") || is_screenshot_cmd;
+                    trimmed_lower.starts_with("check visual") || is_screenshot_cmd;
                 if is_visual_check_request
                     && !is_special_screenshot
                     && !has_tool_calls
