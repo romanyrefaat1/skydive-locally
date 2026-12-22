@@ -574,6 +574,67 @@ fn format_ax_delta(
     if changes.is_empty() { "no AX change".to_string() } else { changes.join("; ") }
 }
 
+fn summarize_stable_ax_state_change(
+    before: &HashMap<String, AxElementState>,
+    after: &HashMap<String, AxElementState>,
+) -> Option<String> {
+    let mut changes = Vec::new();
+
+    // Only compare controls present in both snapshots. AX trees for canvas apps and
+    // Electron/web toolbars can rebuild controls with new IDs between observations;
+    // treating every appeared/disappeared checkbox as a state transition interrupts
+    // otherwise safe batches of independent pointer actions.
+    for (id, current) in after {
+        let Some(previous) = before.get(id) else {
+            continue;
+        };
+
+        if current.role != previous.role || current.name != previous.name {
+            changes.push(format!(
+                "control {id} changed identity ({} -> {})",
+                previous.name, current.name
+            ));
+        }
+        if current.focused != previous.focused {
+            changes.push(if current.focused {
+                format!("focus -> \\"{}\\"", current.name)
+            } else {
+                format!("focus left \\"{}\\"", previous.name)
+            });
+        }
+        if current.enabled != previous.enabled {
+            changes.push(format!(
+                "\\"{}\\" {}",
+                current.name,
+                if current.enabled { "enabled" } else { "disabled" }
+            ));
+        }
+        if current.value != previous.value && !is_text_entry_role(&current.role) {
+            changes.push(format!("\\"{}\\" value changed", current.name));
+        }
+        for (field, old, new) in [
+            ("selected", previous.selected, current.selected),
+            ("checked", previous.checked, current.checked),
+            ("expanded", previous.expanded, current.expanded),
+            ("pressed", previous.pressed, current.pressed),
+        ] {
+            if old != new && (old.is_some() || new.is_some()) {
+                changes.push(format!("\\"{}\\" {field}={new:?}", current.name));
+            }
+        }
+
+        if changes.len() >= 5 {
+            break;
+        }
+    }
+
+    if changes.is_empty() {
+        None
+    } else {
+        Some(changes.join("; "))
+    }
+}
+
 fn summarize_interaction_state_change(
     before: Option<&UiSnapshot>,
     after: Option<&UiSnapshot>,
@@ -590,8 +651,12 @@ fn summarize_interaction_state_change(
             after.window_title.as_deref().unwrap_or("")
         ));
     }
-    let ax_delta = format_ax_delta(&snapshot_ax_state(Some(before)), &snapshot_ax_state(Some(after)));
-    if ax_delta != "no AX change" { changes.push(ax_delta); }
+    if let Some(ax_delta) = summarize_stable_ax_state_change(
+        &snapshot_ax_state(Some(before)),
+        &snapshot_ax_state(Some(after)),
+    ) {
+        changes.push(ax_delta);
+    }
     if changes.is_empty() { None } else { Some(changes.join("; ")) }
 }
 
@@ -1050,6 +1115,36 @@ mod tests {
         let delta = summarize_interaction_state_change(Some(&before), Some(&after))
             .expect("selection change should invalidate later assumptions");
         assert!(delta.contains("selected=Some(true)"));
+    }
+
+    #[test]
+    fn toolbar_control_membership_churn_does_not_pause_action_batch() {
+        let before = state_snapshot(None, None);
+        let mut after = before.clone();
+        after.elements = vec![UiElement {
+            id: "rebuilt_toolbar_checkbox".into(),
+            role: "AXCheckBox".into(),
+            subrole: None,
+            title: Some("Rectangle".into()),
+            label: None,
+            value: None,
+            identifier: None,
+            bounds: None,
+            enabled: true,
+            focused: false,
+            actions: vec!["AXPress".into()],
+            selected: Some(false),
+            checked: Some(false),
+            expanded: None,
+            pressed: None,
+            parent_context: Some("toolbar".into()),
+        }];
+
+        assert_eq!(
+            summarize_interaction_state_change(Some(&before), Some(&after)),
+            None,
+            "new toolbar controls caused by AX tree reconstruction are not a meaningful state transition"
+        );
     }
 
     #[test]
