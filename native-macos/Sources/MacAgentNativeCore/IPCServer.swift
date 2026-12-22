@@ -297,6 +297,7 @@ public final class IPCServer {
                 requestID: req.id,
                 includeImage: includeImage,
                 targetPID: req.target_pid,
+                captureMode: req.capture_mode ?? "focused_app",
                 cropRect: req.crop_rect,
                 fd: fd
             )
@@ -335,6 +336,7 @@ public final class IPCServer {
         requestID: String,
         includeImage: Bool,
         targetPID: Int32?,
+        captureMode: String,
         cropRect: [Double]?,
         fd: Int32
     ) {
@@ -360,6 +362,7 @@ public final class IPCServer {
                     requestID: requestID,
                     includeImage: includeImage,
                     targetPID: targetPID,
+                    captureMode: captureMode,
                     cropRect: cropRect
                 )
                 try Task.checkCancellation()
