@@ -249,18 +249,43 @@ fn parse_script_line(
             return Ok(ScriptStmt::ScreenshotMark);
         }
         let expectation = if raw_arg.is_empty() {
-            "inspect current screen state".to_string()
+            "__capture_mode__:focused_app".to_string()
         } else if arg_lower == "diff" {
             "__diff__".to_string()
-        } else if let Some(coords) = parse_screenshot_crop_coords(raw_arg) {
+        } else if matches!(arg_lower.as_str(), "full_screen" | "fullscreen") {
+            "__capture_mode__:full_screen".to_string()
+        } else if matches!(arg_lower.as_str(), "focused_app" | "focused app" | "app") {
+            "__capture_mode__:focused_app".to_string()
+        } else if let Some(rest) = raw_arg.strip_prefix("coordinates ")
+            .or_else(|| raw_arg.strip_prefix("coordinate "))
+        {
+            let (coords, padding) = parse_screenshot_coordinates(rest)
+                .ok_or_else(|| "screenshot coordinates expects x1 y1 x2 y2 and optional padding, all in 0..1000".to_string())?;
             format!(
-                "__crop__:{:.1},{:.1},{:.1},{:.1}",
-                coords[0], coords[1], coords[2], coords[3]
+                "__capture_crop__:{:.1},{:.1},{:.1},{:.1}:padding={:.1}",
+                coords[0], coords[1], coords[2], coords[3], padding
+            )
+        } else if let Some(rest) = raw_arg.strip_prefix("dom item ")
+            .or_else(|| raw_arg.strip_prefix("dom "))
+            .or_else(|| raw_arg.strip_prefix("ax item "))
+        {
+            let mut parts = rest.split_whitespace();
+            let id = parts.next().unwrap_or_default();
+            let padding = parts.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(32.0);
+            if !is_screenshot_target_token(id, targets) || !padding.is_finite() || !(0.0..=250.0).contains(&padding) {
+                return Err("screenshot dom item expects an AX/DOM element ID and optional padding from 0 to 250".into());
+            }
+            format!("__capture_dom__:{id}:padding={padding:.1}")
+        } else if let Some(coords) = parse_screenshot_crop_coords(raw_arg) {
+            let padded = expand_screenshot_crop(coords, 32.0);
+            format!(
+                "__capture_crop__:{:.1},{:.1},{:.1},{:.1}:padding=32",
+                padded[0], padded[1], padded[2], padded[3]
             )
         } else if is_screenshot_target_token(raw_arg, targets) {
             format!("__crop_target__:{raw_arg}")
         } else {
-            raw_arg.to_string()
+            return Err("screenshot expects full_screen, focused_app, coordinates, dom item, diff, mark, or a visible target ID".into());
         };
         return Ok(ScriptStmt::Check {
             capability: CheckCapability::Visual,
@@ -343,8 +368,8 @@ fn parse_script_line(
     }
 }
 
-/// Returns true when a `screenshot ...` command requests a mark, diff, or crop
-/// (which should never be suppressed as a duplicate full-window visual check).
+/// Returns true when a screenshot command requests a scoped observation.
+
 pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -352,18 +377,61 @@ pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
         return false;
     };
     let arg = rest.trim().trim_matches('"').trim_matches('\'').trim();
-    if arg == "mark" || arg == "diff" {
+    let lower = arg.to_ascii_lowercase();
+    if matches!(lower.as_str(), "mark" | "diff" | "full_screen" | "fullscreen" | "focused_app" | "focused app" | "app")
+        || lower.starts_with("coordinates ")
+        || lower.starts_with("coordinate ")
+        || lower.starts_with("dom item ")
+        || lower.starts_with("dom ")
+        || lower.starts_with("ax item ")
+    {
         return true;
     }
     if parse_screenshot_crop_coords(arg).is_some() {
         return true;
     }
-    // Single token without spaces: likely an AX ID (e.g. el_...) or OCR target index (e.g. 12)
     !arg.is_empty()
         && !arg.contains(char::is_whitespace)
         && (arg.chars().all(|c| c.is_ascii_digit())
             || arg.starts_with("el_")
-            || arg.starts_with("ax_"))
+            || arg.starts_with("ax_")
+            || arg.starts_with("dom_"))
+}
+
+fn parse_screenshot_coordinates(raw: &str) -> Option<([f64; 4], f64)> {
+    let normalized = raw.replace(" padding ", " ");
+    let parts: Vec<&str> = normalized
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() < 4 || parts.len() > 5 {
+        return None;
+    }
+    let coords = [
+        parts[0].parse::<f64>().ok()?,
+        parts[1].parse::<f64>().ok()?,
+        parts[2].parse::<f64>().ok()?,
+        parts[3].parse::<f64>().ok()?,
+    ];
+    let padding = parts.get(4).and_then(|part| part.parse::<f64>().ok()).unwrap_or(32.0);
+    if !coords.iter().all(|v| v.is_finite() && (0.0..=1000.0).contains(v))
+        || coords[2] <= coords[0]
+        || coords[3] <= coords[1]
+        || !padding.is_finite()
+        || !(0.0..=250.0).contains(&padding)
+    {
+        return None;
+    }
+    Some((expand_screenshot_crop(coords, padding), padding))
+}
+
+fn expand_screenshot_crop(rect: [f64; 4], padding: f64) -> [f64; 4] {
+    [
+        (rect[0] - padding).clamp(0.0, 1000.0),
+        (rect[1] - padding).clamp(0.0, 1000.0),
+        (rect[2] + padding).clamp(0.0, 1000.0),
+        (rect[3] + padding).clamp(0.0, 1000.0),
+    ]
 }
 
 fn parse_screenshot_crop_coords(raw: &str) -> Option<[f64; 4]> {
