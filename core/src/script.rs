@@ -597,20 +597,20 @@ fn summarize_stable_ax_state_change(
         }
         if current.focused != previous.focused {
             changes.push(if current.focused {
-                format!("focus -> \\"{}\\"", current.name)
+                format!("focus -> \"{}\"", current.name)
             } else {
-                format!("focus left \\"{}\\"", previous.name)
+                format!("focus left \"{}\"", previous.name)
             });
         }
         if current.enabled != previous.enabled {
             changes.push(format!(
-                "\\"{}\\" {}",
+                "\"{}\" {}",
                 current.name,
                 if current.enabled { "enabled" } else { "disabled" }
             ));
         }
         if current.value != previous.value && !is_text_entry_role(&current.role) {
-            changes.push(format!("\\"{}\\" value changed", current.name));
+            changes.push(format!("\"{}\" value changed", current.name));
         }
         for (field, old, new) in [
             ("selected", previous.selected, current.selected),
@@ -619,7 +619,7 @@ fn summarize_stable_ax_state_change(
             ("pressed", previous.pressed, current.pressed),
         ] {
             if old != new && (old.is_some() || new.is_some()) {
-                changes.push(format!("\\"{}\\" {field}={new:?}", current.name));
+                changes.push(format!("\"{}\" {field}={new:?}", current.name));
             }
         }
 
