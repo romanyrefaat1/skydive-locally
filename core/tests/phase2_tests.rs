@@ -530,6 +530,54 @@ fn detect_folder_and_write_payload() {
 }
 
 
+
+#[tokio::test]
+async fn non_pointer_ui_action_without_observable_state_change_is_indeterminate() {
+    let snapshot = UiSnapshot {
+        timestamp_ms: 1,
+        app_name: "Browser".into(),
+        bundle_id: "com.example.Browser".into(),
+        pid: 8,
+        window_title: Some("Page".into()),
+        window_bounds: None,
+        elements: vec![],
+        from_notification: false,
+        visible_windows: vec![],
+        page_ready_state: Some("complete".into()),
+    };
+    let bridge = MockBridge {
+        snap: Arc::new(Mutex::new(snapshot)),
+        executed: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut exec = AgentExecutor::new(
+        bridge,
+        PolicyEngine::new(PolicyConfig {
+            min_action_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        }),
+        InterruptController::new(),
+    );
+    let action = Action {
+        id: "scroll_without_effect".into(),
+        action: ActionType::Scroll,
+        target: ActionTarget::None,
+        params: BTreeMap::from([
+            ("direction".into(), serde_json::json!("down")),
+            ("amount".into(), serde_json::json!(400)),
+        ]),
+        preconditions: Default::default(),
+        expected_result: Default::default(),
+    };
+
+    let result = exec.execute(action).await;
+    assert!(result.success, "the native action was dispatched");
+    assert!(!result.verified, "no UI transition was observed");
+    assert_eq!(
+        result.verification_outcome(),
+        agent_core::schema::VerificationOutcome::Indeterminate
+    );
+}
+
 #[tokio::test]
 async fn type_text_without_model_expected_result_still_verifies_actual_content() {
     let snapshot = UiSnapshot {

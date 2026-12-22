@@ -932,46 +932,73 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 let diff = summarize_ui_diff(before_snap, Some(snap));
                 if !needs_explicit {
                     if is_click_or_drag {
-                        if screen_generation_before.is_none() {
+                        let ax_changed = before_snap
+                            .map(|before| {
+                                before.bundle_id != snap.bundle_id
+                                    || before.pid != snap.pid
+                                    || before.window_title != snap.window_title
+                                    || before.window_bounds != snap.window_bounds
+                                    || before.page_ready_state != snap.page_ready_state
+                                    || before.visible_windows != snap.visible_windows
+                                    || before.elements != snap.elements
+                            })
+                            .unwrap_or(false);
+                        if ax_changed {
+                            let effect = diff
+                                .clone()
+                                .filter(|value| !value.contains("no AX state change detected"))
+                                .or_else(|| Some("Effect: accessibility state changed".into()));
+                            (VerificationOutcome::Verified, None, effect)
+                        } else if screen_generation_before.is_none() {
                             (
                                 VerificationOutcome::Indeterminate,
                                 Some("Action was dispatched, but the visual-change monitor was unavailable; its effect is indeterminate".into()),
                                 diff,
                             )
+                        } else if visual_change_detected {
+                            (
+                                VerificationOutcome::Indeterminate,
+                                Some("A visual screen change was detected, but its meaning is not yet confirmed; reconcile it against a fresh screenshot".into()),
+                                diff,
+                            )
                         } else {
-                            let ax_changed = before_snap
-                                .map(|before| {
-                                    before.bundle_id != snap.bundle_id
-                                        || before.window_title != snap.window_title
-                                        || before.elements != snap.elements
-                                })
-                                .unwrap_or(false);
-                            if ax_changed {
-                                let effect = diff.clone().filter(|value| !value.contains("no AX state change detected"))
-                                    .or_else(|| Some("Effect: accessibility state changed".into()));
-                                (VerificationOutcome::Verified, None, effect)
-                            } else if visual_change_detected {
-                                (
-                                    VerificationOutcome::Indeterminate,
-                                    Some("A visual screen change was detected, but its meaning is not yet confirmed; reconcile it against a fresh screenshot".into()),
-                                    diff,
-                                )
-                            } else if screen_generation_before.is_none() {
-                                (
-                                    VerificationOutcome::Indeterminate,
-                                    Some("Action was dispatched, but the visual-change monitor was unavailable and no accessibility change was observed".into()),
-                                    diff,
-                                )
-                            } else {
-                                (
-                                    VerificationOutcome::Indeterminate,
-                                    Some("Action was dispatched, but no accessibility or visual change was detected; its effect is indeterminate".into()),
-                                    diff,
-                                )
-                            }
+                            (
+                                VerificationOutcome::Indeterminate,
+                                Some("Action was dispatched, but no accessibility or visual change was detected; its effect is indeterminate".into()),
+                                diff,
+                            )
                         }
-                    } else {
+                    } else if matches!(
+                        action.action,
+                        ActionType::ObserveUi
+                            | ActionType::ReadElement
+                            | ActionType::Reply
+                            | ActionType::AskUser
+                    ) {
                         (VerificationOutcome::Verified, None, diff)
+                    } else {
+                        // Non-pointer UI actions also need an observable state transition.
+                        // A successful IPC call alone only proves that the input was dispatched.
+                        let ax_changed = before_snap
+                            .map(|before| {
+                                before.bundle_id != snap.bundle_id
+                                    || before.pid != snap.pid
+                                    || before.window_title != snap.window_title
+                                    || before.window_bounds != snap.window_bounds
+                                    || before.page_ready_state != snap.page_ready_state
+                                    || before.visible_windows != snap.visible_windows
+                                    || before.elements != snap.elements
+                            })
+                            .unwrap_or(false);
+                        if ax_changed {
+                            (VerificationOutcome::Verified, None, diff)
+                        } else {
+                            (
+                                VerificationOutcome::Indeterminate,
+                                Some("Action was dispatched, but no accessibility state transition was observed; its effect is indeterminate".into()),
+                                diff,
+                            )
+                        }
                     }
                 } else {
                     match matches_expected(snap, action) {
