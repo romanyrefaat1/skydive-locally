@@ -30,6 +30,10 @@ fn sample_element(id: &str, role: &str, value: Option<&str>, x: f64) -> UiElemen
         enabled: true,
         focused: false,
         actions: vec!["AXPress".to_string()],
+        selected: None,
+        checked: None,
+        expanded: None,
+        pressed: None,
         parent_context: None,
     }
 }
@@ -81,6 +85,32 @@ fn state_cache_computes_minimal_diffs() {
     assert_eq!(d2.updated.len(), 1);
     assert_eq!(d2.updated[0].id, "field_search");
     assert_eq!(d2.updated[0].value, Some(Some("world".to_string())));
+}
+
+#[test]
+fn state_cache_reports_control_selection_and_toggle_changes() {
+    let mut before_control = sample_element("toolbar_rect", "AXButton", None, 10.0);
+    before_control.selected = Some(false);
+    before_control.checked = Some(false);
+    before_control.expanded = Some(false);
+    before_control.pressed = Some(false);
+
+    let mut cache = StateCache::new();
+    cache.update(sample_snapshot("com.example.Canvas", vec![before_control]));
+
+    let mut after_control = sample_element("toolbar_rect", "AXButton", None, 10.0);
+    after_control.selected = Some(true);
+    after_control.checked = Some(true);
+    after_control.expanded = Some(true);
+    after_control.pressed = Some(true);
+    let diff = cache.update(sample_snapshot("com.example.Canvas", vec![after_control]));
+
+    assert_eq!(diff.updated.len(), 1);
+    let change = &diff.updated[0];
+    assert_eq!(change.selected, Some(Some(true)));
+    assert_eq!(change.checked, Some(Some(true)));
+    assert_eq!(change.expanded, Some(Some(true)));
+    assert_eq!(change.pressed, Some(Some(true)));
 }
 
 #[test]

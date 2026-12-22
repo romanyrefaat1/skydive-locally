@@ -27,6 +27,10 @@ public struct UiElementDTO: Codable, Equatable {
     public let focused: Bool
     public let actions: [String]
     public let parent_context: String?
+    public let selected: Bool?
+    public let checked: Bool?
+    public let expanded: Bool?
+    public let pressed: Bool?
 
     public init(
         id: String,
@@ -40,7 +44,11 @@ public struct UiElementDTO: Codable, Equatable {
         enabled: Bool,
         focused: Bool,
         actions: [String],
-        parent_context: String? = nil
+        parent_context: String? = nil,
+        selected: Bool? = nil,
+        checked: Bool? = nil,
+        expanded: Bool? = nil,
+        pressed: Bool? = nil
     ) {
         self.id = id
         self.role = role
@@ -54,6 +62,10 @@ public struct UiElementDTO: Codable, Equatable {
         self.focused = focused
         self.actions = actions
         self.parent_context = parent_context
+        self.selected = selected
+        self.checked = checked
+        self.expanded = expanded
+        self.pressed = pressed
     }
 }
 

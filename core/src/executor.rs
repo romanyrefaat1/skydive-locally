@@ -3,7 +3,7 @@ use crate::interrupt::InterruptController;
 use crate::policy::{contains_consequential_control_term, PolicyDecision, PolicyEngine};
 use crate::schema::{
     Action, ActionResult, ActionTarget, ActionType, ExpectedResult, UiElement, UiSnapshot,
-    VisionCapture,
+    VerificationOutcome, VisionCapture,
 };
 use crate::state::StateCache;
 use crate::trace::TimingSpan;
@@ -684,7 +684,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
         if let Err(reason) = self.interrupts.check() {
             return ActionResult {
                 action_id: action.id,
-                success: false,
+                success: true,
                 verified: false,
                 execution_ms,
                 verification_ms: 0,
@@ -695,7 +695,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
         // 7. Deterministic postcondition verification + general UI diff via refreshed AX snapshot.
         let verify_start = Instant::now();
-        let (verified, verify_err, diff_summary) = {
+        let (verification, verify_err, diff_summary) = {
             let _timing = TimingSpan::start(
                 None,
                 "action.verify_postconditions",
@@ -705,6 +705,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 .await
         };
         let verification_ms = verify_start.elapsed().as_millis() as u64;
+        let verified = verification == VerificationOutcome::Verified;
         let mut open_url_status: Option<String> = None;
         if action.action == ActionType::OpenUrl {
             let url = action
@@ -755,7 +756,9 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 let reason = verify_err
                     .as_deref()
                     .unwrap_or("navigation could not be verified");
-                open_url_status = Some(format!("Effect: OpenUrl failed to load {url} ({reason})"));
+                open_url_status = Some(format!(
+                    "Effect: OpenUrl {url} was dispatched, but its result could not be verified ({reason})"
+                ));
             }
         }
         let final_observed = match (observed_value, diff_summary, open_url_status) {
@@ -771,7 +774,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
         ActionResult {
             action_id: action.id,
-            success: verified,
+            success: true,
             verified,
             execution_ms,
             verification_ms,
@@ -815,7 +818,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
         action: &Action,
         before_snap: Option<&UiSnapshot>,
         screen_generation_before: Option<u64>,
-    ) -> (bool, Option<String>, Option<String>) {
+    ) -> (VerificationOutcome, Option<String>, Option<String>) {
         let is_click_or_drag = matches!(
             action.action,
             ActionType::PressElement | ActionType::MouseClick | ActionType::MouseDrag
@@ -842,8 +845,11 @@ impl<B: NativeBridge> AgentExecutor<B> {
         if should_settle {
             let _ = self.bridge.wait_for_screen_settle(160, 650).await;
         }
+        // Text injection must be verified even when the planner omitted an explicit
+        // expected_result; the text payload itself is the expected observable value.
         let needs_explicit = !is_click_or_drag
-            && (action.action == ActionType::OpenApp
+            && (action.action == ActionType::TypeText
+                || action.action == ActionType::OpenApp
                 || !is_empty_expected(&action.expected_result));
         let max_attempts = if action.action == ActionType::OpenApp {
             8
@@ -865,7 +871,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
             }
             if let Err(e) = self.refresh_state(true).await {
                 return (
-                    false,
+                    VerificationOutcome::Indeterminate,
                     Some(format!("Verification refresh failed: {e}")),
                     None,
                 );
@@ -874,7 +880,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 if let Some(snap) = self.cache.current() {
                     if matches_expected(snap, action).is_ok() {
                         let diff = summarize_ui_diff(before_snap, Some(snap));
-                        return (true, None, diff);
+                        return (VerificationOutcome::Verified, None, diff);
                     }
                 }
             }
@@ -925,43 +931,60 @@ impl<B: NativeBridge> AgentExecutor<B> {
             Some(snap) => {
                 let diff = summarize_ui_diff(before_snap, Some(snap));
                 if !needs_explicit {
-                    if is_click_or_drag && screen_generation_before.is_some() {
-                        let ax_changed = diff
-                            .as_deref()
-                            .is_some_and(|value| !value.contains("no AX state change detected"));
-                        if visual_change_detected {
-                            let visual_effect = Some(match diff.as_deref() {
-                                Some(value) if !ax_changed => {
-                                    format!("{value}; visual screen change detected")
-                                }
-                                Some(value) => format!("{value}; visual screen change detected"),
-                                None => "Effect: visual screen change detected".to_string(),
-                            });
-                            (true, None, visual_effect)
-                        } else if ax_changed {
-                            (true, None, diff)
-                        } else {
+                    if is_click_or_drag {
+                        if screen_generation_before.is_none() {
                             (
-                                false,
-                                Some("No accessibility or visual screen change detected after pointer action".into()),
+                                VerificationOutcome::Indeterminate,
+                                Some("Action was dispatched, but the visual-change monitor was unavailable; its effect is indeterminate".into()),
                                 diff,
                             )
+                        } else {
+                            let ax_changed = before_snap
+                                .map(|before| {
+                                    before.bundle_id != snap.bundle_id
+                                        || before.window_title != snap.window_title
+                                        || before.elements != snap.elements
+                                })
+                                .unwrap_or(false);
+                            if ax_changed {
+                                let effect = diff.clone().filter(|value| !value.contains("no AX state change detected"))
+                                    .or_else(|| Some("Effect: accessibility state changed".into()));
+                                (VerificationOutcome::Verified, None, effect)
+                            } else if visual_change_detected {
+                                (
+                                    VerificationOutcome::Indeterminate,
+                                    Some("A visual screen change was detected, but its meaning is not yet confirmed; reconcile it against a fresh screenshot".into()),
+                                    diff,
+                                )
+                            } else if screen_generation_before.is_none() {
+                                (
+                                    VerificationOutcome::Indeterminate,
+                                    Some("Action was dispatched, but the visual-change monitor was unavailable and no accessibility change was observed".into()),
+                                    diff,
+                                )
+                            } else {
+                                (
+                                    VerificationOutcome::Indeterminate,
+                                    Some("Action was dispatched, but no accessibility or visual change was detected; its effect is indeterminate".into()),
+                                    diff,
+                                )
+                            }
                         }
                     } else {
-                        (true, None, diff)
+                        (VerificationOutcome::Verified, None, diff)
                     }
                 } else {
                     match matches_expected(snap, action) {
-                        Ok(()) => (true, None, diff),
+                        Ok(()) => (VerificationOutcome::Verified, None, diff),
                         Err(reason) => {
-                            (false, Some(format!("Postcondition failed: {reason}")), diff)
+                            (VerificationOutcome::Indeterminate, Some(format!("The action was dispatched, but its expected result could not be confirmed: {reason}")), diff)
                         }
                     }
                 }
             }
             None => (
-                false,
-                Some("No UI snapshot available for verification".into()),
+                VerificationOutcome::Indeterminate,
+                Some("No UI snapshot available to verify the dispatched action".into()),
                 None,
             ),
         }
@@ -1011,7 +1034,20 @@ fn matches_expected(snap: &UiSnapshot, action: &Action) -> Result<(), String> {
         }
     }
 
-    if let Some(needle) = &exp.field_contains {
+    let inferred_field_contains = if action.action == ActionType::TypeText {
+        verification_text_for_action(action)
+    } else {
+        None
+    };
+    let field_contains = exp
+        .field_contains
+        .as_deref()
+        .or(inferred_field_contains.as_deref());
+    if action.action == ActionType::TypeText && field_contains.is_none() {
+        return Err("Text entry has no verifiable resulting text; the dispatched action remains unconfirmed".into());
+    }
+
+    if let Some(needle) = field_contains {
         let target_id = match &action.target {
             ActionTarget::ElementId { id } => Some(id.as_str()),
             _ => None,

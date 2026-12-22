@@ -119,6 +119,10 @@ fn diff_element(prev: &UiElement, next: &UiElement) -> Option<ElementChange> {
     } else {
         None
     };
+    let selected = if prev.selected != next.selected { Some(next.selected) } else { None };
+    let checked = if prev.checked != next.checked { Some(next.checked) } else { None };
+    let expanded = if prev.expanded != next.expanded { Some(next.expanded) } else { None };
+    let pressed = if prev.pressed != next.pressed { Some(next.pressed) } else { None };
     let bounds = match (prev.bounds, next.bounds) {
         (Some(a), Some(b)) if a.approx_eq(&b, 1.0) => None,
         (None, None) => None,
@@ -129,6 +133,10 @@ fn diff_element(prev: &UiElement, next: &UiElement) -> Option<ElementChange> {
         && title.is_none()
         && enabled.is_none()
         && focused.is_none()
+        && selected.is_none()
+        && checked.is_none()
+        && expanded.is_none()
+        && pressed.is_none()
         && bounds.is_none()
     {
         None
@@ -139,6 +147,10 @@ fn diff_element(prev: &UiElement, next: &UiElement) -> Option<ElementChange> {
             title,
             enabled,
             focused,
+            selected,
+            checked,
+            expanded,
+            pressed,
             bounds,
         })
     }

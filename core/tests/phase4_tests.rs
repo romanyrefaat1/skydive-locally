@@ -1,6 +1,6 @@
-use agent_core::planner::{count_interactive_elements, Planner, StatePayload};
+use agent_core::planner::{count_interactive_elements, format_compact_snapshot, Planner, StatePayload};
 use agent_core::policy::{PolicyEngine, RiskTier};
-use agent_core::schema::{ActionType, OcrElement, UiElement, UiSnapshot, VisionCapture};
+use agent_core::schema::{ActionResult, ActionType, OcrElement, UiElement, UiSnapshot, VerificationOutcome, VisionCapture};
 
 fn make_snapshot(elements: Vec<UiElement>) -> UiSnapshot {
     UiSnapshot {
@@ -30,8 +30,43 @@ fn make_el(role: &str, title: Option<&str>) -> UiElement {
         enabled: true,
         focused: false,
         actions: vec![],
+        selected: None,
+        checked: None,
+        expanded: None,
+        pressed: None,
         parent_context: None,
     }
+}
+
+#[test]
+fn action_results_distinguish_failure_indeterminacy_and_verified_success() {
+    let make_result = |success, verified| ActionResult {
+        action_id: "test".into(),
+        success,
+        verified,
+        execution_ms: 1,
+        verification_ms: 1,
+        observed_value: None,
+        error: None,
+    };
+
+    assert_eq!(make_result(false, false).verification_outcome(), VerificationOutcome::Failed);
+    assert_eq!(make_result(true, false).verification_outcome(), VerificationOutcome::Indeterminate);
+    assert_eq!(make_result(true, true).verification_outcome(), VerificationOutcome::Verified);
+}
+
+#[test]
+fn compact_planner_snapshot_exposes_known_interaction_state() {
+    let mut control = make_el("AXButton", Some("Rectangle"));
+    control.actions = vec!["AXPress".into()];
+    control.selected = Some(true);
+    control.checked = Some(false);
+    let snapshot = make_snapshot(vec![control]);
+
+    let prompt = format_compact_snapshot(&snapshot);
+    assert!(prompt.contains("selected=true"));
+    assert!(prompt.contains("checked=false"));
+    assert!(prompt.contains("role=AXButton") || prompt.contains("AXButton"));
 }
 
 #[test]

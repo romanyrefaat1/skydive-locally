@@ -101,6 +101,10 @@ impl NativeBridge for MockBridge {
                     enabled: true,
                     focused: false,
                     actions: vec!["AXPress".into()],
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    pressed: None,
                     parent_context: None,
                 }];
                 return Ok(Some("https://example.com".into()));
@@ -178,6 +182,10 @@ fn trace_redacts_secure_fields_and_credentials() {
             enabled: true,
             focused: true,
             actions: vec![],
+            selected: None,
+            checked: None,
+            expanded: None,
+            pressed: None,
             parent_context: None,
         }],
         from_notification: true,
@@ -233,6 +241,10 @@ async fn task_loop_executes_verifies_and_completes() {
             enabled: true,
             focused: true,
             actions: vec!["AXConfirm".into()],
+            selected: None,
+            checked: None,
+            expanded: None,
+            pressed: None,
             parent_context: None,
         }],
         from_notification: true,
@@ -300,6 +312,10 @@ async fn executor_normalizes_pressable_element_clicks_and_rejects_stale_ids() {
         enabled: true,
         focused: false,
         actions: vec!["AXPress".into()],
+        selected: None,
+        checked: None,
+        expanded: None,
+        pressed: None,
         parent_context: None,
     };
     let snapshot = UiSnapshot {
@@ -512,3 +528,115 @@ fn detect_folder_and_write_payload() {
         Some("Hello from fast path")
     );
 }
+
+
+#[tokio::test]
+async fn type_text_without_model_expected_result_still_verifies_actual_content() {
+    let snapshot = UiSnapshot {
+        timestamp_ms: 1,
+        app_name: "TextEdit".into(),
+        bundle_id: "com.apple.TextEdit".into(),
+        pid: 42,
+        window_title: Some("Untitled".into()),
+        window_bounds: None,
+        elements: vec![UiElement {
+            id: "doc_area".into(),
+            role: "AXTextArea".into(),
+            subrole: None,
+            title: Some("Document".into()),
+            label: None,
+            value: Some(String::new()),
+            identifier: Some("TextEditBody".into()),
+            bounds: None,
+            enabled: true,
+            focused: true,
+            actions: vec!["AXConfirm".into()],
+            parent_context: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            pressed: None,
+        }],
+        from_notification: true,
+        visible_windows: vec![],
+        page_ready_state: None,
+    };
+    let bridge = MockBridge {
+        snap: Arc::new(Mutex::new(snapshot)),
+        executed: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut exec = AgentExecutor::new(
+        bridge,
+        PolicyEngine::new(PolicyConfig {
+            min_action_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        }),
+        InterruptController::new(),
+    );
+    let mut params = BTreeMap::new();
+    params.insert("text".into(), serde_json::json!("Hello from an inferred expectation"));
+    let action = Action {
+        id: "type_without_expected_result".into(),
+        action: ActionType::TypeText,
+        target: ActionTarget::ElementId { id: "doc_area".into() },
+        params,
+        preconditions: Default::default(),
+        expected_result: Default::default(),
+    };
+
+    let result = exec.execute(action).await;
+    assert!(result.success);
+    assert!(result.verified, "AX value should match the inferred text postcondition");
+    assert_eq!(
+        exec.cache().current().unwrap().elements[0].value.as_deref(),
+        Some("Hello from an inferred expectation")
+    );
+}
+
+#[tokio::test]
+async fn dispatched_pointer_action_without_observable_change_is_indeterminate() {
+    let snapshot = UiSnapshot {
+        timestamp_ms: 1,
+        app_name: "Canvas App".into(),
+        bundle_id: "com.example.Canvas".into(),
+        pid: 7,
+        window_title: Some("Document".into()),
+        window_bounds: None,
+        elements: vec![],
+        from_notification: false,
+        visible_windows: vec![],
+        page_ready_state: None,
+    };
+    let bridge = MockBridge {
+        snap: Arc::new(Mutex::new(snapshot)),
+        executed: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut exec = AgentExecutor::new(
+        bridge,
+        PolicyEngine::new(PolicyConfig {
+            min_action_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        }),
+        InterruptController::new(),
+    );
+    let mut params = BTreeMap::new();
+    params.insert("end_x".into(), serde_json::json!(300.0));
+    params.insert("end_y".into(), serde_json::json!(400.0));
+    let action = Action {
+        id: "drag".into(),
+        action: ActionType::MouseDrag,
+        target: ActionTarget::Coordinates { x: 100.0, y: 200.0 },
+        params,
+        preconditions: Default::default(),
+        expected_result: Default::default(),
+    };
+
+    let result = exec.execute(action).await;
+    assert!(result.success, "native dispatch succeeded");
+    assert!(!result.verified, "no observable effect was confirmed");
+    assert_eq!(
+        result.verification_outcome(),
+        agent_core::schema::VerificationOutcome::Indeterminate
+    );
+}
+

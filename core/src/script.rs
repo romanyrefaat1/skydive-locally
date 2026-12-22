@@ -1,6 +1,6 @@
 use crate::bridge::NativeBridge;
 use crate::executor::AgentExecutor;
-use crate::schema::{Action, ActionTarget, ActionType, UiElement, UiSnapshot, VisionCapture};
+use crate::schema::{Action, ActionTarget, ActionType, UiElement, UiSnapshot, VerificationOutcome, VisionCapture};
 use crate::ui_tars::{parse_ui_tars_response, UiTarsDecision, VisualTarget};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -58,6 +58,12 @@ pub enum ScriptStopReason {
     ActionFailed {
         error: String,
     },
+    ActionIndeterminate {
+        error: String,
+    },
+    StateChanged {
+        summary: String,
+    },
     Interrupted {
         reason: String,
     },
@@ -104,6 +110,14 @@ impl ScriptOutcome {
                     .map(|n| format!("line {n}"))
                     .unwrap_or_else(|| "step".into());
                 parts.push(format!("Stopped at {line_label}: {error}"));
+            }
+            ScriptStopReason::ActionIndeterminate { error } => {
+                let line_label = self.stopped_at_line.map(|n| format!("line {n}")).unwrap_or_else(|| "step".into());
+                parts.push(format!("Dispatched at {line_label}, but outcome is indeterminate: {error}"));
+            }
+            ScriptStopReason::StateChanged { summary } => {
+                let line_label = self.stopped_at_line.map(|n| format!("line {n}")).unwrap_or_else(|| "step".into());
+                parts.push(format!("Interaction state changed after {line_label}: {summary}; replan from the current observation"));
             }
             ScriptStopReason::Interrupted { reason } => {
                 parts.push(format!("Interrupted: {reason}"));
@@ -443,9 +457,33 @@ pub async fn run_script<B: NativeBridge>(
     run_script_with_mark(exec, script, None).await
 }
 
-fn snapshot_ax_state(
-    snapshot: Option<&crate::schema::UiSnapshot>,
-) -> HashMap<String, (String, bool, String, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AxElementState {
+    name: String,
+    role: String,
+    focused: bool,
+    value: String,
+    enabled: bool,
+    selected: Option<bool>,
+    checked: Option<bool>,
+    expanded: Option<bool>,
+    pressed: Option<bool>,
+}
+
+fn is_text_entry_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+            | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox"
+    )
+}
+
+fn is_interaction_surface_role(role: &str) -> bool {
+    let role = role.to_ascii_lowercase();
+    role.contains("menu") || role.contains("dialog") || role.contains("sheet") || role.contains("popover")
+}
+
+fn snapshot_ax_state(snapshot: Option<&UiSnapshot>) -> HashMap<String, AxElementState> {
     let Some(snap) = snapshot else {
         return HashMap::new();
     };
@@ -453,47 +491,108 @@ fn snapshot_ax_state(
         .iter()
         .filter_map(|el| {
             let label = element_label(el).unwrap_or("").trim().to_string();
-            let val = el.value.as_deref().unwrap_or("").trim().to_string();
-            if label.is_empty() && !el.focused && val.is_empty() {
+            let value = el.value.as_deref().unwrap_or("").trim().to_string();
+            if label.is_empty() && !el.focused && value.is_empty()
+                && el.selected.is_none() && el.checked.is_none()
+                && el.expanded.is_none() && el.pressed.is_none()
+            {
                 None
             } else {
                 let name = if label.is_empty() { el.role.clone() } else { label };
-                Some((el.id.clone(), (name, el.focused, val, el.enabled)))
+                Some((el.id.clone(), AxElementState {
+                    name,
+                    role: el.role.clone(),
+                    focused: el.focused,
+                    value,
+                    enabled: el.enabled,
+                    selected: el.selected,
+                    checked: el.checked,
+                    expanded: el.expanded,
+                    pressed: el.pressed,
+                }))
             }
         })
         .collect()
 }
 
 fn format_ax_delta(
-    before: &HashMap<String, (String, bool, String, bool)>,
-    after: &HashMap<String, (String, bool, String, bool)>,
+    before: &HashMap<String, AxElementState>,
+    after: &HashMap<String, AxElementState>,
 ) -> String {
     let mut changes: Vec<String> = Vec::new();
-    for (id, (name, focused, val, enabled)) in after {
-        if let Some((_, prev_focused, prev_val, prev_enabled)) = before.get(id) {
-            if *focused && !*prev_focused {
-                changes.push(format!("focus -> \"{name}\""));
+    for (id, current) in after {
+        if let Some(previous) = before.get(id) {
+            if current.focused != previous.focused {
+                changes.push(if current.focused {
+                    format!("focus -> \"{}\"", current.name)
+                } else {
+                    format!("focus left \"{}\"", previous.name)
+                });
             }
-            if val != prev_val {
-                let short_old: String = prev_val.chars().take(24).collect();
-                let short_new: String = val.chars().take(24).collect();
-                changes.push(format!("\"{name}\": \"{short_old}\" -> \"{short_new}\""));
+            if current.value != previous.value && !is_text_entry_role(&current.role) {
+                let short_old: String = previous.value.chars().take(24).collect();
+                let short_new: String = current.value.chars().take(24).collect();
+                changes.push(format!("\"{}\" value: \"{}\" -> \"{}\"", current.name, short_old, short_new));
             }
-            if *enabled != *prev_enabled {
-                changes.push(format!("\"{name}\" {}", if *enabled { "enabled" } else { "disabled" }));
+            if current.enabled != previous.enabled {
+                changes.push(format!("\"{}\" {}", current.name, if current.enabled { "enabled" } else { "disabled" }));
             }
-        } else if *focused {
-            changes.push(format!("focus -> \"{name}\""));
+            for (field, old, new) in [
+                ("selected", previous.selected, current.selected),
+                ("checked", previous.checked, current.checked),
+                ("expanded", previous.expanded, current.expanded),
+                ("pressed", previous.pressed, current.pressed),
+            ] {
+                if old != new && (old.is_some() || new.is_some()) {
+                    changes.push(format!("\"{}\" {field}={new:?}", current.name));
+                }
+            }
+        } else if current.focused
+            || is_interaction_surface_role(&current.role)
+            || current.selected.is_some()
+            || current.checked.is_some()
+            || current.expanded.is_some()
+            || current.pressed.is_some()
+        {
+            changes.push(format!("appeared: \"{}\" ({})", current.name, current.role));
         }
-        if changes.len() >= 3 {
-            break;
+        if changes.len() >= 5 { break; }
+    }
+    for (id, previous) in before {
+        if !after.contains_key(id)
+            && (previous.focused
+                || is_interaction_surface_role(&previous.role)
+                || previous.selected.is_some()
+                || previous.checked.is_some()
+                || previous.expanded.is_some()
+                || previous.pressed.is_some())
+        {
+            changes.push(format!("disappeared: \"{}\" ({})", previous.name, previous.role));
+            if changes.len() >= 5 { break; }
         }
     }
-    if changes.is_empty() {
-        "no AX change".to_string()
-    } else {
-        changes.join("; ")
+    if changes.is_empty() { "no AX change".to_string() } else { changes.join("; ") }
+}
+
+fn summarize_interaction_state_change(
+    before: Option<&UiSnapshot>,
+    after: Option<&UiSnapshot>,
+) -> Option<String> {
+    let (Some(before), Some(after)) = (before, after) else { return None; };
+    let mut changes = Vec::new();
+    if before.bundle_id != after.bundle_id {
+        changes.push(format!("active app {} -> {}", before.bundle_id, after.bundle_id));
     }
+    if before.window_title != after.window_title {
+        changes.push(format!(
+            "window {:?} -> {:?}",
+            before.window_title.as_deref().unwrap_or(""),
+            after.window_title.as_deref().unwrap_or("")
+        ));
+    }
+    let ax_delta = format_ax_delta(&snapshot_ax_state(Some(before)), &snapshot_ax_state(Some(after)));
+    if ax_delta != "no AX change" { changes.push(ax_delta); }
+    if changes.is_empty() { None } else { Some(changes.join("; ")) }
 }
 
 pub async fn run_script_with_mark<B: NativeBridge>(
@@ -825,45 +924,64 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                         continue;
                     }
                 }
-                let ax_before = snapshot_ax_state(exec.cache().current());
+                let before_snapshot = exec.cache().current().cloned();
+                let ax_before = snapshot_ax_state(before_snapshot.as_ref());
                 let result = exec.execute(resolved_action).await;
-                let ax_after = snapshot_ax_state(exec.cache().current());
-                last_ax_delta = format_ax_delta(&ax_before, &ax_after);
-                if !result.success || !result.verified {
-                    let error = result
-                        .error
-                        .unwrap_or_else(|| "action produced no verified change".into());
-                    // A successful AX press with no detectable diff often means a toggle/tool
-                    // button was already selected or changed too subtly to trip screen diffing.
-                    // Continue to the next step so the following action (or check) verifies state.
-                    // executor.rs sets `success: verified`, so a native AX press that succeeded
-                    // with no detectable diff arrives with `success == false` and this exact error.
-                    let soft_unverified_press = action.action == ActionType::PressElement
-                        && error.contains("No accessibility or visual screen change");
-                    let has_later_visual_check = script.lines[idx + 1..]
-                        .iter()
-                        .any(|l| matches!(l.stmt, ScriptStmt::Check { capability: CheckCapability::Visual, .. }));
-                    let next_is_escape = script
-                        .lines
-                        .get(idx + 1)
-                        .is_some_and(|l| l.raw.trim().eq_ignore_ascii_case("key escape"));
-                    let soft_unverified_type = action.action == ActionType::TypeText
-                        && error.contains("No target field contains")
-                        && next_is_escape
-                        && has_later_visual_check;
-                    if soft_unverified_press || soft_unverified_type {
-                        completed_steps.push(format!("{} (unverified) [{last_ax_delta}]", item.raw));
-                        continue;
-                    }
+                if let Err(reason) = exec.interrupts().check() {
+                    completed_steps.push(format!("{} (indeterminate)", item.raw));
                     return ScriptOutcome {
                         completed_steps,
-                        stop_reason: ScriptStopReason::ActionFailed { error },
+                        stop_reason: ScriptStopReason::Interrupted {
+                            reason: reason.to_string(),
+                        },
                         stopped_at_line: Some(item.line_number),
                         remaining_lines: remaining(idx),
                     };
                 }
-                last_action_changed = result.verified;
-                completed_steps.push(format!("{} [{last_ax_delta}]", item.raw));
+                let after_snapshot = exec.cache().current().cloned();
+                let ax_after = snapshot_ax_state(after_snapshot.as_ref());
+                last_ax_delta = format_ax_delta(&ax_before, &ax_after);
+                match result.verification_outcome() {
+                    VerificationOutcome::Failed => {
+                        let error = result.error.unwrap_or_else(|| "action could not be dispatched".into());
+                        return ScriptOutcome {
+                            completed_steps,
+                            stop_reason: ScriptStopReason::ActionFailed { error },
+                            stopped_at_line: Some(item.line_number),
+                            remaining_lines: remaining(idx),
+                        };
+                    }
+                    VerificationOutcome::Indeterminate => {
+                        let error = result.error.unwrap_or_else(|| "the resulting UI state could not be verified".into());
+                        completed_steps.push(format!("{} [{}] (indeterminate)", item.raw, last_ax_delta));
+                        return ScriptOutcome {
+                            completed_steps,
+                            stop_reason: ScriptStopReason::ActionIndeterminate { error },
+                            stopped_at_line: Some(item.line_number),
+                            remaining_lines: remaining(idx),
+                        };
+                    }
+                    VerificationOutcome::Verified => {
+                        last_action_changed = true;
+                        completed_steps.push(format!("{} [{}]", item.raw, last_ax_delta));
+                        let has_later_action = script.lines[idx + 1..]
+                            .iter()
+                            .any(|line| matches!(&line.stmt, ScriptStmt::Action(_)));
+                        if has_later_action {
+                            if let Some(summary) = summarize_interaction_state_change(
+                                before_snapshot.as_ref(),
+                                after_snapshot.as_ref(),
+                            ) {
+                                return ScriptOutcome {
+                                    completed_steps,
+                                    stop_reason: ScriptStopReason::StateChanged { summary },
+                                    stopped_at_line: Some(item.line_number),
+                                    remaining_lines: remaining(idx),
+                                };
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -891,6 +1009,55 @@ mod tests {
             image_pixel_width: 1000.0,
             image_pixel_height: 800.0,
         }
+    }
+
+    fn state_snapshot(selected: Option<bool>, text_value: Option<&str>) -> UiSnapshot {
+        UiSnapshot {
+            timestamp_ms: 1,
+            app_name: "TestApp".into(),
+            bundle_id: "com.example.TestApp".into(),
+            pid: 1,
+            window_title: Some("Main".into()),
+            window_bounds: None,
+            elements: vec![UiElement {
+                id: "toolbar_control".into(),
+                role: if text_value.is_some() { "AXTextField".into() } else { "AXButton".into() },
+                subrole: None,
+                title: Some("Selection".into()),
+                label: None,
+                value: text_value.map(str::to_string),
+                identifier: None,
+                bounds: None,
+                enabled: true,
+                focused: text_value.is_some(),
+                actions: vec!["AXPress".into()],
+                parent_context: Some("toolbar".into()),
+                selected,
+                checked: None,
+                expanded: None,
+                pressed: None,
+            }],
+            from_notification: false,
+            visible_windows: vec![],
+            page_ready_state: None,
+        }
+    }
+
+    #[test]
+    fn interaction_state_change_detects_selection_without_app_specific_rules() {
+        let before = state_snapshot(Some(false), None);
+        let after = state_snapshot(Some(true), None);
+        let delta = summarize_interaction_state_change(Some(&before), Some(&after))
+            .expect("selection change should invalidate later assumptions");
+        assert!(delta.contains("selected=Some(true)"));
+    }
+
+    #[test]
+    fn ordinary_text_entry_does_not_create_a_state_transition_boundary() {
+        let before = state_snapshot(None, Some(""));
+        let mut after = before.clone();
+        after.elements[0].value = Some("hello".into());
+        assert_eq!(summarize_interaction_state_change(Some(&before), Some(&after)), None);
     }
 
     #[test]

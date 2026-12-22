@@ -206,6 +206,27 @@ impl<C: LlmClient> Planner<C> {
                     diff.window_changed,
                     focused_line
                 );
+                let state_changes = diff.updated.iter().filter_map(|change| {
+                    let mut states = Vec::new();
+                    if let Some(value) = change.selected {
+                        states.push(format!("selected={}", value.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into())));
+                    }
+                    if let Some(value) = change.checked {
+                        states.push(format!("checked={}", value.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into())));
+                    }
+                    if let Some(value) = change.expanded {
+                        states.push(format!("expanded={}", value.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into())));
+                    }
+                    if let Some(value) = change.pressed {
+                        states.push(format!("pressed={}", value.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into())));
+                    }
+                    (!states.is_empty()).then(|| format!("{} {}", change.id, states.join(" ")))
+                }).collect::<Vec<_>>();
+                if !state_changes.is_empty() {
+                    formatted.push_str("\n<AX_INTERACTION_STATE_CHANGES>\n");
+                    formatted.push_str(&state_changes.join("\n"));
+                    formatted.push_str("\n</AX_INTERACTION_STATE_CHANGES>\n");
+                }
                 formatted.push_str("\n<ACTIONABLE_AX_ELEMENTS>\n");
                 formatted.push_str(&format_actionable_elements(&diff.added, instruction));
                 formatted.push_str("\n</ACTIONABLE_AX_ELEMENTS>");
@@ -1910,6 +1931,24 @@ fn format_actionable_elements_with_new(
                     None
                 }
             });
+        let mut interaction_states = Vec::new();
+        if let Some(value) = element.selected {
+            interaction_states.push(format!("selected={value}"));
+        }
+        if let Some(value) = element.checked {
+            interaction_states.push(format!("checked={value}"));
+        }
+        if let Some(value) = element.expanded {
+            interaction_states.push(format!("expanded={value}"));
+        }
+        if let Some(value) = element.pressed {
+            interaction_states.push(format!("pressed={value}"));
+        }
+        let state_tag = if interaction_states.is_empty() {
+            String::new()
+        } else {
+            format!(" state=[{}]", interaction_states.join(", "))
+        };
         let value_tag = merged_value
             .map(str::trim)
             .filter(|v| {
@@ -1936,8 +1975,8 @@ fn format_actionable_elements_with_new(
             })
             .unwrap_or_default();
         lines.push(format!(
-            "{} [{}{}{}{}{}] {:?}{}",
-            element.id, element.role, press_tag, focus_tag, new_tag, parent_tag, text, value_tag
+            "{} [{}{}{}{}{}] {:?}{}{}",
+            element.id, element.role, press_tag, focus_tag, new_tag, parent_tag, text, value_tag, state_tag
         ));
     }
     if lines.is_empty() {
@@ -2248,6 +2287,10 @@ mod tree_search_directive_tests {
                 enabled: true,
                 focused: false,
                 actions: vec![],
+                selected: None,
+                checked: None,
+                expanded: None,
+                pressed: None,
                 parent_context: Some("list".into()),
             }],
             from_notification: false,

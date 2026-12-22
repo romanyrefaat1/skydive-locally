@@ -1459,8 +1459,14 @@ pub fn format_ax_controls(snapshot: &UiSnapshot) -> String {
                 return None;
             }
             let focused_tag = if e.focused { " [focused]" } else { "" };
+            let mut state = vec![format!("role={}", e.role)];
+            if let Some(value) = e.selected { state.push(format!("selected={value}")); }
+            if let Some(value) = e.checked { state.push(format!("checked={value}")); }
+            if let Some(value) = e.expanded { state.push(format!("expanded={value}")); }
+            if let Some(value) = e.pressed { state.push(format!("pressed={value}")); }
+            let state_tag = format!(" [{}]", state.join(", "));
             Some(format!(
-                "{}=\"{}\"{focused_tag}",
+                "{}=\"{}\"{focused_tag}{state_tag}",
                 e.id,
                 sanitize_target_label(label)
             ))
@@ -1814,12 +1820,63 @@ mod tests {
             enabled: true,
             focused: true,
             actions: vec![],
+            selected: None,
+            checked: None,
+            expanded: None,
+            pressed: None,
             parent_context: Some("webpage".into()),
         });
         let constraints = super::build_action_constraints(&snap, &[]);
         assert!(constraints
             .text_input_ids
             .contains(&"dom_composer".to_string()));
+    }
+
+    #[test]
+    fn actionable_controls_expose_observed_selection_and_toggle_state() {
+        let mut snap = snapshot("com.example.App");
+        snap.elements.push(UiElement {
+            id: "rect".into(),
+            role: "AXButton".into(),
+            subrole: None,
+            title: Some("Rectangle".into()),
+            label: None,
+            value: None,
+            identifier: None,
+            bounds: None,
+            enabled: true,
+            focused: false,
+            actions: vec!["AXPress".into()],
+            parent_context: Some("toolbar".into()),
+            selected: Some(true),
+            checked: None,
+            expanded: None,
+            pressed: None,
+        });
+        snap.elements.push(UiElement {
+            id: "keep_tool".into(),
+            role: "AXCheckBox".into(),
+            subrole: None,
+            title: Some("Keep selected tool active after drawing".into()),
+            label: None,
+            value: Some("0".into()),
+            identifier: None,
+            bounds: None,
+            enabled: true,
+            focused: false,
+            actions: vec!["AXPress".into()],
+            parent_context: Some("toolbar".into()),
+            selected: None,
+            checked: Some(false),
+            expanded: None,
+            pressed: None,
+        });
+
+        let controls = super::format_ax_controls(&snap);
+        assert!(controls.contains("Rectangle"));
+        assert!(controls.contains("role=AXButton"));
+        assert!(controls.contains("selected=true"));
+        assert!(controls.contains("checked=false"));
     }
 
     #[test]

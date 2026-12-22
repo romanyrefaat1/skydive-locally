@@ -379,6 +379,11 @@ public final class AccessibilityObserver {
         let focused: Bool = copyAttr(element, kAXFocusedAttribute as CFString) ?? false
         let valueStr = clampText(extractValue(element))
         let actions = extractActions(element)
+        let selected = extractBoolean(element, kAXSelectedAttribute as CFString)
+        let checked = (role == "AXCheckBox" || role == "AXRadioButton")
+            ? extractBoolean(element, kAXValueAttribute as CFString) : nil
+        let expanded = extractBoolean(element, kAXExpandedAttribute as CFString)
+        let pressed = extractBoolean(element, "AXPressed" as CFString)
 
         let isTextInput = role == "AXTextField"
             || role == "AXTextArea"
@@ -432,7 +437,11 @@ public final class AccessibilityObserver {
                 enabled: enabled,
                 focused: focused,
                 actions: actions,
-                parent_context: parentContext
+                parent_context: parentContext,
+                selected: selected,
+                checked: checked,
+                expanded: expanded,
+                pressed: pressed
             )
             collected.append(dto)
             map[id] = element
@@ -525,6 +534,11 @@ public final class AccessibilityObserver {
             let focused: Bool = copyAttr(item.element, kAXFocusedAttribute as CFString) ?? false
             let valueStr = clampText(extractValue(item.element))
             let actions = extractActions(item.element)
+            let selected = extractBoolean(item.element, kAXSelectedAttribute as CFString)
+            let checked = (role == "AXCheckBox" || role == "AXRadioButton")
+                ? extractBoolean(item.element, kAXValueAttribute as CFString) : nil
+            let expanded = extractBoolean(item.element, kAXExpandedAttribute as CFString)
+            let pressed = extractBoolean(item.element, "AXPressed" as CFString)
 
             let isTextInput = role == "AXTextField"
                 || role == "AXTextArea"
@@ -577,7 +591,11 @@ public final class AccessibilityObserver {
                     enabled: enabled,
                     focused: focused,
                     actions: actions,
-                    parent_context: item.parentContext
+                    parent_context: item.parentContext,
+                    selected: selected,
+                    checked: checked,
+                    expanded: expanded,
+                    pressed: pressed
                 )
                 collected.append(dto)
                 map[id] = item.element
@@ -679,6 +697,25 @@ public final class AccessibilityObserver {
         }
         if let s = value as? String { return String(s.prefix(120)) }
         if let n = value as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private func extractBoolean(_ el: AXUIElement, _ attr: CFString) -> Bool? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(el, attr, &value) == .success,
+              let value else { return nil }
+        if let number = value as? NSNumber {
+            let integer = number.intValue
+            guard integer == 0 || integer == 1 else { return nil }
+            return integer == 1
+        }
+        if let string = value as? String {
+            switch string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "1", "true", "yes", "on", "selected": return true
+            case "0", "false", "no", "off", "": return false
+            default: return nil
+            }
+        }
         return nil
     }
 

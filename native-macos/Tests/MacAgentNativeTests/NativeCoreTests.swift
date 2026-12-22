@@ -63,7 +63,11 @@ final class NativeCoreTests: XCTestCase {
                     bounds: nil,
                     enabled: true,
                     focused: true,
-                    actions: ["AXConfirm"]
+                    actions: ["AXConfirm"],
+                    selected: true,
+                    checked: false,
+                    expanded: true,
+                    pressed: nil
                 )
             ],
             from_notification: true
@@ -71,5 +75,8 @@ final class NativeCoreTests: XCTestCase {
         let data = try JSONEncoder().encode(snap)
         let decoded = try JSONDecoder().decode(UiSnapshotDTO.self, from: data)
         XCTAssertEqual(snap, decoded)
+        XCTAssertEqual(decoded.elements.first?.selected, true)
+        XCTAssertEqual(decoded.elements.first?.checked, false)
+        XCTAssertEqual(decoded.elements.first?.expanded, true)
     }
 }

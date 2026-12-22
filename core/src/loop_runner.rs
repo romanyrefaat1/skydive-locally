@@ -621,24 +621,30 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 tokio::time::sleep(delay).await;
                             }
                             let res = exec.execute(paste_action).await;
-                            if res.success {
+                            if res.success && res.verified {
                                 println!(
-                                    "[WritingLLM] Injected {} chars into focused editor",
+                                    "[WritingLLM] Injected and verified {} chars in focused editor",
                                     generated.len()
                                 );
                                 steps_taken += 1;
-                                if res.verified {
-                                    ui_actions_taken += 1;
-                                    visual_checkpoints_taken = 0;
-                                    no_progress_completion_attempts = 0;
-                                }
+                                ui_actions_taken += 1;
+                                visual_checkpoints_taken = 0;
+                                no_progress_completion_attempts = 0;
                                 last_error = Some(format!(
-                                    "Effect: background writing_llm completed and injected {} chars into the focused editor — verify screen or emit done.",
+                                    "Effect: background writing_llm injected and verified {} chars in the focused editor.",
                                     generated.len()
                                 ));
+                            } else if res.success {
+                                force_visual_next_turn = true;
+                                pending_screenshot_request = Some("__diff__".to_string());
+                                last_error = Some(format!(
+                                    "ACTION_OUTCOME_INDETERMINATE: background writing_llm dispatched {} chars, but the focused editor content was not confirmed. Do not inject it again; inspect the fresh screenshot and current field value first.",
+                                    generated.len()
+                                ));
+                                continue;
                             } else {
                                 last_error =
-                                    Some(format!("writing_llm inject failed: {:?}", res.error));
+                                    Some(format!("writing_llm inject failed before dispatch: {:?}", res.error));
                             }
                         }
                         Ok(Ok(_)) => {
@@ -1232,10 +1238,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                         let _ = append_trace(path, &entry);
                     }
                     if !res.success || !res.verified {
-                        stream_failed = Some(
-                            res.error
-                                .unwrap_or_else(|| "Streamed action failed verification".into()),
-                        );
+                        let detail = res.error.unwrap_or_else(|| "Streamed action failed verification".into());
+                        stream_failed = Some(if res.success && !res.verified {
+                            format!("ACTION_OUTCOME_INDETERMINATE: {detail}")
+                        } else {
+                            detail
+                        });
                         break;
                     }
                     executed_actions.push(act);
@@ -1318,7 +1326,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     .iter()
                     .zip(outcome.completed_steps.iter())
                     .filter(|(line, feedback)| {
-                        !feedback.ends_with("(unverified)")
+                        !feedback.ends_with("(unverified)") && !feedback.ends_with("(indeterminate)")
                             && matches!(
                                 &line.stmt,
                                 crate::script::ScriptStmt::Action(action)
@@ -1420,6 +1428,30 @@ pub async fn run_task_loop_with_ocr_and_router<
                             replans,
                         };
                     }
+                    crate::script::ScriptStopReason::ActionIndeterminate { .. } => {
+                        // The native event was sent, but verification did not establish its effect.
+                        // Force a fresh visual observation and reconcile before any retry.
+                        force_visual_next_turn = true;
+                        pending_screenshot_request = Some("__diff__".to_string());
+                        replans += 1;
+                        last_error = Some(format!(
+                            "{feedback} | Do not repeat this action yet. Inspect the fresh screenshot and current accessibility state, determine whether the effect occurred, and continue only with work that is still missing."
+                        ));
+                        continue;
+                    }
+                    crate::script::ScriptStopReason::StateChanged { .. } => {
+                        // A changed focus/selection/expanded state can invalidate later steps in a batch.
+                        // Replan from the already-refreshed snapshot rather than executing stale assumptions.
+                        if instruction_requires_visible_change(active_instruction) {
+                            force_visual_next_turn = true;
+                            pending_screenshot_request = Some("__diff__".to_string());
+                        }
+                        replans += 1;
+                        last_error = Some(format!(
+                            "{feedback} | The runtime refreshed the application state after this action. Continue from the current observation; do not replay completed actions."
+                        ));
+                        continue;
+                    }
                     crate::script::ScriptStopReason::ActionFailed { .. } => {
                         if confirmation_was_declined(&feedback) {
                             return TaskOutcome {
@@ -1452,16 +1484,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 replans,
                             };
                         }
-                        if last_error
-                            .as_deref()
-                            .is_some_and(|prev| prev.contains("Stopped at line"))
-                        {
-                            last_error = Some(format!(
-                                "{feedback} | NOTE: previous script failed on the same kind of step — try different open-canvas coordinates away from side panels/toolbars, or a different tool/action."
-                            ));
-                        } else {
-                            last_error = Some(feedback);
-                        }
+                        last_error = Some(format!(
+                            "{feedback} | Do not repeat the failed action blindly. Reconcile the latest observation with the intended effect and retry only when there is evidence the previous action did not take effect."
+                        ));
                         continue;
                     }
                     crate::script::ScriptStopReason::CheckPoint {
@@ -1700,7 +1725,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                         replans,
                     };
                 }
-                let planner_error = format!("Planner error: {e}");
+                let mut planner_error = format!("Planner error: {e}");
+                if e.to_string().contains("ACTION_OUTCOME_INDETERMINATE") {
+                    force_visual_next_turn = true;
+                    pending_screenshot_request = Some("__diff__".to_string());
+                    planner_error.push_str(
+                        " | An action was already dispatched. Do not repeat it until a fresh screenshot and current accessibility state establish whether its effect occurred."
+                    );
+                }
                 if use_vlm_tier2 {
                     replans += 1;
                     if last_error.as_deref() == Some(planner_error.as_str())
@@ -1910,18 +1942,31 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 tokio::time::sleep(delay).await;
                             }
                             let res = exec.execute(paste_action).await;
-                            if res.success {
+                            if res.success && res.verified {
                                 println!(
-                                    "[WritingLLM] Injected {} chars into focused editor before done",
+                                    "[WritingLLM] Injected and verified {} chars in focused editor before done",
                                     generated.len()
                                 );
                                 steps_taken += 1;
-                                if res.verified {
-                                    ui_actions_taken += 1;
-                                    visual_checkpoints_taken = 0;
-                                    no_progress_completion_attempts = 0;
-                                }
+                                ui_actions_taken += 1;
+                                visual_checkpoints_taken = 0;
+                                no_progress_completion_attempts = 0;
                                 completion_validator.reset();
+                            } else {
+                                if res.success {
+                                    force_visual_next_turn = true;
+                                    pending_screenshot_request = Some("__diff__".to_string());
+                                    last_error = Some(format!(
+                                        "ACTION_OUTCOME_INDETERMINATE: final writing_llm injection dispatched {} chars, but the resulting field value was not confirmed. Do not inject again; inspect the fresh observation.",
+                                        generated.len()
+                                    ));
+                                } else {
+                                    last_error = Some(format!(
+                                        "writing_llm final injection failed before dispatch: {:?}",
+                                        res.error
+                                    ));
+                                }
+                                continue;
                             }
                         }
                         Ok(Err(err)) => {
@@ -2503,9 +2548,18 @@ pub async fn run_task_loop_with_ocr_and_router<
             if !res.success || !res.verified {
                 batch_failed = true;
                 replans += 1;
-                let action_error = res
-                    .error
-                    .unwrap_or_else(|| "Action failed postcondition verification".into());
+                if res.success && !res.verified {
+                    force_visual_next_turn = true;
+                    pending_screenshot_request = Some("__diff__".to_string());
+                }
+                let action_error = if res.success && !res.verified {
+                    format!(
+                        "ACTION_OUTCOME_INDETERMINATE: {}",
+                        res.error.unwrap_or_else(|| "The native event was dispatched but its result was not confirmed".into())
+                    )
+                } else {
+                    res.error.unwrap_or_else(|| "Action could not be dispatched".into())
+                };
                 if confirmation_was_declined(&action_error) {
                     return TaskOutcome {
                         completed: false,
@@ -2526,7 +2580,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                     cfg.force_visual = true;
                     force_visual_next_turn = true;
                 }
-                last_error = Some(action_error);
+                if res.success && !res.verified {
+                    last_error = Some(format!(
+                        "{action_error} | Do not repeat this action yet. Reconcile the fresh screenshot and latest accessibility snapshot, then continue only with missing work."
+                    ));
+                } else {
+                    last_error = Some(action_error);
+                }
                 // Refresh state immediately so the next plan sees the real post-failure UI.
                 let _refresh_result = {
                     let _timing = TimingSpan::start(

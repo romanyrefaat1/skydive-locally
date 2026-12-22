@@ -45,6 +45,15 @@ pub struct UiElement {
     pub enabled: bool,
     #[serde(default)]
     pub focused: bool,
+    /// Optional state exposed by the accessibility provider. None means unknown, not false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed: Option<bool>,
     #[serde(default)]
     pub actions: Vec<String>,
     /// Nearest meaningful semantic parent/landmark (e.g. "toolbar", "sidebar", "webpage > search").
@@ -110,6 +119,14 @@ pub struct ElementChange {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<Option<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Option<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<Option<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed: Option<Option<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<Option<Rect>>,
 }
@@ -198,10 +215,23 @@ pub struct Action {
     pub expected_result: ExpectedResult,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    /// The intended postcondition was observed.
+    Verified,
+    /// The action was rejected or could not be dispatched.
+    Failed,
+    /// The native input was dispatched, but the resulting UI effect is not yet known.
+    Indeterminate,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionResult {
     pub action_id: String,
+    /// True means the native action was dispatched successfully.
+    /// It can be true while `verified` is false, which means indeterminate rather than failure.
     pub success: bool,
+    /// True only when the intended postcondition was independently observed.
     pub verified: bool,
     pub execution_ms: u64,
     pub verification_ms: u64,
@@ -209,6 +239,18 @@ pub struct ActionResult {
     pub observed_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ActionResult {
+    pub fn verification_outcome(&self) -> VerificationOutcome {
+        if self.verified {
+            VerificationOutcome::Verified
+        } else if self.success {
+            VerificationOutcome::Indeterminate
+        } else {
+            VerificationOutcome::Failed
+        }
+    }
 }
 
 /// NDJSON IPC messages between Rust core and Swift native daemon.

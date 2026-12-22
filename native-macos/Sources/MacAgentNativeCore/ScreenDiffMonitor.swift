@@ -18,7 +18,7 @@ public struct ScreenSettleResultDTO: Codable, Equatable {
     }
 }
 
-/// Lightweight ScreenCaptureKit frame-differing monitor (4 FPS, 160x90 luma grid).
+/// Lightweight ScreenCaptureKit frame-differing monitor with a higher-resolution luma grid.
 /// Starts lazily on demand and auto-stops after 30s of inactivity to keep idle CPU at 0%.
 @available(macOS 14.0, *)
 public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Sendable {
@@ -34,11 +34,12 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
     private var changeGeneration: UInt64 = 0
     private var idleTimer: DispatchSourceTimer?
 
-    private let gridWidth = 160
-    private let gridHeight = 90
-    private let pixelDeltaThreshold: Int = 12
+    private let gridWidth = 320
+    private let gridHeight = 180
+    private let pixelDeltaThreshold: Int = 8
+    // Keep settling conservative, but make action-change detection sensitive to small UI effects.
     private let diffFractionThreshold: Double = 0.015
-    private let watchDiffFractionThreshold: Double = 0.0035
+    private let watchDiffFractionThreshold: Double = 0.00025
     private let idleTimeoutMs: UInt64 = 30_000
 
     public override init() {
