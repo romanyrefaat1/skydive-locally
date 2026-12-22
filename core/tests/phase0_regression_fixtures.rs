@@ -218,6 +218,72 @@ fn empty_capture() -> VisionCapture {
     }
 }
 
+
+fn solid_color_jpeg_base64(rgb: [u8; 3], label: &str) -> String {
+    // Generate real image fixtures at test time with macOS system tools. This avoids
+    // brittle hand-maintained JPEG byte strings and exercises the same sips decoder
+    // used by the production pixel-diff path.
+    use std::process::{Command, Stdio};
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock should be after the Unix epoch")
+        .as_nanos();
+    let stem = format!("skydive_phase0_{}_{}_{}", std::process::id(), nonce, label);
+    let bmp_path = std::env::temp_dir().join(format!("{stem}.bmp"));
+    let jpg_path = std::env::temp_dir().join(format!("{stem}.jpg"));
+
+    const WIDTH: u32 = 32;
+    const HEIGHT: u32 = 32;
+    const PIXEL_BYTES: u32 = WIDTH * HEIGHT * 3;
+    let mut bmp = Vec::with_capacity((54 + PIXEL_BYTES) as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(54 + PIXEL_BYTES).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(WIDTH as i32).to_le_bytes());
+    bmp.extend_from_slice(&(HEIGHT as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&PIXEL_BYTES.to_le_bytes());
+    bmp.extend_from_slice(&[0; 16]);
+    for _ in 0..(WIDTH * HEIGHT) {
+        bmp.extend_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+    }
+    std::fs::write(&bmp_path, bmp).expect("write BMP fixture");
+
+    let convert = Command::new("/usr/bin/sips")
+        .args(["-s", "format", "jpeg"])
+        .arg(&bmp_path)
+        .arg("--out")
+        .arg(&jpg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run macOS sips to create JPEG fixture");
+    assert!(
+        convert.status.success(),
+        "sips failed to convert BMP fixture: {}",
+        String::from_utf8_lossy(&convert.stderr)
+    );
+
+    let encoded = Command::new("/usr/bin/base64")
+        .arg("-i")
+        .arg(&jpg_path)
+        .output()
+        .expect("run macOS base64 to encode JPEG fixture");
+    let _ = std::fs::remove_file(&bmp_path);
+    let _ = std::fs::remove_file(&jpg_path);
+    assert!(encoded.status.success(), "base64 failed to encode JPEG fixture");
+    String::from_utf8(encoded.stdout)
+        .expect("base64 output is UTF-8")
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
 fn image_capture(image_base64: &str) -> VisionCapture {
     VisionCapture {
         image_base64: Some(image_base64.into()),
@@ -315,23 +381,26 @@ async fn failed_pointer_postcondition_does_not_execute_the_next_script_action() 
 
     assert_eq!(action_calls.load(Ordering::SeqCst), 1);
     assert!(matches!(outcome.stop_reason, ScriptStopReason::ActionFailed { .. }));
-    assert_eq!(outcome.remaining_lines, vec!["click 600 600".to_string()]);
+    assert_eq!(
+        outcome.remaining_lines,
+        vec!["click 500 500".to_string(), "click 600 600".to_string()],
+        "the failed line is included in the remaining/unexecuted lines"
+    );
 }
 
 #[tokio::test]
 async fn baseline_wait_diff_returns_on_the_first_changed_animation_frame() {
-    // Tiny embedded JPEG fixtures: black baseline, white intermediate frame, gray final frame.
-    // The current wait-diff loop stops after the first changed frame and never samples the final.
-    const BLACK: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsICQoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD+f+iiigAooooAKKKKACiiigD/2Q==";
-    const WHITE: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgUEBAMEBgUGBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD9/KACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKAP/2Q==";
-    const GRAY: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgUEBAMEBgUGBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsICQoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwAooooAKKKKACiiigAooooA/9k==";
+    // A black baseline, white intermediate frame, and gray final frame.
+    let black = solid_color_jpeg_base64([0, 0, 0], "black");
+    let white = solid_color_jpeg_base64([255, 255, 255], "white");
+    let gray = solid_color_jpeg_base64([128, 128, 128], "gray");
 
     let bridge = FixtureBridge::new(
         ScreenChangeBehavior::NoGeneration,
         vec![
-            image_capture(BLACK),
-            image_capture(WHITE),
-            image_capture(GRAY),
+            image_capture(&black),
+            image_capture(&white),
+            image_capture(&gray),
         ],
     );
     let captures_left = Arc::clone(&bridge.captures);
