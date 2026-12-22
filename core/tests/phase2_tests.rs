@@ -109,6 +109,18 @@ impl NativeBridge for MockBridge {
                 }];
                 return Ok(Some("https://example.com".into()));
             }
+            if action.action == ActionType::PressElement
+                && matches!(
+                    &action.target,
+                    ActionTarget::ElementId { id } if id == "continue_button"
+                )
+            {
+                // Model a real button click by changing the observable UI state.
+                // A no-op mock click should remain indeterminate and require visual recovery.
+                s.window_title = Some("Continued".into());
+                s.elements.clear();
+                return Ok(Some("Continue view opened".into()));
+            }
             if action.action == ActionType::TypeText {
                 let txt = action
                     .params
