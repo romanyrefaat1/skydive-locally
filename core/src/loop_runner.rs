@@ -1356,6 +1356,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                         };
                     }
                     crate::script::ScriptStopReason::ActionFailed { .. } => {
+                        if confirmation_was_declined(&feedback) {
+                            return TaskOutcome {
+                                completed: false,
+                                summary: "Stopped because the native action confirmation was declined; no further actions were attempted.".into(),
+                                steps_taken,
+                                replans,
+                            };
+                        }
                         cfg.force_visual = true;
                         force_visual_next_turn = true;
                         replans += 1;
@@ -1601,6 +1609,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                 };
             }
             Err(e) => {
+                if confirmation_was_declined(&e.to_string()) {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: "Stopped because the native action confirmation was declined; no further actions were attempted.".into(),
+                        steps_taken,
+                        replans,
+                    };
+                }
                 let planner_error = format!("Planner error: {e}");
                 if use_vlm_tier2 {
                     replans += 1;
@@ -2404,6 +2420,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let action_error = res
                     .error
                     .unwrap_or_else(|| "Action failed postcondition verification".into());
+                if confirmation_was_declined(&action_error) {
+                    return TaskOutcome {
+                        completed: false,
+                        summary: "Stopped because the native action confirmation was declined; no further actions were attempted.".into(),
+                        steps_taken,
+                        replans,
+                    };
+                }
                 if last_error.as_deref() == Some(action_error.as_str()) {
                     return TaskOutcome {
                         completed: false,
@@ -3248,6 +3272,10 @@ fn should_capture_visually(
 ) -> bool {
     !defer_until_navigation
         && (force_visual || (!is_deterministic_action_failure(last_error) && target_needs_visual))
+}
+
+fn confirmation_was_declined(message: &str) -> bool {
+    message.contains("User declined sensitive action confirmation")
 }
 
 fn is_deterministic_action_failure(last_error: Option<&str>) -> bool {
