@@ -202,7 +202,6 @@ public final class VisionFallback {
             )
         }
 
-        let pid = targetApp.processIdentifier
         let normalizedMode = captureMode.lowercased()
         let captureFrame: CGRect
         let filter: SCContentFilter
