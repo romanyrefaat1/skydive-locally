@@ -922,7 +922,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                         Some(summary) => format!("{summary}; {label}"),
                         None => format!("Effect: {label}"),
                     };
-                    return (true, None, Some(effect));
+                    return (VerificationOutcome::Verified, None, Some(effect));
                 }
             }
         }
@@ -1112,7 +1112,7 @@ fn matches_expected(snap: &UiSnapshot, action: &Action) -> Result<(), String> {
                     && element
                         .value
                         .as_deref()
-                        .is_some_and(|value| value.contains(needle.as_str()))
+                        .is_some_and(|value| value.contains(needle))
             })
         };
         if !found {
@@ -1253,6 +1253,10 @@ mod text_input_tests {
             }),
             enabled: true,
             focused,
+            selected: None,
+            checked: None,
+            expanded: None,
+            pressed: None,
             actions: vec![],
             parent_context: Some("webpage".into()),
         }
