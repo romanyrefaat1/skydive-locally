@@ -580,12 +580,23 @@ fn summarize_stable_ax_state_change(
 ) -> Option<String> {
     let mut changes = Vec::new();
 
-    // Only compare controls present in both snapshots. AX trees for canvas apps and
-    // Electron/web toolbars can rebuild controls with new IDs between observations;
-    // treating every appeared/disappeared checkbox as a state transition interrupts
-    // otherwise safe batches of independent pointer actions.
+    // Match by AX ID first, then by a unique (role, name) pair. Canvas apps and
+    // Electron/web toolbars can rebuild controls with fresh IDs between observations;
+    // membership churn alone must not interrupt a batch, but a real checked/focus/
+    // expanded-state transition should still be detected after an ID rebuild.
     for (id, current) in after {
-        let Some(previous) = before.get(id) else {
+        let previous = before.get(id).or_else(|| {
+            let mut matches = before
+                .values()
+                .filter(|candidate| candidate.role == current.role && candidate.name == current.name);
+            let candidate = matches.next()?;
+            if matches.next().is_none() {
+                Some(candidate)
+            } else {
+                None
+            }
+        });
+        let Some(previous) = previous else {
             continue;
         };
 
@@ -1114,6 +1125,18 @@ mod tests {
         let after = state_snapshot(Some(true), None);
         let delta = summarize_interaction_state_change(Some(&before), Some(&after))
             .expect("selection change should invalidate later assumptions");
+        assert!(delta.contains("selected=Some(true)"));
+    }
+
+    #[test]
+    fn semantic_control_state_change_survives_ax_id_rebuild() {
+        let before = state_snapshot(Some(false), None);
+        let mut after = before.clone();
+        after.elements[0].id = "rebuilt_toolbar_control".into();
+        after.elements[0].selected = Some(true);
+
+        let delta = summarize_interaction_state_change(Some(&before), Some(&after))
+            .expect("a real state change should be detected even when AX IDs are rebuilt");
         assert!(delta.contains("selected=Some(true)"));
     }
 
