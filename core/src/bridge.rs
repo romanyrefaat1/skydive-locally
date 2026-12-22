@@ -123,6 +123,19 @@ pub trait NativeBridge: Send + Sync {
     ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
         self.capture_ocr_for_pid_with_image_timeout(false, target_pid, timeout)
     }
+
+    /// Captures the requested scope and optional normalized crop. The default keeps
+    /// mock/third-party bridges source-compatible by falling back to the focused window.
+    fn capture_ocr_scoped_timeout(
+        &self,
+        include_image: bool,
+        target_pid: Option<i32>,
+        _capture_mode: String,
+        _crop_rect: Option<[f64; 4]>,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
+        self.capture_ocr_for_pid_with_image_timeout(include_image, target_pid, timeout)
+    }
     fn wait_for_screen_settle(
         &self,
         _quiet_ms: u64,
@@ -506,12 +519,41 @@ impl NativeBridge for UdsNativeBridge {
                         id,
                         include_image,
                         target_pid,
+                        capture_mode: Some("focused_app".into()),
                         crop_rect: None,
                     },
                     timeout,
                 )
                 .await?
                 .ok_or_else(|| BridgeError::Remote("Missing OCR payload".into()))?;
+            Ok(serde_json::from_value(val)?)
+        })
+    }
+
+    fn capture_ocr_scoped_timeout(
+        &self,
+        include_image: bool,
+        target_pid: Option<i32>,
+        capture_mode: String,
+        crop_rect: Option<[f64; 4]>,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
+        Box::pin(async move {
+            let id = self.alloc_id();
+            let val = self
+                .send_request_with_timeout(
+                    id.clone(),
+                    IpcRequest::CaptureOcr {
+                        id,
+                        include_image,
+                        target_pid,
+                        capture_mode: Some(capture_mode),
+                        crop_rect,
+                    },
+                    timeout,
+                )
+                .await?
+                .ok_or_else(|| BridgeError::Remote("Missing scoped screenshot payload".into()))?;
             Ok(serde_json::from_value(val)?)
         })
     }
@@ -531,6 +573,7 @@ impl NativeBridge for UdsNativeBridge {
                         id,
                         include_image: false,
                         target_pid,
+                        capture_mode: Some("focused_app".into()),
                         crop_rect: Some(crop_rect),
                     },
                     timeout,
