@@ -189,8 +189,8 @@ public final class VisionFallback {
             }
             return appWindows.min(by: { score($0) < score($1) })
         }
-        let targetWin = exactTitleMatch
-            ?? geometryMatch
+        let targetWin = geometryMatch
+            ?? exactTitleMatch
             ?? appWindows.max(by: {
                 ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
             })
