@@ -168,6 +168,9 @@ pub struct LoopConfig {
     pub max_replans: usize,
     pub trace_path: Option<PathBuf>,
     pub force_visual: bool,
+    /// Whether to discover and use a local VLM for screenshot-grounded planning.
+    /// Defaults to true; mock-planner tests can disable discovery for determinism.
+    pub enable_visual_model: bool,
     /// Earlier user utterances for resolving references in this task only.
     pub session_history: Option<String>,
     /// Original goal and milestone state for multi-step tasks, retained on replans.
@@ -181,6 +184,7 @@ impl Default for LoopConfig {
             max_replans: 3,
             trace_path: None,
             force_visual: false,
+            enable_visual_model: true,
             session_history: None,
             task_progress: None,
         }
@@ -276,7 +280,11 @@ pub async fn run_task_loop_with_ocr_and_router<
         .map(|s| s.bundle_id.clone())
         .unwrap_or_default();
     let base_url = std::env::var("OMLX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
-    let vlm_client = VlmClient::discover_omlx(&base_url).await;
+    let vlm_client = if cfg.enable_visual_model {
+        VlmClient::discover_omlx(&base_url).await
+    } else {
+        None
+    };
     let vlm_observation_mode = VlmObservationMode::from_env();
     if vlm_client.is_some() {
         println!("[VLM][observation] mode={}", vlm_observation_mode.label());
@@ -525,7 +533,8 @@ pub async fn run_task_loop_with_ocr_and_router<
             };
         }
 
-        let single_loop_mode = vlm_client.is_some()
+        let single_loop_mode = cfg.enable_visual_model
+            && vlm_client.is_some()
             && std::env::var("UNIFIED_SINGLE_LOOP")
                 .map(|v| v == "1")
                 .unwrap_or(false);
