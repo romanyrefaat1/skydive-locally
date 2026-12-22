@@ -1462,7 +1462,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                 } else {
                     println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
                     force_tier1_next_turn = true;
-                    last_error = Some(if reason.is_empty() {
+                    last_error = Some(if supplied_visual_checkpoint {
+                        "Effect: Tier 2 handed control back after a fresh screenshot was already supplied to the visual planner. Use the current AX/DOM evidence to verify the requested outcome; request another visual observation only for a specific unresolved visual fact."
+                            .into()
+                    } else if reason.is_empty() {
                         "Effect: Tier 2 handed control back to Tier 1; continue using AX/DOM controls."
                             .into()
                     } else {
@@ -1472,7 +1475,6 @@ pub async fn run_task_loop_with_ocr_and_router<
                 continue;
             }
             Ok(PlannedTurn::Finished(summary, tier)) => {
-                consecutive_duplicate_visual_checks = 0;
                 let summary = if summary.is_empty() {
                     match tier {
                         CompletionTier::Text => "Text planner reported the task complete".into(),
