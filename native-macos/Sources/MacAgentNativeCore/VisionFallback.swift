@@ -52,16 +52,31 @@ public final class VisionFallback {
         if !CGPreflightScreenCaptureAccess() {
             throw NSError(domain: "VisionFallback", code: 3, userInfo: [NSLocalizedDescriptionKey: "Screen Recording permission not granted"])
         }
-        let targetApp: NSRunningApplication?
-        if let targetPID {
-            targetApp = NSRunningApplication(processIdentifier: targetPID)
-        } else {
-            targetApp = NSWorkspace.shared.frontmostApplication
+        let requestedApp = targetPID.flatMap {
+            NSRunningApplication(processIdentifier: $0)
         }
-        guard let targetApp else {
-            throw NSError(domain: "VisionFallback", code: 1, userInfo: [NSLocalizedDescriptionKey: "Target application is not running"])
+        let frontmostApp = NSWorkspace.shared.frontmostApplication
+
+        // Prefer the PID associated with the AX snapshot, but that snapshot can become
+        // stale between planning and screenshot capture. If it has no on-screen window,
+        // fall back to the actual frontmost application instead of failing on a stale PID.
+        var candidateApps: [NSRunningApplication] = []
+        if let requestedApp {
+            candidateApps.append(requestedApp)
         }
-        let pid = targetApp.processIdentifier
+        if let frontmostApp,
+           !candidateApps.contains(where: { $0.processIdentifier == frontmostApp.processIdentifier }) {
+            candidateApps.append(frontmostApp)
+        }
+        guard !candidateApps.isEmpty else {
+            throw NSError(
+                domain: "VisionFallback",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "No target or frontmost application is running"]
+            )
+        }
+
+        var targetApp: NSRunningApplication?
         var appWindows: [SCWindow] = []
         var enumerationAttempts = 0
         do {
@@ -85,30 +100,41 @@ public final class VisionFallback {
                         )
                     }
                     try Task.checkCancellation()
-                    appWindows = content.windows.filter {
-                        $0.owningApplication?.processID == pid
-                            && $0.frame.width > 50
-                            && $0.frame.height > 50
+
+                    for candidate in candidateApps {
+                        let windows = content.windows.filter {
+                            $0.owningApplication?.processID == candidate.processIdentifier
+                                && $0.frame.width > 50
+                                && $0.frame.height > 50
+                        }
+                        if !windows.isEmpty {
+                            targetApp = candidate
+                            appWindows = windows
+                            break
+                        }
                     }
-                    if !appWindows.isEmpty || attempt == 2 {
+
+                    if targetApp != nil || attempt == 2 {
                         break
                     }
                     try await Task.sleep(nanoseconds: 150_000_000)
                 }
-                let enumerationDetails: [String: Any] = [
+                var enumerationDetails: [String: Any] = [
                     "request_id": requestID,
                     "attempts": enumerationAttempts,
                     "matching_windows": appWindows.count,
                 ]
-                if appWindows.isEmpty {
+                if let targetApp {
+                    enumerationDetails["matched_pid"] = targetApp.processIdentifier
+                    enumerationDetails["matched_app"] = targetApp.localizedName ?? "app"
+                    stageTiming.finish(phase: "success", details: enumerationDetails)
+                } else {
                     stageTiming.finish(
                         phase: "error",
                         details: enumerationDetails.merging(
-                            ["error": "No visible window for frontmost app"]
+                            ["error": "No visible window for requested or frontmost app"]
                         ) { _, new in new }
                     )
-                } else {
-                    stageTiming.finish(phase: "success", details: enumerationDetails)
                 }
             } catch {
                 stageTiming.finish(
@@ -119,10 +145,23 @@ public final class VisionFallback {
             }
         }
 
-        guard let targetWin = appWindows.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) else {
-            throw NSError(domain: "VisionFallback", code: 2, userInfo: [NSLocalizedDescriptionKey: "No visible window found for \(targetApp.localizedName ?? "app")"])
+        guard let targetApp,
+              let targetWin = appWindows.max(by: {
+                  ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
+              }) else {
+            let requestedName = requestedApp?.localizedName ?? "requested app"
+            let frontmostName = frontmostApp?.localizedName ?? "frontmost app"
+            throw NSError(
+                domain: "VisionFallback",
+                code: 2,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "No visible window found for \(requestedName) or fallback \(frontmostName)"
+                ]
+            )
         }
 
+        let pid = targetApp.processIdentifier
         let filter = SCContentFilter(desktopIndependentWindow: targetWin)
 
         let captureLegacyImage: () async throws -> CGImage = {
