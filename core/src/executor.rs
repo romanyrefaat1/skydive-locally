@@ -90,6 +90,105 @@ fn verification_text_for_action(action: &Action) -> Option<String> {
     if normalized.is_empty() { return None; }
     Some(normalized.chars().take(48).collect())
 }
+
+fn consequential_control_label(label: &str) -> bool {
+    let words: Vec<String> = label
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    const TERMS: &[&str] = &[
+        "send", "publish", "post", "submit", "delete", "remove", "trash",
+        "buy", "purchase", "pay", "transfer", "order", "confirm", "share",
+        "invite",
+    ];
+    TERMS.iter().any(|term| words.iter().any(|word| word == term))
+}
+
+fn element_consequential_label(element: &UiElement) -> Option<&str> {
+    [
+        element.title.as_deref(),
+        element.label.as_deref(),
+        element.identifier.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|label| consequential_control_label(label))
+}
+
+/// Independent executor-side guard for consequential controls. This runs even
+/// when a planner forgets to emit the confirm prefix or uses an AX ID.
+fn consequential_action_confirmation_reason(
+    action: &Action,
+    snapshot: Option<&UiSnapshot>,
+) -> Option<String> {
+    if action.params.get("requires_confirmation").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+
+    let snapshot = snapshot?;
+    let target_label = match &action.target {
+        ActionTarget::ElementId { id } => snapshot
+            .elements
+            .iter()
+            .find(|element| element.id == *id)
+            .and_then(element_consequential_label),
+        ActionTarget::Coordinates { x, y } => snapshot
+            .elements
+            .iter()
+            .filter(|element| {
+                element.bounds.is_some_and(|bounds| {
+                    *x >= bounds.x
+                        && *x <= bounds.x + bounds.width
+                        && *y >= bounds.y
+                        && *y <= bounds.y + bounds.height
+                })
+            })
+            .filter_map(element_consequential_label)
+            .min_by_key(|label| label.len()),
+        ActionTarget::MenuPath { path } => path
+            .last()
+            .filter(|label| consequential_control_label(label)),
+        _ => None,
+    };
+
+    let should_inspect_target = matches!(
+        action.action,
+        ActionType::PressElement | ActionType::MouseClick | ActionType::SelectMenuItem
+    );
+    if should_inspect_target {
+        if let Some(label) = target_label {
+            return Some(format!(
+                "The selected UI control is consequential ('{label}'). Confirm before activating it."
+            ));
+        }
+    }
+
+    // Enter can submit a form even when the planner represents it as a shortcut.
+    if action.action == ActionType::PressShortcut {
+        let keys = action
+            .params
+            .get("text")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_enter = keys
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|key| matches!(key, "enter" | "return"));
+        if is_enter {
+            if let Some(element) = snapshot.elements.iter().find(|element| element.focused) {
+                if let Some(label) = element_consequential_label(element) {
+                    return Some(format!(
+                        "Enter is being sent while a consequential control is focused ('{label}'). Confirm before proceeding."
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub struct AgentExecutor<B: NativeBridge> {
     bridge: B,
     cache: StateCache,
@@ -350,6 +449,12 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
         let before_snap = self.cache.current().cloned();
         let active_bundle = before_snap.as_ref().map(|s| s.bundle_id.as_str());
+
+        // Apply a target-aware confirmation guard independently of planner output.
+        if let Some(reason) = consequential_action_confirmation_reason(&action, before_snap.as_ref()) {
+            action.params.insert("requires_confirmation".into(), serde_json::json!(true));
+            action.params.insert("confirmation_reason".into(), serde_json::json!(reason));
+        }
 
         // 3. Independent policy engine check.
         match self.policy.evaluate(&action, active_bundle) {
@@ -1031,4 +1136,39 @@ mod text_input_tests {
         assert_eq!(expected, "A long line with spaces");
         assert!(expected.len() <= 48);
     }
+    
+    #[test]
+    fn ax_consequential_controls_require_confirmation_even_without_model_flag() {
+        use super::consequential_action_confirmation_reason;
+        let mut target = element("post-button", "AXButton", false, None, 10.0);
+        target.title = Some("Post".into());
+        target.label = Some("Post".into());
+        let snap = snapshot(vec![target]);
+        let action = Action {
+            id: "press-post".into(),
+            action: ActionType::PressElement,
+            target: ActionTarget::ElementId { id: "post-button".into() },
+            params: BTreeMap::new(),
+            preconditions: Precondition::default(),
+            expected_result: ExpectedResult::default(),
+        };
+        assert!(consequential_action_confirmation_reason(&action, Some(&snap)).is_some());
+    }
+
+    #[test]
+    fn ordinary_controls_do_not_require_consequential_confirmation() {
+        use super::consequential_action_confirmation_reason;
+        let target = element("compose", "AXButton", false, None, 10.0);
+        let snap = snapshot(vec![target]);
+        let action = Action {
+            id: "press-compose".into(),
+            action: ActionType::PressElement,
+            target: ActionTarget::ElementId { id: "compose".into() },
+            params: BTreeMap::new(),
+            preconditions: Precondition::default(),
+            expected_result: ExpectedResult::default(),
+        };
+        assert!(consequential_action_confirmation_reason(&action, Some(&snap)).is_none());
+    }
+
 }
