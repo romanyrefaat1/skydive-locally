@@ -1001,6 +1001,24 @@ mod tests {
             &dom.lines[0].stmt,
             ScriptStmt::Check { expectation, .. } if expectation == "__capture_dom__:ax_123:padding=48.0"
         ));
+
+        let default_scope = parse_script("screenshot", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &default_scope.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_mode__:focused_app"
+        ));
+
+        let mixed_case = parse_script("Screenshot COORDINATES 200 300 400 500 Padding 16", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &mixed_case.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_crop__:184.0,284.0,416.0,516.0:padding=16.0"
+        ));
+
+        assert!(parse_script(
+            "screenshot coordinates 200 300 400 500 invalid",
+            &capture(),
+            &[]
+        ).is_err());
     }
 
     #[test]
