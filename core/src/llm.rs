@@ -397,18 +397,28 @@ fn resolve_non_empty_env(names: &[&str]) -> Option<String> {
 }
 
 fn resolve_endpoint_api_key(base_url: &str, primary_envs: &[&str]) -> Option<String> {
+    // Role-specific keys always win (e.g. PLANNER_API_KEY / VLM_API_KEY).
     if let Some(key) = resolve_non_empty_env(primary_envs) {
         return Some(key);
     }
+
+    // Preserve Google's native key convention for Gemini's OpenAI-compatible endpoint.
     if base_url.contains("generativelanguage.googleapis.com") {
         if let Some(key) = resolve_non_empty_env(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
             return Some(key);
         }
     }
+
+    // Keep existing local oMLX credentials/settings ahead of the generic fallback.
     if is_local_omlx_url(base_url) {
-        return resolve_omlx_api_key();
+        if let Some(key) = resolve_omlx_api_key() {
+            return Some(key);
+        }
     }
-    None
+
+    // GEMINI_API_KEY can also be used as a generic Bearer token for any
+    // OpenAI-compatible endpoint (hosted or local), not just Google's hostname.
+    resolve_non_empty_env(&["GEMINI_API_KEY"])
 }
 
 pub fn resolve_omlx_api_key() -> Option<String> {
