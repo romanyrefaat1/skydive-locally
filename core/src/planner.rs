@@ -668,6 +668,7 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
         let supports_trailing_done = matches!(
             verb.as_str(),
             "press"
+                | "toggle"
                 | "click"
                 | "key"
                 | "shortcut"
@@ -2303,6 +2304,24 @@ mod tree_search_directive_tests {
         parse_line_dsl_plan,
     };
     use crate::schema::{UiElement, UiSnapshot};
+
+    #[test]
+    fn explicit_toggle_command_marks_ax_press_as_intentional_toggle() {
+        let plan = super::parse_line_dsl_plan("toggle ax_rectangle")
+            .expect("toggle command should parse");
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].action, crate::schema::ActionType::PressElement);
+        assert_eq!(
+            plan.actions[0].target,
+            crate::schema::ActionTarget::ElementId {
+                id: "ax_rectangle".into()
+            }
+        );
+        assert_eq!(
+            plan.actions[0].params.get("allow_toggle"),
+            Some(&serde_json::json!(true))
+        );
+    }
 
     #[test]
     fn parses_multiple_bounded_searches_and_verification() {
