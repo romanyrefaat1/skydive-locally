@@ -236,7 +236,6 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut visual_checkpoints_taken = 0usize;
     let mut consecutive_visual_checkpoints_no_progress = 0usize;
     let mut no_progress_completion_attempts = 0usize;
-    let mut consecutive_duplicate_visual_checks = 0usize;
     let mut replans = 0usize;
     let mut consecutive_waits = 0usize;
     const MAX_CONSECUTIVE_WAITS: usize = 3;
@@ -1600,46 +1599,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                 };
             }
             Err(e) => {
-                let is_duplicate_visual_check = matches!(
-                    &e,
-                    crate::llm::LlmError::InvalidJson(message)
-                        if message.starts_with("DUPLICATE_VISUAL_CHECK: ")
-                );
-                let planner_error = match &e {
-                    crate::llm::LlmError::InvalidJson(message)
-                        if message.starts_with("DUPLICATE_VISUAL_CHECK: ") =>
-                    {
-                        consecutive_duplicate_visual_checks += 1;
-                        let base = message
-                            .trim_start_matches("DUPLICATE_VISUAL_CHECK: ")
-                            .trim();
-                        if consecutive_duplicate_visual_checks >= 2 {
-                            format!(
-                                "{base} (Attempt {consecutive_duplicate_visual_checks}/3 — do NOT emit `check visual` or `screenshot` again. Either perform a concrete action, emit `watch <condition>` if waiting for another player, or emit `ask <short question>`.)"
-                            )
-                        } else {
-                            base.to_string()
-                        }
-                    }
-                    _ => {
-                        consecutive_duplicate_visual_checks = 0;
-                        format!("Planner error: {e}")
-                    }
-                };
+                let planner_error = format!("Planner error: {e}");
                 if use_vlm_tier2 {
                     replans += 1;
-                    if is_duplicate_visual_check && consecutive_duplicate_visual_checks >= 3 {
-                        return TaskOutcome {
-                            completed: false,
-                            summary: format!(
-                                "Visual loop paused after {consecutive_duplicate_visual_checks} consecutive visual checks without taking an action on: {active_instruction}"
-                            ),
-                            steps_taken,
-                            replans,
-                        };
-                    }
-                    if (!is_duplicate_visual_check
-                        && last_error.as_deref() == Some(planner_error.as_str()))
+                    if last_error.as_deref() == Some(planner_error.as_str())
                         || replans > cfg.max_replans
                     {
                         return TaskOutcome {
