@@ -2335,7 +2335,8 @@ mod tree_search_directive_tests {
         assert!(needs_visual_vlm(
             "Click the second tab in the tab bar",
             &snapshot,
-            None
+            None,
+            false
         ));
     }
 
