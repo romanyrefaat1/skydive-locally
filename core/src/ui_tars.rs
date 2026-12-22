@@ -371,8 +371,7 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
 
     format!(
         r##"root ::= script | one_shot
-script ::= script_line ("\n" script_line)*
-script_line ::= script_command | comment
+script ::= (comment "\n")? script_command ("\n" script_command)*
 comment ::= "#" [^\n\r]*
 one_shot ::= "reply " reply_text | "ask " line_text | "watch " line_text | "tier1" (" " line_text)?
 reply_text ::= [^]+

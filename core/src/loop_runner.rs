@@ -156,6 +156,7 @@ pub struct TaskProgress {
 enum PlannedTurn {
     Ready(PlanOutput, String),
     Script(crate::script::SkydiveScript, String),
+    StreamedScript(crate::script::SkydiveScript, crate::script::ScriptOutcome, String),
     Wait(Duration),
     Watch(String),
     HandBack(String, bool),
@@ -927,9 +928,306 @@ pub async fn run_task_loop_with_ocr_and_router<
                     crate::ui_tars::build_action_constraints(&visual_snapshot, &targets);
                 let use_tools = !vlm.uses_omlx_grammar();
                 let system_prompt = crate::ui_tars::build_system_prompt(use_tools);
-                let response = vlm
-                    .complete_ui_tars_action(&system_prompt, &prompt, image, &constraints)
-                    .await?;
+                let mut parse_capture = visual_capture.clone();
+                if let Some([cx1, cy1, cx2, cy2]) = active_crop_rect {
+                    let crop_w = ((cx2 - cx1).max(1.0) / 1000.0) * visual_capture.window_width;
+                    let crop_h = ((cy2 - cy1).max(1.0) / 1000.0) * visual_capture.window_height;
+                    parse_capture.window_x =
+                        visual_capture.window_x + (cx1 / 1000.0) * visual_capture.window_width;
+                    parse_capture.window_y =
+                        visual_capture.window_y + (cy1 / 1000.0) * visual_capture.window_height;
+                    parse_capture.window_width = crop_w;
+                    parse_capture.window_height = crop_h;
+                }
+                let use_vlm_stream = vlm.uses_omlx_grammar()
+                    && std::env::var("VLM_STREAM").as_deref() != Ok("0");
+                let response = if use_vlm_stream {
+                    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let stream_fut = vlm.complete_ui_tars_action_streaming(
+                        &system_prompt,
+                        &prompt,
+                        image,
+                        &constraints,
+                        Some(line_tx),
+                    );
+                    tokio::pin!(stream_fut);
+                    let mut stream_res: Option<Result<crate::llm::VlmActionResponse, crate::llm::LlmError>> = None;
+                    let mut stream_mode: u8 = 0; // 0 = undecided, 1 = execute, 2 = buffer-only
+                    let mut executed_lines: Vec<crate::script::ScriptLine> = Vec::new();
+                    let mut completed_steps: Vec<String> = Vec::new();
+                    let mut raw_accum: Vec<String> = Vec::new();
+                    let mut delivered_lines: usize = 0;
+                    let mut next_line_num: usize = 0;
+                    let mut last_pointer_norm: Option<(f64, f64)> = None;
+                    let mut early_stop: Option<(crate::script::ScriptStopReason, Option<usize>)> = None;
+
+                    let exec_one_line = |trimmed: &str,
+                                         line_num: usize,
+                                         parse_capture: &crate::schema::VisionCapture,
+                                         targets: &[crate::ui_tars::VisualTarget],
+                                         initial_snap: &crate::schema::UiSnapshot,
+                                         current_snap: Option<&crate::schema::UiSnapshot>,
+                                         last_pointer_norm: &mut Option<(f64, f64)>|
+                     -> Result<crate::script::ScriptLine, String> {
+                        let parsed = crate::script::parse_script(trimmed, parse_capture, targets)?;
+                        let mut line = parsed
+                            .lines
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| "script is empty".to_string())?;
+                        line.line_number = line_num;
+                        if let crate::script::ScriptStmt::Action(ref mut act) = line.stmt {
+                            if let (ActionTarget::ElementId { id }, Some(live_snap)) = (&act.target, current_snap) {
+                                if !live_snap.elements.iter().any(|e| e.id == *id) {
+                                    if let Some(orig) = initial_snap.elements.iter().find(|e| e.id == *id) {
+                                        let orig_label = orig.title.as_deref()
+                                            .or(orig.label.as_deref())
+                                            .unwrap_or("");
+                                        if !orig_label.is_empty() {
+                                            if let Some(rebound) = live_snap.elements.iter().find(|e| {
+                                                e.role == orig.role && (
+                                                    e.title.as_deref()
+                                                        .or(e.label.as_deref())
+                                                        .unwrap_or("")
+                                                ) == orig_label
+                                            }) {
+                                                println!(
+                                                    "[VLM][stream-exec] rebound stale {} ({} '{}') -> {}",
+                                                    id, orig.role, orig_label, rebound.id
+                                                );
+                                                act.target = ActionTarget::ElementId { id: rebound.id.clone() };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if matches!(act.action, ActionType::MouseClick) {
+                                let parts: Vec<&str> = line.raw.split_whitespace().collect();
+                                if parts.len() >= 3
+                                    && (parts[0].eq_ignore_ascii_case("click")
+                                        || parts[0].eq_ignore_ascii_case("double"))
+                                {
+                                    if let (Ok(x), Ok(y)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
+                                        if x.is_finite()
+                                            && y.is_finite()
+                                            && (0.0..=1000.0).contains(&x)
+                                            && (0.0..=1000.0).contains(&y)
+                                        {
+                                            *last_pointer_norm = Some((x, y));
+                                        }
+                                    }
+                                }
+                            } else if act.action == ActionType::TypeText {
+                                if let Some((cx, cy)) = *last_pointer_norm {
+                                    let x1 = (cx - 140.0).clamp(0.0, 1000.0);
+                                    let y1 = (cy - 70.0).clamp(0.0, 1000.0);
+                                    let x2 = (cx + 140.0).clamp(0.0, 1000.0);
+                                    let y2 = (cy + 70.0).clamp(0.0, 1000.0);
+                                    if x2 > x1 && y2 > y1 {
+                                        act.params.insert(
+                                            "verify_crop_rect".into(),
+                                            serde_json::json!([x1, y1, x2, y2]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(line)
+                    };
+
+                    loop {
+                        tokio::select! {
+                            res = &mut stream_fut, if stream_res.is_none() => {
+                                stream_res = Some(res);
+                            }
+                            maybe_line = line_rx.recv() => {
+                                match maybe_line {
+                                    Some(raw_line) => {
+                                        delivered_lines += 1;
+                                        raw_accum.push(raw_line.clone());
+                                        let trimmed = raw_line.trim();
+                                        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("```") {
+                                            continue;
+                                        }
+                                        next_line_num += 1;
+                                        if stream_mode == 2 {
+                                            continue;
+                                        }
+                                        if stream_mode == 0 {
+                                            let lower = trimmed.to_ascii_lowercase();
+                                            let is_screenshot = lower == "screenshot" || lower.starts_with("screenshot ");
+                                            let is_special_ss = is_screenshot
+                                                && crate::script::is_special_screenshot_command(trimmed);
+                                            let is_oneshot = lower == "done"
+                                                || lower.starts_with("reply ")
+                                                || lower.starts_with("ask ")
+                                                || lower.starts_with("watch ")
+                                                || lower.starts_with("tier1 ")
+                                                || lower.starts_with("check ")
+                                                || (is_screenshot && !is_special_ss);
+                                            if is_oneshot {
+                                                stream_mode = 2;
+                                                continue;
+                                            }
+                                            match exec_one_line(
+                                                trimmed,
+                                                next_line_num,
+                                                &parse_capture,
+                                                &targets,
+                                                &visual_snapshot,
+                                                exec.cache().current(),
+                                                &mut last_pointer_norm,
+                                            ) {
+                                                Ok(line) => {
+                                                    stream_mode = 1;
+                                                    println!("[VLM][stream-exec] executing line {}: {}", line.line_number, line.raw);
+                                                    let single = crate::script::SkydiveScript { lines: vec![line.clone()] };
+                                                    let step_outcome = crate::script::run_script_with_mark(
+                                                        exec,
+                                                        &single,
+                                                        Some(&mut marked_frame),
+                                                    ).await;
+                                                    executed_lines.push(line);
+                                                    completed_steps.extend(step_outcome.completed_steps);
+                                                    if step_outcome.stop_reason != crate::script::ScriptStopReason::Completed {
+                                                        early_stop = Some((step_outcome.stop_reason, Some(next_line_num)));
+                                                        break;
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    stream_mode = 2;
+                                                }
+                                            }
+                                        } else {
+                                            match exec_one_line(
+                                                trimmed,
+                                                next_line_num,
+                                                &parse_capture,
+                                                &targets,
+                                                &visual_snapshot,
+                                                exec.cache().current(),
+                                                &mut last_pointer_norm,
+                                            ) {
+                                                Ok(line) => {
+                                                    let single = crate::script::SkydiveScript { lines: vec![line.clone()] };
+                                                    let step_outcome = crate::script::run_script_with_mark(
+                                                        exec,
+                                                        &single,
+                                                        Some(&mut marked_frame),
+                                                    ).await;
+                                                    executed_lines.push(line);
+                                                    completed_steps.extend(step_outcome.completed_steps);
+                                                    if step_outcome.stop_reason != crate::script::ScriptStopReason::Completed {
+                                                        early_stop = Some((step_outcome.stop_reason, Some(next_line_num)));
+                                                        break;
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    early_stop = Some((
+                                                        crate::script::ScriptStopReason::ActionFailed { error: err },
+                                                        Some(next_line_num),
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        if stream_res.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((stop_reason, stopped_at_line)) = early_stop {
+                        println!(
+                            "[VLM][stream-exec] stopped early at line {:?} after {} executed step(s); aborted remaining SSE stream",
+                            stopped_at_line,
+                            completed_steps.len()
+                        );
+                        return Ok(PlannedTurn::StreamedScript(
+                            crate::script::SkydiveScript { lines: executed_lines },
+                            crate::script::ScriptOutcome {
+                                completed_steps,
+                                stop_reason,
+                                stopped_at_line,
+                                remaining_lines: Vec::new(),
+                            },
+                            raw_accum.join("\n"),
+                        ));
+                    }
+
+                    let response = stream_res.expect("stream completed")?;
+                    if stream_mode == 1 {
+                        let mut final_stop = crate::script::ScriptStopReason::Completed;
+                        let mut final_stop_line: Option<usize> = None;
+                        if response.finish_reason.as_deref() != Some("length")
+                            && !response.raw_text.ends_with('\n')
+                        {
+                            let total_lines = response.raw_text.lines().count();
+                            if total_lines > delivered_lines {
+                                if let Some(tail) = response.raw_text.lines().last() {
+                                    let trimmed = tail.trim();
+                                    if !trimmed.is_empty()
+                                        && !trimmed.starts_with('#')
+                                        && !trimmed.starts_with("```")
+                                    {
+                                        next_line_num += 1;
+                                        match exec_one_line(
+                                            trimmed,
+                                            next_line_num,
+                                            &parse_capture,
+                                            &targets,
+                                            &visual_snapshot,
+                                            exec.cache().current(),
+                                            &mut last_pointer_norm,
+                                        ) {
+                                            Ok(line) => {
+                                                let single = crate::script::SkydiveScript { lines: vec![line.clone()] };
+                                                let step_outcome = crate::script::run_script_with_mark(
+                                                    exec,
+                                                    &single,
+                                                    Some(&mut marked_frame),
+                                                ).await;
+                                                executed_lines.push(line);
+                                                completed_steps.extend(step_outcome.completed_steps);
+                                                if step_outcome.stop_reason != crate::script::ScriptStopReason::Completed {
+                                                    final_stop = step_outcome.stop_reason;
+                                                    final_stop_line = Some(next_line_num);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                final_stop = crate::script::ScriptStopReason::ActionFailed { error: err };
+                                                final_stop_line = Some(next_line_num);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        println!(
+                            "[VLM][stream-exec] finished streamed script: {} step(s)",
+                            completed_steps.len()
+                        );
+                        return Ok(PlannedTurn::StreamedScript(
+                            crate::script::SkydiveScript { lines: executed_lines },
+                            crate::script::ScriptOutcome {
+                                completed_steps,
+                                stop_reason: final_stop,
+                                stopped_at_line: final_stop_line,
+                                remaining_lines: Vec::new(),
+                            },
+                            response.raw_text,
+                        ));
+                    }
+                    response
+                } else {
+                    vlm.complete_ui_tars_action(&system_prompt, &prompt, image, &constraints)
+                        .await?
+                };
                 let raw_output = if response.tool_calls.is_empty() {
                     response.raw_text.clone()
                 } else {
@@ -969,17 +1267,6 @@ pub async fn run_task_loop_with_ocr_and_router<
                             .to_string(),
                         true,
                     ));
-                }
-                let mut parse_capture = visual_capture.clone();
-                if let Some([cx1, cy1, cx2, cy2]) = active_crop_rect {
-                    let crop_w = ((cx2 - cx1).max(1.0) / 1000.0) * visual_capture.window_width;
-                    let crop_h = ((cy2 - cy1).max(1.0) / 1000.0) * visual_capture.window_height;
-                    parse_capture.window_x =
-                        visual_capture.window_x + (cx1 / 1000.0) * visual_capture.window_width;
-                    parse_capture.window_y =
-                        visual_capture.window_y + (cy1 / 1000.0) * visual_capture.window_height;
-                    parse_capture.window_width = crop_w;
-                    parse_capture.window_height = crop_h;
                 }
                 let non_trivial_lines = crate::script::count_script_lines(&raw_output);
                 let is_multiline_reply = trimmed_lower.starts_with("reply ");
@@ -1354,7 +1641,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                 }
             }
         };
+        let (plan_res, pre_script_outcome) = match plan_res {
+            Ok(PlannedTurn::StreamedScript(script, outcome, raw_script)) => {
+                (Ok(PlannedTurn::Script(script, raw_script)), Some(outcome))
+            }
+            other => (other, None),
+        };
         let (plan_out, plan_model) = match plan_res {
+            Ok(PlannedTurn::StreamedScript(_, _, _)) => unreachable!("unwrapped above"),
             Ok(PlannedTurn::Ready(out, model)) => {
                 consecutive_waits = 0;
                 active_crop_rect = None;
@@ -1363,9 +1657,12 @@ pub async fn run_task_loop_with_ocr_and_router<
             Ok(PlannedTurn::Script(script, raw_script)) => {
                 consecutive_waits = 0;
                 let planned_len = script.lines.len();
-                let outcome =
+                let outcome = if let Some(pre) = pre_script_outcome {
+                    pre
+                } else {
                     crate::script::run_script_with_mark(exec, &script, Some(&mut marked_frame))
-                        .await;
+                        .await
+                };
                 active_crop_rect = None;
                 let completed_ui_actions = script
                     .lines

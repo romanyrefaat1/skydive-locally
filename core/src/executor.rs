@@ -832,7 +832,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
             match screen_generation_before {
                 Some(generation) => self
                     .bridge
-                    .wait_for_screen_change_since(generation, 900)
+                    .wait_for_screen_change_since(generation, 300)
                     .await
                     .unwrap_or(false),
                 None => false,
@@ -841,7 +841,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
             false
         };
         if should_settle {
-            let _ = self.bridge.wait_for_screen_settle(160, 650).await;
+            let _ = self.bridge.wait_for_screen_settle(100, 350).await;
         }
         let needs_explicit = !is_click_or_drag
             && (action.action == ActionType::OpenApp

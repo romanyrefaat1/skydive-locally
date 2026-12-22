@@ -1134,6 +1134,26 @@ impl VlmClient {
         image_base64: Option<&str>,
         constraints: &crate::ui_tars::UiTarsActionConstraints,
     ) -> Result<VlmActionResponse, LlmError> {
+        self.complete_ui_tars_action_streaming(
+            system_prompt,
+            user_prompt,
+            image_base64,
+            constraints,
+            None,
+        )
+        .await
+    }
+
+    /// Performs one compact UI-TARS action call, optionally streaming each completed
+    /// script line over `line_tx` as soon as a newline arrives from SSE.
+    pub async fn complete_ui_tars_action_streaming(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        image_base64: Option<&str>,
+        constraints: &crate::ui_tars::UiTarsActionConstraints,
+        line_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<VlmActionResponse, LlmError> {
         let _timing = TimingSpan::start(
             None,
             "llm.ui_tars_action",
@@ -1160,7 +1180,8 @@ impl VlmClient {
             ],
             "temperature": 0.0,
             "max_tokens": Self::vlm_max_tokens(),
-            "stream": false
+            "stream": self.uses_omlx_grammar()
+                && std::env::var("VLM_STREAM").map(|v| v != "0").unwrap_or(true)
         });
         let grammar_enabled = self.uses_omlx_grammar()
             && std::env::var("VLM_GRAMMAR")
@@ -1179,6 +1200,9 @@ impl VlmClient {
         }
         if self.uses_omlx_grammar() {
             body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+            if body["stream"] == serde_json::json!(true) {
+                body["stream_options"] = serde_json::json!({ "include_usage": true });
+            }
         }
 
         log_llm_request(
@@ -1208,12 +1232,139 @@ impl VlmClient {
             LlmError::Http(error)
         })?;
         let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            let inference_ms = start.elapsed().as_millis() as u64;
+            let _ = inference_ms;
+            log_llm_error("ui-tars", &self.model, format!("HTTP {status}: {err_text}"));
+            return Err(LlmError::Provider(format!("HTTP {status}: {err_text}")));
+        }
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+        if is_sse {
+            let mut resp = resp;
+            let mut raw_text = String::new();
+            let mut pending_line = String::new();
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut finish_reason = "unknown".to_string();
+            let mut prompt_tokens: Option<u64> = None;
+            let mut cached_prompt_tokens_val: Option<u64> = None;
+            let mut first_line_ms: Option<u64> = None;
+            let mut lines_emitted: usize = 0;
+            let mut done = false;
+
+            while !done {
+                let Some(chunk) = resp.chunk().await.map_err(|error| {
+                    log_llm_error("ui-tars", &self.model, &error);
+                    LlmError::Http(error)
+                })? else {
+                    break;
+                };
+                line_buf.extend_from_slice(&chunk);
+                while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                    let bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&bytes);
+                    let trimmed = line.trim();
+                    let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+                        continue;
+                    };
+                    if data == "[DONE]" {
+                        done = true;
+                        break;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(err) = val.get("error") {
+                            let msg = err.to_string();
+                            log_llm_error("ui-tars", &self.model, &msg);
+                            return Err(LlmError::Provider(msg));
+                        }
+                        if let Some(reason) = val
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("finish_reason"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            finish_reason = reason.to_string();
+                        }
+                        if let Some(delta) = val
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("delta"))
+                            .and_then(|d| d.get("content"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            raw_text.push_str(delta);
+                            pending_line.push_str(delta);
+                            while let Some(nl) = pending_line.find('\n') {
+                                let completed = pending_line[..nl].trim().to_string();
+                                pending_line.drain(..=nl);
+                                if !completed.is_empty() {
+                                    if first_line_ms.is_none() {
+                                        first_line_ms = Some(start.elapsed().as_millis() as u64);
+                                    }
+                                    lines_emitted += 1;
+                                    if let Some(tx) = &line_tx {
+                                        let _ = tx.send(completed);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(usage) = val.get("usage") {
+                            if let Some(pt) = usage.get("prompt_tokens").and_then(serde_json::Value::as_u64) {
+                                prompt_tokens = Some(pt);
+                            }
+                            if let Some(ct) = cached_prompt_tokens(usage) {
+                                cached_prompt_tokens_val = Some(ct);
+                            }
+                        }
+                    }
+                }
+            }
+            let tail = pending_line.trim().to_string();
+            if !tail.is_empty() {
+                if first_line_ms.is_none() {
+                    first_line_ms = Some(start.elapsed().as_millis() as u64);
+                }
+                lines_emitted += 1;
+                if let Some(tx) = &line_tx {
+                    let _ = tx.send(tail);
+                }
+            }
+            let raw_text = raw_text.trim().to_string();
+            if raw_text.is_empty() {
+                return Err(LlmError::InvalidJson(
+                    "VLM SSE stream contained no assistant text".into(),
+                ));
+            }
+            let inference_ms = start.elapsed().as_millis() as u64;
+            println!(
+                "[VLM][stream] first_line_ms={} total_ms={inference_ms} lines={lines_emitted}",
+                first_line_ms.unwrap_or(inference_ms)
+            );
+            println!("[VLM][grammar] finish_reason={finish_reason}");
+            log_llm_response("ui-tars", &self.model, &raw_text, inference_ms);
+            match (prompt_tokens, cached_prompt_tokens_val) {
+                (Some(total), Some(cached)) => println!(
+                    "[VLM][prompt-cache] server reports {cached}/{total} prompt tokens reused"
+                ),
+                _ => println!(
+                    "[VLM][prompt-cache] server did not report cached prompt-token usage; reuse is unverified"
+                ),
+            }
+            return Ok(VlmActionResponse {
+                raw_text,
+                tool_calls: Vec::new(),
+                inference_ms,
+                prompt_tokens,
+                cached_prompt_tokens: cached_prompt_tokens_val,
+                finish_reason: Some(finish_reason),
+            });
+        }
         let val: serde_json::Value = resp.json().await?;
         let inference_ms = start.elapsed().as_millis() as u64;
-        if !status.is_success() {
-            log_llm_error("ui-tars", &self.model, format!("HTTP {status}: {val}"));
-            return Err(LlmError::Provider(format!("HTTP {status}: {val}")));
-        }
         let choice = val
             .get("choices")
             .and_then(|choices| choices.get(0))

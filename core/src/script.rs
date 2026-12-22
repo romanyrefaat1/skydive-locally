@@ -75,10 +75,19 @@ impl ScriptOutcome {
     pub fn format_feedback(&self) -> String {
         let mut parts = Vec::new();
         if !self.completed_steps.is_empty() {
-            parts.push(format!(
-                "Completed {} step(s): [{}]",
-                self.completed_steps.len(),
+            let summary = if self.completed_steps.len() > 12 {
+                let omitted = self.completed_steps.len() - 9;
+                format!(
+                    "{}; ... ({omitted} omitted) ...; {}",
+                    self.completed_steps[..3].join("; "),
+                    self.completed_steps[self.completed_steps.len() - 6..].join("; "),
+                )
+            } else {
                 self.completed_steps.join("; ")
+            };
+            parts.push(format!(
+                "Completed {} step(s): [{summary}]",
+                self.completed_steps.len(),
             ));
         }
         match &self.stop_reason {

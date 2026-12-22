@@ -37,7 +37,7 @@ public final class ScreenDiffMonitor: NSObject, SCStreamOutput, @unchecked Senda
     private let gridWidth = 160
     private let gridHeight = 90
     private let pixelDeltaThreshold: Int = 12
-    private let diffFractionThreshold: Double = 0.015
+    private let diffFractionThreshold: Double = 0.0025
     private let watchDiffFractionThreshold: Double = 0.0035
     private let idleTimeoutMs: UInt64 = 30_000
 
