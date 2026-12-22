@@ -539,8 +539,15 @@ pub async fn run_task_loop_with_ocr_and_router<
                         "timeout_ms": 3000
                     }),
                 );
-                let target_window = exec.cache().current().cloned();
-                let target_pid = target_window.as_ref().map(|snapshot| snapshot.pid);
+                let target_window = if capture_crop_rect.is_some() {
+                    exec.cache().current().cloned()
+                } else {
+                    None
+                };
+                let target_pid = exec.cache().current().map(|snapshot| snapshot.pid);
+                // Only bind a window identity when the requested crop is expressed in
+                // that snapshot's AX coordinate space. Uncropped captures keep preferring
+                // the live foreground app, avoiding stale-window screenshots.
                 let target_window_title = target_window
                     .as_ref()
                     .and_then(|snapshot| snapshot.window_title.clone());
