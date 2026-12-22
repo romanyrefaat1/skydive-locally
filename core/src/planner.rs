@@ -696,6 +696,7 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             matches!(
                 first,
                 "press"
+                    | "toggle"
                     | "click"
                     | "type"
                     | "replace_all"
@@ -748,6 +749,27 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             expected_result: ExpectedResult::default(),
         };
         match verb.as_str() {
+            "toggle" if !rest.is_empty() => {
+                let target_tok = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(rest)
+                    .trim_matches(|c: char| {
+                        c == ',' || c == '`' || c == '[' || c == ']' || c == '<' || c == '>'
+                    });
+                if target_tok.is_empty() {
+                    return None;
+                }
+                let mut params = BTreeMap::new();
+                params.insert("allow_toggle".into(), serde_json::json!(true));
+                actions.push(mk(
+                    ActionType::PressElement,
+                    ActionTarget::ElementId {
+                        id: target_tok.to_string(),
+                    },
+                    params,
+                ));
+            }
             "press" | "click" if !rest.is_empty() => {
                 let target_tok =
                     rest.split_whitespace()
