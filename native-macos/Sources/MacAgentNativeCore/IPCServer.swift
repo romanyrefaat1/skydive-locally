@@ -297,6 +297,7 @@ public final class IPCServer {
                 requestID: req.id,
                 includeImage: includeImage,
                 targetPID: req.target_pid,
+                cropRect: req.crop_rect,
                 fd: fd
             )
 
@@ -334,6 +335,7 @@ public final class IPCServer {
         requestID: String,
         includeImage: Bool,
         targetPID: Int32?,
+        cropRect: [Double]?,
         fd: Int32
     ) {
         let timing = TimingLogger.start(
@@ -357,7 +359,8 @@ public final class IPCServer {
                 let result = try await self.visionFallback.captureFrontmostWindow(
                     requestID: requestID,
                     includeImage: includeImage,
-                    targetPID: targetPID
+                    targetPID: targetPID,
+                    cropRect: cropRect
                 )
                 try Task.checkCancellation()
                 permitTiming.finish(

@@ -36,7 +36,8 @@ public final class VisionFallback {
     public func captureFrontmostWindow(
         requestID: String,
         includeImage: Bool = false,
-        targetPID: Int32? = nil
+        targetPID: Int32? = nil,
+        cropRect: [Double]? = nil
     ) async throws -> VisionCaptureResult {
         let timing = startTiming(
             "vision.capture_frontmost_window",
@@ -124,97 +125,150 @@ public final class VisionFallback {
 
         let filter = SCContentFilter(desktopIndependentWindow: targetWin)
 
+        let captureLegacyImage: () async throws -> CGImage = {
+            let configuration = SCStreamConfiguration()
+            configuration.width = max(1, Int(targetWin.frame.width))
+            configuration.height = max(1, Int(targetWin.frame.height))
+            configuration.showsCursor = false
+            return try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: configuration
+            )
+        }
+
         let cgImage: CGImage
-        if #available(macOS 26.0, *) {
-            let stageTiming = startTiming(
-                "vision.capture_screenshot",
-                requestID: requestID,
-                details: [
-                    "request_id": requestID,
-                    "window_id": targetWin.windowID,
-                    "window_width": targetWin.frame.width,
-                    "window_height": targetWin.frame.height,
-                ]
-            )
-            defer {
-                stageTiming.finish(
-                    phase: Task.isCancelled ? "timeout" : "success",
-                    details: ["request_id": requestID]
-                )
-            }
+        var lastCaptureError: Error?
+        var captured: CGImage?
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
             do {
-                let configuration = SCScreenshotConfiguration()
-                configuration.showsCursor = false
-                configuration.ignoreShadows = true
-                configuration.displayIntent = .local
-                configuration.dynamicRange = .sdr
-                let output = try await withTaskCancellationHandler {
-                    try await SCScreenshotManager.captureScreenshot(
-                        contentFilter: filter,
-                        configuration: configuration
+                if #available(macOS 26.0, *), attempt == 0 {
+                    let stageTiming = startTiming(
+                        "vision.capture_screenshot",
+                        requestID: requestID,
+                        details: [
+                            "request_id": requestID,
+                            "window_id": targetWin.windowID,
+                            "window_width": targetWin.frame.width,
+                            "window_height": targetWin.frame.height,
+                            "attempt": attempt + 1,
+                        ]
                     )
-                } onCancel: {
-                    stageTiming.finish(
-                        phase: "timeout",
-                        details: ["request_id": requestID]
+                    do {
+                        let configuration = SCScreenshotConfiguration()
+                        configuration.showsCursor = false
+                        configuration.ignoreShadows = true
+                        configuration.displayIntent = .local
+                        configuration.dynamicRange = .sdr
+                        let output = try await withTaskCancellationHandler {
+                            try await SCScreenshotManager.captureScreenshot(
+                                contentFilter: filter,
+                                configuration: configuration
+                            )
+                        } onCancel: {
+                            stageTiming.finish(
+                                phase: "timeout",
+                                details: ["request_id": requestID]
+                            )
+                        }
+                        try Task.checkCancellation()
+                        guard let image = output.sdrImage else {
+                            throw NSError(
+                                domain: "VisionFallback",
+                                code: 4,
+                                userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit returned no SDR screenshot"]
+                            )
+                        }
+                        stageTiming.finish(phase: "success", details: ["request_id": requestID])
+                        captured = image
+                    } catch {
+                        stageTiming.finish(
+                            phase: Task.isCancelled ? "timeout" : "error",
+                            details: ["error": error.localizedDescription]
+                        )
+                        throw error
+                    }
+                } else {
+                    let stageTiming = TimingLogger.start(
+                        "vision.capture_image_legacy",
+                        details: [
+                            "request_id": requestID,
+                            "window_id": targetWin.windowID,
+                            "window_width": targetWin.frame.width,
+                            "window_height": targetWin.frame.height,
+                            "attempt": attempt + 1,
+                        ]
                     )
+                    do {
+                        let image = try await withTaskCancellationHandler {
+                            try await captureLegacyImage()
+                        } onCancel: {
+                            stageTiming.finish(
+                                phase: "timeout",
+                                details: ["request_id": requestID]
+                            )
+                        }
+                        try Task.checkCancellation()
+                        stageTiming.finish(phase: "success")
+                        captured = image
+                    } catch {
+                        stageTiming.finish(
+                            phase: Task.isCancelled ? "timeout" : "error",
+                            details: ["error": error.localizedDescription]
+                        )
+                        throw error
+                    }
                 }
-                try Task.checkCancellation()
-                guard let image = output.sdrImage else {
-                    throw NSError(
-                        domain: "VisionFallback",
-                        code: 4,
-                        userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit returned no SDR screenshot"]
-                    )
-                }
-                cgImage = image
+                break
             } catch {
-                stageTiming.finish(
-                    phase: Task.isCancelled ? "timeout" : "error",
-                    details: ["error": error.localizedDescription]
-                )
-                throw error
-            }
-        } else {
-            let stageTiming = TimingLogger.start(
-                "vision.capture_image_legacy",
-                details: [
-                    "request_id": requestID,
-                    "window_id": targetWin.windowID,
-                    "window_width": targetWin.frame.width,
-                    "window_height": targetWin.frame.height,
-                ]
-            )
-            defer { stageTiming.finish(phase: "success") }
-            do {
-                let configuration = SCStreamConfiguration()
-                configuration.width = Int(targetWin.frame.width)
-                configuration.height = Int(targetWin.frame.height)
-                configuration.showsCursor = false
-                cgImage = try await withTaskCancellationHandler {
-                    try await SCScreenshotManager.captureImage(
-                        contentFilter: filter,
-                        configuration: configuration
-                    )
-                } onCancel: {
-                    stageTiming.finish(
-                        phase: "timeout",
-                        details: ["request_id": requestID]
-                    )
+                lastCaptureError = error
+                if Task.isCancelled || attempt == 1 {
+                    break
                 }
-                try Task.checkCancellation()
-            } catch {
-                stageTiming.finish(
-                    phase: Task.isCancelled ? "timeout" : "error",
-                    details: ["error": error.localizedDescription]
-                )
-                throw error
+                try? await Task.sleep(nanoseconds: 150_000_000)
             }
         }
+        guard let captured else {
+            throw lastCaptureError ?? NSError(
+                domain: "VisionFallback",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit failed to capture window"]
+            )
+        }
+        cgImage = captured
+
+        let ocrImage: CGImage
+        let isCroppedOcr: Bool
+        if let cropRect,
+           cropRect.count == 4,
+           cropRect.allSatisfy({ $0.isFinite }),
+           cropRect[2] > cropRect[0],
+           cropRect[3] > cropRect[1]
+        {
+            let imgW = Double(cgImage.width)
+            let imgH = Double(cgImage.height)
+            let px1 = max(0, min(imgW - 1, (cropRect[0] / 1000.0) * imgW))
+            let py1 = max(0, min(imgH - 1, (cropRect[1] / 1000.0) * imgH))
+            let px2 = max(px1 + 1, min(imgW, (cropRect[2] / 1000.0) * imgW))
+            let py2 = max(py1 + 1, min(imgH, (cropRect[3] / 1000.0) * imgH))
+            let rect = CGRect(x: px1, y: py1, width: px2 - px1, height: py2 - py1)
+            if let cropped = cgImage.cropping(to: rect) {
+                ocrImage = cropped
+                isCroppedOcr = true
+            } else {
+                ocrImage = cgImage
+                isCroppedOcr = false
+            }
+        } else {
+            ocrImage = cgImage
+            isCroppedOcr = false
+        }
+
         let elements = try detectTextAndBoxes(
-            in: cgImage,
+            in: ocrImage,
             windowFrame: targetWin.frame,
-            requestID: requestID
+            requestID: requestID,
+            detectRectangles: !isCroppedOcr
         )
 
         var b64: String? = nil
@@ -281,7 +335,8 @@ public final class VisionFallback {
     private func detectTextAndBoxes(
         in image: CGImage,
         windowFrame: CGRect,
-        requestID: String
+        requestID: String,
+        detectRectangles: Bool = true
     ) throws -> [OcrElementDTO] {
         let textReq = VNRecognizeTextRequest()
         textReq.recognitionLevel = .accurate
@@ -306,7 +361,11 @@ public final class VisionFallback {
                 ]
             )
             do {
-                try handler.perform([textReq, rectReq])
+                if detectRectangles {
+                    try handler.perform([textReq, rectReq])
+                } else {
+                    try handler.perform([textReq])
+                }
                 timing.finish(phase: "success")
             } catch {
                 timing.finish(

@@ -1117,6 +1117,15 @@ impl VlmClient {
         })
     }
 
+    /// Configurable output token budget for UI-TARS / VLM turns (`VLM_MAX_TOKENS`, default 1536).
+    fn vlm_max_tokens() -> u32 {
+        std::env::var("VLM_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(128, 8192))
+            .unwrap_or(1536)
+    }
+
     /// Performs one compact UI-TARS action call with a stable system prefix.
     pub async fn complete_ui_tars_action(
         &self,
@@ -1150,7 +1159,7 @@ impl VlmClient {
                 }
             ],
             "temperature": 0.0,
-            "max_tokens": 512,
+            "max_tokens": Self::vlm_max_tokens(),
             "stream": false
         });
         let grammar_enabled = self.uses_omlx_grammar()

@@ -17,6 +17,7 @@ fi
 export ENABLE_THINKING="${ENABLE_THINKING:-0}"
 export ENABLE_COMMAND_SPLITTING="${ENABLE_COMMAND_SPLITTING:-0}"
 export VLM_OBSERVATION_MODE="${VLM_OBSERVATION_MODE:-full}"
+export VLM_MAX_TOKENS="${VLM_MAX_TOKENS:-1536}"
 
 # Model configuration
 if [[ "$PROVIDER" == "omlx" ]]; then
@@ -41,6 +42,7 @@ echo "    Writer: $WRITING_MODEL"
 echo "    Thinking: $([[ "$ENABLE_THINKING" == "1" || "$ENABLE_THINKING" == "true" ]] && echo ON || echo OFF) (ENABLE_THINKING)"
 echo "    Command splitting: $([[ "$ENABLE_COMMAND_SPLITTING" == "1" || "$ENABLE_COMMAND_SPLITTING" == "true" ]] && echo ON || echo OFF) (ENABLE_COMMAND_SPLITTING)"
 echo "    Vision observation: $VLM_OBSERVATION_MODE (VLM_OBSERVATION_MODE)"
+echo "    VLM max tokens: $VLM_MAX_TOKENS (VLM_MAX_TOKENS)"
 
 TRACE_FILE="$ROOT_DIR/trace.jsonl"
 TIMING_FILE="${MAC_AGENT_TIMINGS:-$ROOT_DIR/timings.jsonl}"

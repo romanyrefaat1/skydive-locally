@@ -84,12 +84,16 @@ fn normalize_ocr_text_for_match(value: &str) -> String {
         .to_lowercase()
 }
 
-fn ocr_contains_expected_text(capture: &VisionCapture, action: &Action) -> bool {
+fn ocr_contains_expected_text_with_min(
+    capture: &VisionCapture,
+    action: &Action,
+    min_chars: usize,
+) -> bool {
     let Some(expected) = verification_text_for_action(action) else {
         return false;
     };
     let normalized_expected = normalize_ocr_text_for_match(&expected);
-    if normalized_expected.chars().count() < 12 {
+    if normalized_expected.chars().count() < min_chars {
         return false;
     }
     let visible_text = capture
@@ -100,6 +104,28 @@ fn ocr_contains_expected_text(capture: &VisionCapture, action: &Action) -> bool 
         .collect::<Vec<_>>()
         .join(" ");
     normalize_ocr_text_for_match(&visible_text).contains(&normalized_expected)
+}
+
+fn ocr_contains_expected_text(capture: &VisionCapture, action: &Action) -> bool {
+    ocr_contains_expected_text_with_min(capture, action, 12)
+}
+
+fn parse_verify_crop_rect(action: &Action) -> Option<[f64; 4]> {
+    let arr = action.params.get("verify_crop_rect")?.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let coords = [
+        arr[0].as_f64()?,
+        arr[1].as_f64()?,
+        arr[2].as_f64()?,
+        arr[3].as_f64()?,
+    ];
+    if coords.iter().all(|v| v.is_finite()) && coords[2] > coords[0] && coords[3] > coords[1] {
+        Some(coords)
+    } else {
+        None
+    }
 }
 
 fn verification_text_for_action(action: &Action) -> Option<String> {
@@ -856,22 +882,39 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
         if action.action == ActionType::TypeText && needs_explicit {
             let target_pid = self.cache.current().map(|snapshot| snapshot.pid);
-            if let Ok(capture) = self
-                .bridge
-                .capture_ocr_for_pid_with_image_timeout(
-                    false,
-                    target_pid,
-                    std::time::Duration::from_secs(2),
-                )
-                .await
-            {
-                if ocr_contains_expected_text(&capture, action) {
+            let crop_rect = parse_verify_crop_rect(action);
+            let ocr_result = match crop_rect {
+                Some(rect) => {
+                    self.bridge
+                        .capture_ocr_region_timeout(
+                            target_pid,
+                            rect,
+                            std::time::Duration::from_millis(1200),
+                        )
+                        .await
+                }
+                None => {
+                    self.bridge
+                        .capture_ocr_for_pid_with_image_timeout(
+                            false,
+                            target_pid,
+                            std::time::Duration::from_secs(2),
+                        )
+                        .await
+                }
+            };
+            if let Ok(capture) = ocr_result {
+                let min_chars = if crop_rect.is_some() { 2 } else { 12 };
+                if ocr_contains_expected_text_with_min(&capture, action, min_chars) {
                     let diff = summarize_ui_diff(before_snap, self.cache.current());
+                    let label = if crop_rect.is_some() {
+                        "typed content confirmed by cropped region OCR"
+                    } else {
+                        "typed content confirmed by screen OCR"
+                    };
                     let effect = match diff {
-                        Some(summary) => {
-                            format!("{summary}; typed content confirmed by screen OCR")
-                        }
-                        None => "Effect: typed content confirmed by screen OCR".into(),
+                        Some(summary) => format!("{summary}; {label}"),
+                        None => format!("Effect: {label}"),
                     };
                     return (true, None, Some(effect));
                 }

@@ -264,6 +264,8 @@ pub enum IpcRequest {
         include_image: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_pid: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop_rect: Option<[f64; 4]>,
     },
     CancelCapture {
         id: String,

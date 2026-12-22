@@ -114,6 +114,15 @@ pub trait NativeBridge: Send + Sync {
     ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
         self.capture_ocr_with_image_timeout(include_image, timeout)
     }
+
+    fn capture_ocr_region_timeout(
+        &self,
+        target_pid: Option<i32>,
+        _crop_rect: [f64; 4],
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
+        self.capture_ocr_for_pid_with_image_timeout(false, target_pid, timeout)
+    }
     fn wait_for_screen_settle(
         &self,
         _quiet_ms: u64,
@@ -497,6 +506,32 @@ impl NativeBridge for UdsNativeBridge {
                         id,
                         include_image,
                         target_pid,
+                        crop_rect: None,
+                    },
+                    timeout,
+                )
+                .await?
+                .ok_or_else(|| BridgeError::Remote("Missing OCR payload".into()))?;
+            Ok(serde_json::from_value(val)?)
+        })
+    }
+
+    fn capture_ocr_region_timeout(
+        &self,
+        target_pid: Option<i32>,
+        crop_rect: [f64; 4],
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
+        Box::pin(async move {
+            let id = self.alloc_id();
+            let val = self
+                .send_request_with_timeout(
+                    id.clone(),
+                    IpcRequest::CaptureOcr {
+                        id,
+                        include_image: false,
+                        target_pid,
+                        crop_rect: Some(crop_rect),
                     },
                     timeout,
                 )

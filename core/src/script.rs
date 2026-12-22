@@ -505,6 +505,7 @@ pub async fn run_script_with_mark<B: NativeBridge>(
     let total = script.lines.len();
     let mut last_action_changed = false;
     let mut last_ax_delta = String::new();
+    let mut last_pointer_norm: Option<(f64, f64)> = None;
     let initial_labels: HashMap<String, (String, String)> = exec
         .cache()
         .current()
@@ -721,6 +722,34 @@ pub async fn run_script_with_mark<B: NativeBridge>(
             }
             ScriptStmt::Action(action) => {
                 let mut resolved_action = action.clone();
+                // Track the most recent normalized click/double point so `type focused`
+                // can verify text with a fast cropped OCR check on that exact region.
+                if matches!(resolved_action.action, ActionType::MouseClick) {
+                    let parts: Vec<&str> = item.raw.split_whitespace().collect();
+                    if parts.len() >= 3
+                        && (parts[0].eq_ignore_ascii_case("click")
+                            || parts[0].eq_ignore_ascii_case("double"))
+                    {
+                        if let (Ok(x), Ok(y)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
+                            if x.is_finite() && y.is_finite() && (0.0..=1000.0).contains(&x) && (0.0..=1000.0).contains(&y) {
+                                last_pointer_norm = Some((x, y));
+                            }
+                        }
+                    }
+                } else if resolved_action.action == ActionType::TypeText {
+                    if let Some((cx, cy)) = last_pointer_norm {
+                        let x1 = (cx - 140.0).clamp(0.0, 1000.0);
+                        let y1 = (cy - 70.0).clamp(0.0, 1000.0);
+                        let x2 = (cx + 140.0).clamp(0.0, 1000.0);
+                        let y2 = (cy + 70.0).clamp(0.0, 1000.0);
+                        if x2 > x1 && y2 > y1 {
+                            resolved_action.params.insert(
+                                "verify_crop_rect".into(),
+                                serde_json::json!([x1, y1, x2, y2]),
+                            );
+                        }
+                    }
+                }
                 if resolved_action.action == ActionType::OpenApp {
                     if let Some(target_raw) = resolved_action
                         .params
