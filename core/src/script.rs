@@ -382,6 +382,9 @@ fn parse_script_line(
 pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
+    if lower == "screenshot" {
+        return true;
+    }
     let Some(rest) = lower.strip_prefix("screenshot ") else {
         return false;
     };
@@ -422,7 +425,10 @@ fn parse_screenshot_coordinates(raw: &str) -> Option<([f64; 4], f64)> {
         parts[2].parse::<f64>().ok()?,
         parts[3].parse::<f64>().ok()?,
     ];
-    let padding = parts.get(4).and_then(|part| part.parse::<f64>().ok()).unwrap_or(32.0);
+    let padding = match parts.get(4) {
+        Some(part) => part.parse::<f64>().ok()?,
+        None => 32.0,
+    };
     if !coords.iter().all(|v| v.is_finite() && (0.0..=1000.0).contains(v))
         || coords[2] <= coords[0]
         || coords[3] <= coords[1]
