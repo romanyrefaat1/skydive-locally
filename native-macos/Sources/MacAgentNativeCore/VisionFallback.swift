@@ -165,7 +165,12 @@ public final class VisionFallback {
                   values[2] > 0,
                   values[3] > 0
             else { return nil }
-            return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+            return CGRect(
+                x: CGFloat(values[0]),
+                y: CGFloat(values[1]),
+                width: CGFloat(values[2]),
+                height: CGFloat(values[3])
+            )
         }
         let exactTitleMatch = targetWindowTitle
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -256,10 +261,10 @@ public final class VisionFallback {
                   rect[3] > rect[1]
             else { return nil }
             return CGRect(
-                x: captureFrame.origin.x + (rect[0] / 1000.0) * captureFrame.width,
-                y: captureFrame.origin.y + (rect[1] / 1000.0) * captureFrame.height,
-                width: ((rect[2] - rect[0]) / 1000.0) * captureFrame.width,
-                height: ((rect[3] - rect[1]) / 1000.0) * captureFrame.height
+                x: captureFrame.origin.x + CGFloat(rect[0] / 1000.0) * captureFrame.width,
+                y: captureFrame.origin.y + CGFloat(rect[1] / 1000.0) * captureFrame.height,
+                width: CGFloat((rect[2] - rect[0]) / 1000.0) * captureFrame.width,
+                height: CGFloat((rect[3] - rect[1]) / 1000.0) * captureFrame.height
             )
         }
 
@@ -408,10 +413,10 @@ public final class VisionFallback {
             }
             outputImage = cropped
             outputFrame = CGRect(
-                x: captureFrame.origin.x + (cropRect[0] / 1000.0) * captureFrame.width,
-                y: captureFrame.origin.y + (cropRect[1] / 1000.0) * captureFrame.height,
-                width: ((cropRect[2] - cropRect[0]) / 1000.0) * captureFrame.width,
-                height: ((cropRect[3] - cropRect[1]) / 1000.0) * captureFrame.height
+                x: captureFrame.origin.x + CGFloat(cropRect[0] / 1000.0) * captureFrame.width,
+                y: captureFrame.origin.y + CGFloat(cropRect[1] / 1000.0) * captureFrame.height,
+                width: CGFloat((cropRect[2] - cropRect[0]) / 1000.0) * captureFrame.width,
+                height: CGFloat((cropRect[3] - cropRect[1]) / 1000.0) * captureFrame.height
             )
         } else {
             outputImage = cgImage
