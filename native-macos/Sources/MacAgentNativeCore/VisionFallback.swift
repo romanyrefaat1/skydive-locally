@@ -38,6 +38,8 @@ public final class VisionFallback {
         includeImage: Bool = false,
         targetPID: Int32? = nil,
         captureMode: String = "focused_app",
+        targetWindowTitle: String? = nil,
+        targetWindowBounds: [Double]? = nil,
         cropRect: [Double]? = nil
     ) async throws -> VisionCaptureResult {
         let timing = startTiming(
@@ -62,12 +64,16 @@ public final class VisionFallback {
         // the PID cached in an AX snapshot can become stale between observation and capture.
         // Retain the snapshot PID as a fallback when the frontmost app exposes no window.
         var candidateApps: [NSRunningApplication] = []
-        if let frontmostApp {
-            candidateApps.append(frontmostApp)
-        }
-        if let requestedApp,
-           !candidateApps.contains(where: { $0.processIdentifier == requestedApp.processIdentifier }) {
-            candidateApps.append(requestedApp)
+        // A region is expressed in the AX snapshot's window coordinate space. In that
+        // case, prefer the snapshot process so the requested crop cannot be applied to
+        // an unrelated foreground window. Ordinary focused-app captures prefer live focus.
+        let preferSnapshotWindow = cropRect != nil || targetWindowBounds != nil
+        let orderedApps = preferSnapshotWindow
+            ? [requestedApp, frontmostApp].compactMap { $0 }
+            : [frontmostApp, requestedApp].compactMap { $0 }
+        for candidate in orderedApps where
+            !candidateApps.contains(where: { $0.processIdentifier == candidate.processIdentifier }) {
+            candidateApps.append(candidate)
         }
         guard !candidateApps.isEmpty else {
             throw NSError(
@@ -148,10 +154,42 @@ public final class VisionFallback {
             }
         }
 
+        let requestedFrame: CGRect? = targetWindowBounds.flatMap { values in
+            guard values.count == 4,
+                  values.allSatisfy({ $0.isFinite }),
+                  values[2] > 0,
+                  values[3] > 0
+            else { return nil }
+            return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+        }
+        let exactTitleMatch = targetWindowTitle
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { requestedTitle in
+                appWindows.first(where: {
+                    ($0.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == requestedTitle
+                })
+            }
+        let geometryMatch: SCWindow? = requestedFrame.flatMap { frame in
+            let score: (SCWindow) -> CGFloat = { window in
+                let candidate = window.frame
+                let intersection = candidate.intersection(frame)
+                let intersectionArea = intersection.isNull ? 0 : intersection.width * intersection.height
+                let unionArea = candidate.width * candidate.height + frame.width * frame.height - intersectionArea
+                let iouPenalty = unionArea > 0 ? 1 - intersectionArea / unionArea : 1
+                let scale = max(frame.width, frame.height, 1)
+                let centerPenalty = hypot(candidate.midX - frame.midX, candidate.midY - frame.midY) / scale
+                let sizePenalty = abs(candidate.width - frame.width) / max(frame.width, 1)
+                    + abs(candidate.height - frame.height) / max(frame.height, 1)
+                return iouPenalty + centerPenalty * 0.25 + sizePenalty * 0.1
+            }
+            return appWindows.min(by: { score($0) < score($1) })
+        }
         guard let targetApp,
-              let targetWin = appWindows.max(by: {
-                  ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
-              }) else {
+              let targetWin = exactTitleMatch
+                ?? geometryMatch
+                ?? appWindows.max(by: {
+                    ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
+                }) else {
             let requestedName = requestedApp?.localizedName ?? "requested app"
             let frontmostName = frontmostApp?.localizedName ?? "frontmost app"
             throw NSError(
