@@ -547,7 +547,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                     execution_ms: 0,
                     verification_ms: 0,
                     observed_value: Some(format!(
-                        "Effect: \\"{label}\\" is already active; skipped redundant press"
+                        "Effect: \"{label}\" is already active; skipped redundant press"
                     )),
                     error: None,
                 };
