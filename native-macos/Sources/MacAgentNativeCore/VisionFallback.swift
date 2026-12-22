@@ -61,6 +61,8 @@ public final class VisionFallback {
         } else {
             targetApp = NSWorkspace.shared.frontmostApplication
         }
+        let normalizedMode = captureMode.lowercased()
+        let isFullScreenCapture = normalizedMode == "full_screen" || normalizedMode == "fullscreen"
         let frontmostApp = NSWorkspace.shared.frontmostApplication
 
         // The agent observes the frontmost app. Prefer the live frontmost process because
@@ -78,7 +80,7 @@ public final class VisionFallback {
             !candidateApps.contains(where: { $0.processIdentifier == candidate.processIdentifier }) {
             candidateApps.append(candidate)
         }
-        guard !candidateApps.isEmpty else {
+        guard !candidateApps.isEmpty || isFullScreenCapture else {
             throw NSError(
                 domain: "VisionFallback",
                 code: 1,
@@ -125,25 +127,31 @@ public final class VisionFallback {
                             break
                         }
                     }
-                    if !appWindows.isEmpty || attempt == 2 {
+
+                    if targetApp != nil || (isFullScreenCapture && !availableDisplays.isEmpty) || attempt == 2 {
                         break
                     }
                     try await Task.sleep(nanoseconds: 150_000_000)
                 }
-                let enumerationDetails: [String: Any] = [
+                var enumerationDetails: [String: Any] = [
                     "request_id": requestID,
                     "attempts": enumerationAttempts,
                     "matching_windows": appWindows.count,
                 ]
-                if appWindows.isEmpty {
+                if let targetApp {
+                    enumerationDetails["matched_pid"] = targetApp.processIdentifier
+                    enumerationDetails["matched_app"] = targetApp.localizedName ?? "app"
+                    stageTiming.finish(phase: "success", details: enumerationDetails)
+                } else if isFullScreenCapture && !availableDisplays.isEmpty {
+                    enumerationDetails["matched_app"] = "display-only"
+                    stageTiming.finish(phase: "success", details: enumerationDetails)
+                } else {
                     stageTiming.finish(
                         phase: "error",
                         details: enumerationDetails.merging(
                             ["error": "No visible window for frontmost app"]
                         ) { _, new in new }
                     )
-                } else {
-                    stageTiming.finish(phase: "success", details: enumerationDetails)
                 }
             } catch {
                 stageTiming.finish(
@@ -184,12 +192,12 @@ public final class VisionFallback {
             }
             return appWindows.min(by: { score($0) < score($1) })
         }
-        guard let targetApp,
-              let targetWin = exactTitleMatch
-                ?? geometryMatch
-                ?? appWindows.max(by: {
-                    ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
-                }) else {
+        let targetWin = exactTitleMatch
+            ?? geometryMatch
+            ?? appWindows.max(by: {
+                ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
+            })
+        if !isFullScreenCapture && (targetApp == nil || targetWin == nil) {
             let requestedName = requestedApp?.localizedName ?? "requested app"
             let frontmostName = frontmostApp?.localizedName ?? "frontmost app"
             throw NSError(
@@ -202,14 +210,17 @@ public final class VisionFallback {
             )
         }
 
-        let normalizedMode = captureMode.lowercased()
         let captureFrame: CGRect
         let filter: SCContentFilter
-        if normalizedMode == "full_screen" || normalizedMode == "fullscreen" {
-            let center = CGPoint(x: targetWin.frame.midX, y: targetWin.frame.midY)
-            guard let display = availableDisplays.first(where: { $0.frame.contains(center) })
-                ?? availableDisplays.first
-            else {
+        if isFullScreenCapture {
+            let anchorFrame = targetWin?.frame ?? NSScreen.main?.frame
+            let anchorCenter = anchorFrame.map {
+                CGPoint(x: $0.midX, y: $0.midY)
+            }
+            let display = anchorCenter.flatMap { center in
+                availableDisplays.first(where: { $0.frame.contains(center) })
+            } ?? availableDisplays.first
+            guard let display else {
                 throw NSError(
                     domain: "VisionFallback",
                     code: 6,
@@ -219,6 +230,13 @@ public final class VisionFallback {
             filter = SCContentFilter(display: display, excludingWindows: [])
             captureFrame = display.frame
         } else {
+            guard let targetWin else {
+                throw NSError(
+                    domain: "VisionFallback",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "No visible target window is available for focused-app capture"]
+                )
+            }
             filter = SCContentFilter(desktopIndependentWindow: targetWin)
             captureFrame = targetWin.frame
         }
@@ -262,7 +280,7 @@ public final class VisionFallback {
                         requestID: requestID,
                         details: [
                             "request_id": requestID,
-                            "window_id": targetWin.windowID,
+                            "window_id": targetWin?.windowID ?? 0,
                             "window_width": captureFrame.width,
                             "window_height": captureFrame.height,
                             "attempt": attempt + 1,
