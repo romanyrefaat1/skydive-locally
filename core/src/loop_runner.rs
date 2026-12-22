@@ -1451,11 +1451,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                 if single_loop_mode {
                     println!("[SingleLoop] Switching to lazy AX-only turn: {reason}");
                     force_tier1_next_turn = false;
-                    last_error = Some(if reason.is_empty() {
-                        "Effect: switched to lazy AX-only turn (no screenshot attached). Call `screenshot` if visual inspection is needed."
+                    last_error = Some(if supplied_visual_checkpoint {
+                        "Effect: switched to lazy AX-only turn. A fresh visual checkpoint was already captured and supplied to the visual planner. Compare the current AX/DOM evidence with the requested outcome; do not request the same screenshot/check again. If AX/DOM cannot verify a material visual detail, hand back to vision with that exact unresolved detail."
+                            .into()
+                    } else if reason.is_empty() {
+                        "Effect: switched to lazy AX-only turn (no screenshot attached). Use AX/DOM evidence; request visual observation only for a specific unresolved visual fact."
                             .into()
                     } else {
-                        format!("Effect: switched to lazy AX-only turn ({reason}). Call `screenshot` if visual inspection is needed.")
+                        format!("Effect: switched to lazy AX-only turn ({reason}). Use AX/DOM evidence; request visual observation only for a specific unresolved visual fact.")
                     });
                 } else {
                     println!("[Tier2 -> Tier1] Handing back to text planner: {reason}");
