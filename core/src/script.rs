@@ -467,7 +467,7 @@ fn is_screenshot_target_token(raw: &str, targets: &[VisualTarget]) -> bool {
     if let Ok(idx) = raw.parse::<usize>() {
         return targets.iter().any(|t| t.index == idx);
     }
-    raw.starts_with("el_") || raw.starts_with("ax_")
+    raw.starts_with("el_") || raw.starts_with("ax_") || raw.starts_with("dom_")
 }
 
 fn element_label(el: &UiElement) -> Option<&str> {
@@ -1260,6 +1260,33 @@ mod tests {
         let mut after = before.clone();
         after.elements[0].value = Some("hello".into());
         assert_eq!(summarize_interaction_state_change(Some(&before), Some(&after)), None);
+    }
+
+    #[test]
+    fn screenshot_commands_select_capture_scope_and_padded_region() {
+        let full = parse_script("screenshot full_screen", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &full.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_mode__:full_screen"
+        ));
+
+        let focused = parse_script("screenshot focused_app", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &focused.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_mode__:focused_app"
+        ));
+
+        let region = parse_script("screenshot coordinates 200 300 400 500 20", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &region.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_crop__:180.0,280.0,420.0,520.0:padding=20.0"
+        ));
+
+        let dom = parse_script("screenshot dom item ax_123 48", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &dom.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_dom__:ax_123:padding=48.0"
+        ));
     }
 
     #[test]
