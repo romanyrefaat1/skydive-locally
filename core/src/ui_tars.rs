@@ -1540,7 +1540,7 @@ fn mark_consequential_action(
                     ]
                     .into_iter()
                     .flatten()
-                    .any(contains_consequential_term)
+                    .any(crate::policy::contains_consequential_control_term)
             }))
     {
         reason = Some("UI-TARS requested Enter while a consequential control is focused".into());
