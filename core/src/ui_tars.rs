@@ -77,6 +77,14 @@ const SCRIPT_COMMANDS: &[ScriptCommandSpec] = &[
         syntax: "check visual \"EXPECTATION\" or check ax \"EXPECTATION\"",
     },
     ScriptCommandSpec {
+        name: "remember",
+        syntax: "remember \"NOTE\" (save a session-only lesson to keep in mind on later turns)",
+    },
+    ScriptCommandSpec {
+        name: "assert",
+        syntax: "assert changed | assert focused | assert has \"TEXT\" | assert diff X1 Y1 X2 Y2 (fast local check, no VLM; use freely inside multi-step scripts)",
+    },
+    ScriptCommandSpec {
         name: "open",
         syntax: "open APP_OR_WEBSITE",
     },
@@ -114,11 +122,32 @@ const SYSTEM_PROMPT_PREFIX: &str = "Control the macOS screen (a screenshot is at
 const LOCAL_SYSTEM_PROMPT: &str = r#"Return either one compact line OR a multi-line SkydiveScript (one command per newline, optional # comments), with no JSON, reasoning, title line (no "draw ...:"), or prose. Never chain actions with | on one line. Start immediately with the first valid action:
 Use `open <app or website>` to launch or switch to any app/site (it automatically waits for the page to load and reports loaded/failed; never call `open` again once loaded).
 Use `open_folder <folder>` for a standard macOS user folder: downloads, desktop, documents, pictures, music, movies, or applications. Never pass a filesystem path to `open`; use `open_folder` instead.
-Example multi-line script (start multi-step scripts with a brief `# plan:` comment):
-# plan: select tool, perform action, enter label, verify visually
+Examples (start multi-step scripts with `# plan:`):
+1) User: "open downloads and check readme"
+open example.com
+open_folder downloads
+wait 1
+check ax "readme"
+2) User: "draw a box labeled API"
+# plan: baseline, draw, label, assert locally, verify
+screenshot mark
 press ax_tool_id
 drag 150 300 300 400
-type focused Label
+assert diff 140 290 310 410
+assert changed
+double 225 350
+assert focused
+type focused API
+assert has "API"
+key escape
+check visual "API inside box"
+3) User: "highlight item, open context menu, scroll"
+circle 350 300 450 400
+click 200 200
+right 200 200
+scroll down
+4) User: "looks good, finish"
+done
 Script statements: {SCRIPT_COMMANDS}
 Single-line decisions (not script statements): reply TEXT | ask TEXT | watch CONDITION | tier1 [REASON]
 Command preconditions:
@@ -297,7 +326,9 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         "key_command ::= \"key \" line_text".to_string(),
         "type_command ::= \"type \" type_place \" \" line_text".to_string(),
         "wait_command ::= \"wait\" (\" \" unsigned_number)?".to_string(),
+        "remember_command ::= \"remember \" quoted_text".to_string(),
         "check_command ::= (\"check visual \" | \"check ax \") quoted_text".to_string(),
+        "assert_command ::= \"assert \" (\"changed\" | \"focused\" | (\"has \" quoted_text) | (\"diff \" coordinate \" \" coordinate \" \" coordinate \" \" coordinate))".to_string(),
         "open_command ::= \"open \" line_text".to_string(),
         {
             let mut args = vec![
@@ -328,7 +359,9 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
     all_commands.extend(base.iter().map(|name| name.to_string()));
     all_commands.push("open_command".to_string());
     all_commands.push("open_folder_command".to_string());
+    all_commands.push("remember_command".to_string());
     all_commands.push("check_command".to_string());
+    all_commands.push("assert_command".to_string());
     all_commands.push("screenshot_command".to_string());
 
     rules.push(format!(

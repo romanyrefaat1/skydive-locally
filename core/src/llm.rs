@@ -47,6 +47,7 @@ pub struct VlmActionResponse {
     pub inference_ms: u64,
     pub prompt_tokens: Option<u64>,
     pub cached_prompt_tokens: Option<u64>,
+    pub finish_reason: Option<String>,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1290,6 +1291,7 @@ impl VlmClient {
             inference_ms,
             prompt_tokens,
             cached_prompt_tokens,
+            finish_reason: Some(finish_reason.to_string()),
         })
     }
 

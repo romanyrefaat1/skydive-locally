@@ -14,6 +14,14 @@ pub enum CheckCapability {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum ScriptAssert {
+    Changed,
+    Focused,
+    HasText(String),
+    Diff([f64; 4]),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScriptStmt {
     Action(Action),
     Wait(Duration),
@@ -22,6 +30,8 @@ pub enum ScriptStmt {
         capability: CheckCapability,
         expectation: String,
     },
+    Assert(ScriptAssert),
+    Remember(String),
     Done,
 }
 
@@ -265,6 +275,46 @@ fn parse_script_line(
             expectation,
         });
     }
+    if let Some(after) = lower.strip_prefix("assert ") {
+        let after_trim = after.trim();
+        let rest = line["assert ".len()..].trim();
+        let assertion = if after_trim == "changed" {
+            ScriptAssert::Changed
+        } else if after_trim == "focused" {
+            ScriptAssert::Focused
+        } else if after_trim.starts_with("diff ") {
+            let coords = parse_screenshot_crop_coords(rest[5..].trim())
+                .ok_or_else(|| "assert diff expects 4 coordinates: `assert diff X1 Y1 X2 Y2`".to_string())?;
+            ScriptAssert::Diff(coords)
+        } else if after_trim.starts_with("has ") {
+            let needle = rest[4..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string();
+            if needle.is_empty() {
+                return Err("assert has expectation cannot be empty".into());
+            }
+            ScriptAssert::HasText(needle)
+        } else {
+            return Err("assert expects `changed`, `focused`, `has \"TEXT\"`, or `diff X1 Y1 X2 Y2`".into());
+        };
+        return Ok(ScriptStmt::Assert(assertion));
+    }
+
+    if let Some(_after) = lower.strip_prefix("remember ") {
+        let note = line["remember ".len()..]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if note.is_empty() {
+            return Err("remember note cannot be empty".into());
+        }
+        return Ok(ScriptStmt::Remember(note));
+    }
 
     match parse_ui_tars_response(line, capture, targets)? {
         UiTarsDecision::Execute(action) => Ok(ScriptStmt::Action(action)),
@@ -393,6 +443,59 @@ pub async fn run_script<B: NativeBridge>(
     run_script_with_mark(exec, script, None).await
 }
 
+fn snapshot_ax_state(
+    snapshot: Option<&crate::schema::UiSnapshot>,
+) -> HashMap<String, (String, bool, String, bool)> {
+    let Some(snap) = snapshot else {
+        return HashMap::new();
+    };
+    snap.elements
+        .iter()
+        .filter_map(|el| {
+            let label = element_label(el).unwrap_or("").trim().to_string();
+            let val = el.value.as_deref().unwrap_or("").trim().to_string();
+            if label.is_empty() && !el.focused && val.is_empty() {
+                None
+            } else {
+                let name = if label.is_empty() { el.role.clone() } else { label };
+                Some((el.id.clone(), (name, el.focused, val, el.enabled)))
+            }
+        })
+        .collect()
+}
+
+fn format_ax_delta(
+    before: &HashMap<String, (String, bool, String, bool)>,
+    after: &HashMap<String, (String, bool, String, bool)>,
+) -> String {
+    let mut changes: Vec<String> = Vec::new();
+    for (id, (name, focused, val, enabled)) in after {
+        if let Some((_, prev_focused, prev_val, prev_enabled)) = before.get(id) {
+            if *focused && !*prev_focused {
+                changes.push(format!("focus -> \"{name}\""));
+            }
+            if val != prev_val {
+                let short_old: String = prev_val.chars().take(24).collect();
+                let short_new: String = val.chars().take(24).collect();
+                changes.push(format!("\"{name}\": \"{short_old}\" -> \"{short_new}\""));
+            }
+            if *enabled != *prev_enabled {
+                changes.push(format!("\"{name}\" {}", if *enabled { "enabled" } else { "disabled" }));
+            }
+        } else if *focused {
+            changes.push(format!("focus -> \"{name}\""));
+        }
+        if changes.len() >= 3 {
+            break;
+        }
+    }
+    if changes.is_empty() {
+        "no AX change".to_string()
+    } else {
+        changes.join("; ")
+    }
+}
+
 pub async fn run_script_with_mark<B: NativeBridge>(
     exec: &mut AgentExecutor<B>,
     script: &SkydiveScript,
@@ -400,6 +503,8 @@ pub async fn run_script_with_mark<B: NativeBridge>(
 ) -> ScriptOutcome {
     let mut completed_steps = Vec::new();
     let total = script.lines.len();
+    let mut last_action_changed = false;
+    let mut last_ax_delta = String::new();
     let initial_labels: HashMap<String, (String, String)> = exec
         .cache()
         .current()
@@ -489,6 +594,131 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     remaining_lines: remaining(idx + 1),
                 };
             }
+            ScriptStmt::Assert(assertion) => {
+                let fail_msg = match assertion {
+                    ScriptAssert::Changed => {
+                        if last_action_changed {
+                            None
+                        } else {
+                            Some(if last_ax_delta.is_empty() {
+                                "assert changed failed: previous action did not produce a verified change".to_string()
+                            } else {
+                                format!("assert changed failed: previous action did not produce a verified change (last AX delta: {last_ax_delta})")
+                            })
+                        }
+                    }
+                    ScriptAssert::Focused => {
+                        let has_focused_input = exec
+                            .cache()
+                            .current()
+                            .map(|snap| {
+                                snap.elements.iter().any(|el| {
+                                    let role = el.role.to_ascii_lowercase();
+                                    el.focused
+                                        && (role.contains("textfield")
+                                            || role.contains("textarea")
+                                            || role.contains("textbox")
+                                            || role.contains("combobox")
+                                            || role.contains("searchfield"))
+                                })
+                            })
+                            .unwrap_or(false);
+                        if has_focused_input {
+                            None
+                        } else {
+                            {
+                            let actual = exec
+                                .cache()
+                                .current()
+                                .and_then(|snap| snap.elements.iter().find(|el| el.focused))
+                                .map(|el| {
+                                    let lbl = element_label(el).unwrap_or("");
+                                    format!("\"{lbl}\" (role: {})", el.role)
+                                })
+                                .unwrap_or_else(|| "none".to_string());
+                            Some(format!("assert focused failed: no text input is focused (currently focused: {actual})"))
+                        }
+                        }
+                    }
+                    ScriptAssert::Diff(rect) => {
+                        let baseline = marked_frame.as_deref().and_then(|slot| slot.as_ref());
+                        let Some(prev) = baseline else {
+                            let error = "assert diff failed: no baseline frame; call `screenshot mark` first".to_string();
+                            return ScriptOutcome {
+                                completed_steps,
+                                stop_reason: ScriptStopReason::ActionFailed { error },
+                                stopped_at_line: Some(item.line_number),
+                                remaining_lines: remaining(idx),
+                            };
+                        };
+                        let target_pid = exec.cache().current().map(|snap| snap.pid);
+                        match exec
+                            .bridge()
+                            .capture_ocr_for_pid_with_image_timeout(true, target_pid, Duration::from_secs(2))
+                            .await
+                        {
+                            Ok(after) => match crate::loop_runner::region_pixels_changed(prev, &after, *rect) {
+                                Some(true) => None,
+                                Some(false) => Some(format!(
+                                    "assert diff failed: no pixel change inside [{:.0},{:.0},{:.0},{:.0}]",
+                                    rect[0], rect[1], rect[2], rect[3]
+                                )),
+                                None => Some("assert diff failed: could not decode baseline/current frame".to_string()),
+                            },
+                            Err(err) => Some(format!("assert diff failed: screenshot capture error: {err}")),
+                        }
+                    }
+                    ScriptAssert::HasText(needle) => {
+                        let needle_lower = needle.to_ascii_lowercase();
+                        let found = exec
+                            .cache()
+                            .current()
+                            .map(|snap| {
+                                snap.elements.iter().any(|el| {
+                                    element_label(el)
+                                        .is_some_and(|lbl| lbl.to_ascii_lowercase().contains(&needle_lower))
+                                        || el.value.as_deref()
+                                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle_lower))
+                                })
+                            })
+                            .unwrap_or(false);
+                        if found {
+                            None
+                        } else {
+                            {
+                            let actual_val = exec
+                                .cache()
+                                .current()
+                                .and_then(|snap| {
+                                    snap.elements
+                                        .iter()
+                                        .find(|el| el.focused && el.value.as_deref().is_some_and(|v| !v.is_empty()))
+                                        .and_then(|el| el.value.as_deref())
+                                })
+                                .map(|v| {
+                                    let short: String = v.chars().take(80).collect();
+                                    format!(" (focused field currently has: \"{short}\")")
+                                })
+                                .unwrap_or_default();
+                            Some(format!("assert has failed: no AX element contains \"{needle}\"{actual_val}"))
+                        }
+                        }
+                    }
+                };
+                if let Some(error) = fail_msg {
+                    return ScriptOutcome {
+                        completed_steps,
+                        stop_reason: ScriptStopReason::ActionFailed { error },
+                        stopped_at_line: Some(item.line_number),
+                        remaining_lines: remaining(idx),
+                    };
+                }
+                completed_steps.push(item.raw.clone());
+            }
+            ScriptStmt::Remember(note) => {
+                println!("[Remember] {note}");
+                completed_steps.push(item.raw.clone());
+            }
             ScriptStmt::Action(action) => {
                 let mut resolved_action = action.clone();
                 if resolved_action.action == ActionType::OpenApp {
@@ -544,7 +774,32 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                 let mut resolved_action = resolved_action;
                 crate::risk_gate::annotate_if_risky(&mut resolved_action, exec.cache().current())
                     .await;
+                if item.raw.trim().eq_ignore_ascii_case("key escape") {
+                    let has_focused_input = exec
+                        .cache()
+                        .current()
+                        .map(|snap| {
+                            snap.elements.iter().any(|el| {
+                                let role = el.role.to_ascii_lowercase();
+                                el.focused
+                                    && (role.contains("textfield")
+                                        || role.contains("textarea")
+                                        || role.contains("textbox")
+                                        || role.contains("combobox")
+                                        || role.contains("searchfield"))
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !has_focused_input {
+                        println!("[KeyGuard] Skipping key escape: no text input focused");
+                        completed_steps.push(format!("{} (skipped: no text input focused)", item.raw));
+                        continue;
+                    }
+                }
+                let ax_before = snapshot_ax_state(exec.cache().current());
                 let result = exec.execute(resolved_action).await;
+                let ax_after = snapshot_ax_state(exec.cache().current());
+                last_ax_delta = format_ax_delta(&ax_before, &ax_after);
                 if !result.success || !result.verified {
                     let error = result
                         .error
@@ -568,7 +823,7 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                         && next_is_escape
                         && has_later_visual_check;
                     if soft_unverified_press || soft_unverified_type {
-                        completed_steps.push(format!("{} (unverified)", item.raw));
+                        completed_steps.push(format!("{} (unverified) [{last_ax_delta}]", item.raw));
                         continue;
                     }
                     return ScriptOutcome {
@@ -578,7 +833,8 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                         remaining_lines: remaining(idx),
                     };
                 }
-                completed_steps.push(item.raw.clone());
+                last_action_changed = result.verified;
+                completed_steps.push(format!("{} [{last_ax_delta}]", item.raw));
             }
         }
     }

@@ -266,6 +266,7 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut marked_frame: Option<crate::schema::VisionCapture> = None;
     let mut last_seen_capture: Option<crate::schema::VisionCapture> = None;
     let mut pending_screenshot_request: Option<String> = None;
+    let mut session_memories: Vec<String> = Vec::new();
     let mut active_crop_rect: Option<[f64; 4]> = None;
     let mut pending_watch_condition: Option<String> = None;
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
@@ -711,7 +712,14 @@ pub async fn run_task_loop_with_ocr_and_router<
                                         );
                                     }
                                     PixelDiffResult::ChangedRegion(diff_rect) => {
-                                        if let Some(b64) =
+                                        let crop_area = (diff_rect[2] - diff_rect[0]) * (diff_rect[3] - diff_rect[1]);
+                                        if crop_area >= 700_000.0 {
+                                            println!("[Screenshot] pixel diff covers {:.0}% of window; keeping normal resized frame", crop_area / 10_000.0);
+                                            screenshot_note = Some(format!(
+                                                "Screenshot diff: broad change [{:.0},{:.0},{:.0},{:.0}] (normal resized frame attached).",
+                                                diff_rect[0], diff_rect[1], diff_rect[2], diff_rect[3]
+                                            ));
+                                        } else                                         if let Some(b64) =
                                             capture.image_base64.as_deref().and_then(|img| {
                                                 crop_jpeg_base64_normalized(
                                                     img,
@@ -843,6 +851,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                     .as_deref()
                     .filter(|value| !value.trim().is_empty())
                 {
+                    if !session_memories.is_empty() {
+                        prompt = format!(
+                            "{prompt}\nSession notes (remembered earlier in this run): {}",
+                            session_memories.join(" | ")
+                        );
+                    }
                     prompt = format!(
                         "{prompt}\nLast action effect (do not repeat a completed click): {effect}"
                     );
@@ -867,6 +881,20 @@ pub async fn run_task_loop_with_ocr_and_router<
                 } else {
                     crate::ui_tars::tool_calls_to_output(&response.tool_calls)
                         .map_err(crate::llm::LlmError::InvalidJson)?
+                };
+                let raw_output = if response.tool_calls.is_empty()
+                    && response.finish_reason.as_deref() == Some("length")
+                {
+                    if let Some((prefix, _incomplete_tail)) = raw_output.rsplit_once('\n') {
+                        println!(
+                            "[VLM][truncate] finish_reason=length; dropping incomplete final line and executing prefix"
+                        );
+                        prefix.trim_end().to_string()
+                    } else {
+                        raw_output
+                    }
+                } else {
+                    raw_output
                 };
                 let has_tool_calls = !response.tool_calls.is_empty();
                 let tool_script = crate::ui_tars::tool_calls_are_script(&response.tool_calls);
@@ -917,9 +945,15 @@ pub async fn run_task_loop_with_ocr_and_router<
                     ) {
                         Ok(script) => (script, raw_output),
                         Err(err) => {
-                            let retry_prompt = format!(
-                                "{prompt}\nPREVIOUS SCRIPT ERROR: {err}. Emit valid SkydiveScript lines only: one action per newline, no pipe chaining, no title/heading line (prefix comments with #). All coordinate values must be finite and within the inclusive 0..1000 window range; never rely on clamping. Keep drawn objects inside the visible window margins and resize/reposition the layout instead of placing an endpoint outside the window."
-                            );
+                            let retry_prompt = if err == "script is empty" && has_script_comments {
+                                format!(
+                                    "{prompt}\nEmit at least one executable command after `# plan:` (do not return comment-only output)."
+                                )
+                            } else {
+                                format!(
+                                    "{prompt}\nPREVIOUS SCRIPT ERROR: {err}. Emit valid SkydiveScript lines only: one action per newline, no pipe chaining, no title/heading line (prefix comments with #). All coordinate values must be finite and within the inclusive 0..1000 window range; never rely on clamping. Keep drawn objects inside the visible window margins and resize/reposition the layout instead of placing an endpoint outside the window."
+                                )
+                            };
                             let retry_resp = vlm
                                 .complete_ui_tars_action(
                                     &system_prompt,
@@ -933,6 +967,20 @@ pub async fn run_task_loop_with_ocr_and_router<
                             } else {
                                 crate::ui_tars::tool_calls_to_output(&retry_resp.tool_calls)
                                     .map_err(crate::llm::LlmError::InvalidJson)?
+                            };
+                            let retry_output = if retry_resp.tool_calls.is_empty()
+                                && retry_resp.finish_reason.as_deref() == Some("length")
+                            {
+                                if let Some((prefix, _)) = retry_output.rsplit_once('\n') {
+                                    println!(
+                                        "[VLM][truncate] finish_reason=length on retry; dropping incomplete final line and executing prefix"
+                                    );
+                                    prefix.trim_end().to_string()
+                                } else {
+                                    retry_output
+                                }
+                            } else {
+                                retry_output
                             };
                             let retry_script = crate::script::parse_script(
                                 &retry_output,
@@ -1385,6 +1433,13 @@ pub async fn run_task_loop_with_ocr_and_router<
                             && !feedback.contains("Policy denied:");
                         if needs_fresh_visual {
                             force_visual_next_turn = true;
+                            if feedback.contains("no AX change")
+                                || feedback.contains("No accessibility or visual screen change")
+                                || feedback.contains("assert diff failed")
+                                || feedback.contains("assert changed failed")
+                            {
+                                pending_screenshot_request = Some("__diff__".to_string());
+                            }
                         }
                         replans += 1;
                         if last_error.as_deref() == Some(feedback.as_str()) {
@@ -1525,6 +1580,16 @@ pub async fn run_task_loop_with_ocr_and_router<
                 } else {
                     summary
                 };
+                if instruction_requires_visible_change(active_instruction)
+                    && summary.contains('?')
+                {
+                    return TaskOutcome {
+                        completed: false,
+                        summary,
+                        steps_taken,
+                        replans,
+                    };
+                }
                 if tier == CompletionTier::Visual && pending_resume_goal.is_some() {
                     let goal = pending_resume_goal.take().unwrap_or_default();
                     println!("[Tier2 -> Tier1] Returning visual answer to text planner: {summary}");
@@ -3667,6 +3732,57 @@ fn compute_pixel_diff_crop_norm(
     } else {
         PixelDiffResult::ChangedRegion([x1, y1, x2, y2])
     }
+}
+
+pub(crate) fn region_pixels_changed(
+    before: &crate::schema::VisionCapture,
+    after: &crate::schema::VisionCapture,
+    rect: [f64; 4],
+) -> Option<bool> {
+    let (Some(b_img), Some(a_img)) = (before.image_base64.as_deref(), after.image_base64.as_deref())
+    else {
+        return None;
+    };
+    if b_img == a_img {
+        return Some(false);
+    }
+    let (Some(b_bmp), Some(a_bmp)) = (
+        decode_jpeg_to_small_bmp(b_img, 320, "assert_before"),
+        decode_jpeg_to_small_bmp(a_img, 320, "assert_after"),
+    ) else {
+        return None;
+    };
+    let (Some((b_off, bw, bh, b_stride, b_px, b_up)), Some((a_off, aw, ah, a_stride, a_px, a_up))) =
+        (parse_bmp_header(&b_bmp), parse_bmp_header(&a_bmp))
+    else {
+        return None;
+    };
+    if bw != aw || bh != ah || b_px != a_px {
+        return None;
+    }
+    let x_start = ((rect[0].clamp(0.0, 1000.0) / 1000.0) * bw as f64).floor() as usize;
+    let y_start = ((rect[1].clamp(0.0, 1000.0) / 1000.0) * bh as f64).floor() as usize;
+    let x_end = (((rect[2].clamp(0.0, 1000.0) / 1000.0) * bw as f64).ceil() as usize).min(bw);
+    let y_end = (((rect[3].clamp(0.0, 1000.0) / 1000.0) * bh as f64).ceil() as usize).min(bh);
+    const PIXEL_DIFF_THRESHOLD: i32 = 36;
+    for y in y_start..y_end {
+        let b_row = b_off + (if b_up { bh - 1 - y } else { y }) * b_stride;
+        let a_row = a_off + (if a_up { ah - 1 - y } else { y }) * a_stride;
+        for x in x_start..x_end {
+            let bi = b_row + x * b_px;
+            let ai = a_row + x * a_px;
+            let mut delta = (b_bmp[bi] as i32 - a_bmp[ai] as i32).abs()
+                + (b_bmp[bi + 1] as i32 - a_bmp[ai + 1] as i32).abs()
+                + (b_bmp[bi + 2] as i32 - a_bmp[ai + 2] as i32).abs();
+            if b_px == 4 {
+                delta += (b_bmp[bi + 3] as i32 - a_bmp[ai + 3] as i32).abs();
+            }
+            if delta > PIXEL_DIFF_THRESHOLD {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Crops a base64-encoded JPEG image to a normalized `0..1000` rectangle using macOS built-in
