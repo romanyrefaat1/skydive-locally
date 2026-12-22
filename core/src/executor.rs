@@ -192,7 +192,7 @@ fn consequential_action_confirmation_reason(
             .params
             .get("text")
             .and_then(|value| value.as_str())
-            .is_some_and(|text| text.ends_with('\\n') || text.ends_with('\\r'));
+            .is_some_and(|text| text.ends_with('\n') || text.ends_with('\r'));
         let is_multiline = target_element.is_some_and(|element| is_multiline_text_role(&element.role));
         if includes_submit_key && !is_multiline {
             return Some(
