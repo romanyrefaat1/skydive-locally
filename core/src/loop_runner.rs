@@ -874,6 +874,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                                     turn_crop_rect = Some(crop_rect);
                                 }
                             }
+                        } else {
+                            screenshot_note = Some(format!(
+                                "Screenshot requested to verify: {req}. The focused application window was captured."
+                            ));
                         }
                     }
                     if capture.image_base64.is_some() && capture_crop_rect.is_none() {
@@ -1582,7 +1586,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 || expectation.starts_with("__crop_target__:")
                                 || expectation.starts_with("__capture_mode__:")
                                 || expectation.starts_with("__capture_crop__:")
-                                || expectation.starts_with("__capture_dom__:");
+                                || expectation.starts_with("__capture_dom__:")
+                                || crate::script::is_special_screenshot_command(
+                                    &format!("screenshot {expectation}")
+                                );
                             if !is_special
                                 && actions_since_visual_checkpoint < min_actions_before_visual_checkpoint
                                 && !(completed_ui_actions == 0 && consecutive_visual_checkpoints_no_progress == 0 && visual_checkpoints_taken == 0)
