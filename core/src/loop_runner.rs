@@ -4059,6 +4059,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_screenshot_reason_uses_focused_app_capture() {
+        let (mode, crop, note) = resolve_screenshot_capture_request(
+            Some("__capture_reason__:verify dialog opened"),
+            None,
+        );
+        assert_eq!(mode, "focused_app");
+        assert_eq!(crop, None);
+        assert!(note.unwrap().contains("verify dialog opened"));
+    }
+
+    #[test]
     fn screenshot_coordinate_request_uses_native_crop_bounds() {
         let (mode, crop, note) = resolve_screenshot_capture_request(
             Some("__capture_crop__:180.0,280.0,420.0,520.0:padding=20.0"),
