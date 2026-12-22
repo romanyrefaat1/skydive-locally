@@ -60,7 +60,16 @@ fn format_llm_input(system_prompt: &str, messages: &[LlmMessage]) -> String {
 }
 
 fn log_llm_request(task: &str, model: &str, input: &str) {
-    println!("\n[LLM][{task}] model={model} thinking=off\n[LLM][{task}] input:\n{input}");
+    let trimmed = if input.starts_with("system:") {
+        if let Some(idx) = input.find("\nuser:") {
+            &input[idx + 1..]
+        } else {
+            input
+        }
+    } else {
+        input
+    };
+    println!("\n[LLM][{task}] model={model} thinking=off\n[LLM][{task}] input:\n{trimmed}");
 }
 
 fn log_llm_response(task: &str, model: &str, output: &str, elapsed_ms: u64) {
@@ -1168,7 +1177,10 @@ impl VlmClient {
             &format!(
                 "system:\n{system_prompt}\nuser:\n{user_prompt}\n{}",
                 match image_base64 {
-                    Some(img) => format!("[annotated screenshot attached; {} bytes of base64 image omitted]", img.len()),
+                    Some(img) => format!(
+                        "[annotated screenshot attached; {} bytes of base64 image omitted]",
+                        img.len()
+                    ),
                     None => "[no screenshot attached; lazy AX-only turn]".to_string(),
                 }
             ),

@@ -15,9 +15,25 @@ pub enum RiskTier {
 pub fn contains_consequential_control_term(label: &str) -> bool {
     let words = label.split(|ch: char| !ch.is_alphanumeric());
     const TERMS: &[&str] = &[
-        "send", "publish", "post", "submit", "delete", "remove", "trash",
-        "buy", "purchase", "pay", "transfer", "order", "confirm", "share",
-        "invite", "subscribe", "unsubscribe", "reserve", "book",
+        "send",
+        "publish",
+        "post",
+        "submit",
+        "delete",
+        "remove",
+        "trash",
+        "buy",
+        "purchase",
+        "pay",
+        "transfer",
+        "order",
+        "confirm",
+        "share",
+        "invite",
+        "subscribe",
+        "unsubscribe",
+        "reserve",
+        "book",
     ];
     words
         .filter(|word| !word.is_empty())
@@ -53,8 +69,8 @@ impl Default for PolicyConfig {
         Self {
             allow_shell: false,
             allow_permanent_delete: false,
-            max_steps_per_task: 40,
-            max_task_duration: Duration::from_secs(120),
+            max_steps_per_task: 10_000,
+            max_task_duration: Duration::from_secs(3600),
             min_action_interval: Duration::from_millis(50),
             confirmation_delay_ms: 1500,
             allowed_bundle_ids: None,

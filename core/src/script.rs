@@ -186,7 +186,10 @@ fn parse_script_line(
     capture: &VisionCapture,
     targets: &[VisualTarget],
 ) -> Result<ScriptStmt, String> {
-    if let Some(rest) = line.strip_prefix("confirm ").or_else(|| line.strip_prefix("Confirm ")) {
+    if let Some(rest) = line
+        .strip_prefix("confirm ")
+        .or_else(|| line.strip_prefix("Confirm "))
+    {
         let mut stmt = parse_script_line(rest.trim(), capture, targets)?;
         if let ScriptStmt::Action(ref mut action) = stmt {
             action
@@ -300,7 +303,10 @@ pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
 }
 
 fn parse_screenshot_crop_coords(raw: &str) -> Option<[f64; 4]> {
-    let parts: Vec<&str> = raw.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.len() != 4 {
         return None;
     }
@@ -308,7 +314,10 @@ fn parse_screenshot_crop_coords(raw: &str) -> Option<[f64; 4]> {
     let y1 = parts[1].parse::<f64>().ok()?;
     let x2 = parts[2].parse::<f64>().ok()?;
     let y2 = parts[3].parse::<f64>().ok()?;
-    if ![x1, y1, x2, y2].iter().all(|v| v.is_finite() && (0.0..=1000.0).contains(v)) {
+    if ![x1, y1, x2, y2]
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1000.0).contains(v))
+    {
         return None;
     }
     let (lo_x, hi_x) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
@@ -501,7 +510,8 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                             );
                             resolved_action.target = crate::schema::ActionTarget::App { bundle_id };
                             resolved_action.params.remove("open_target");
-                        } else if let Some(direct_url) = crate::router::extract_web_url(&target_raw) {
+                        } else if let Some(direct_url) = crate::router::extract_web_url(&target_raw)
+                        {
                             println!(
                                 "[Open] Matched direct URL '{}' -> {}",
                                 target_raw, direct_url
@@ -532,7 +542,8 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     }
                 }
                 let mut resolved_action = resolved_action;
-                crate::risk_gate::annotate_if_risky(&mut resolved_action, exec.cache().current()).await;
+                crate::risk_gate::annotate_if_risky(&mut resolved_action, exec.cache().current())
+                    .await;
                 let result = exec.execute(resolved_action).await;
                 if !result.success || !result.verified {
                     let error = result
@@ -545,7 +556,18 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     // with no detectable diff arrives with `success == false` and this exact error.
                     let soft_unverified_press = action.action == ActionType::PressElement
                         && error.contains("No accessibility or visual screen change");
-                    if soft_unverified_press {
+                    let has_later_visual_check = script.lines[idx + 1..]
+                        .iter()
+                        .any(|l| matches!(l.stmt, ScriptStmt::Check { capability: CheckCapability::Visual, .. }));
+                    let next_is_escape = script
+                        .lines
+                        .get(idx + 1)
+                        .is_some_and(|l| l.raw.trim().eq_ignore_ascii_case("key escape"));
+                    let soft_unverified_type = action.action == ActionType::TypeText
+                        && error.contains("No target field contains")
+                        && next_is_escape
+                        && has_later_visual_check;
+                    if soft_unverified_press || soft_unverified_type {
                         completed_steps.push(format!("{} (unverified)", item.raw));
                         continue;
                     }

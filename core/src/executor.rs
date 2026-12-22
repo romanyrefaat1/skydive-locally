@@ -1,7 +1,10 @@
 use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::interrupt::InterruptController;
 use crate::policy::{contains_consequential_control_term, PolicyDecision, PolicyEngine};
-use crate::schema::{Action, ActionResult, ActionTarget, ActionType, ExpectedResult, UiElement, UiSnapshot, VisionCapture};
+use crate::schema::{
+    Action, ActionResult, ActionTarget, ActionType, ExpectedResult, UiElement, UiSnapshot,
+    VisionCapture,
+};
 use crate::state::StateCache;
 use crate::trace::TimingSpan;
 use std::time::Instant;
@@ -21,14 +24,24 @@ fn is_text_input_element(element: &UiElement) -> bool {
 }
 
 fn focused_text_input_id(snapshot: &UiSnapshot) -> Result<String, String> {
-    let mut candidates: Vec<&UiElement> = snapshot.elements.iter().filter(|element| {
-        element.enabled && element.focused && is_text_input_element(element)
-    }).collect();
+    let mut candidates: Vec<&UiElement> = snapshot
+        .elements
+        .iter()
+        .filter(|element| element.enabled && element.focused && is_text_input_element(element))
+        .collect();
     candidates.sort_by(|a, b| {
         let rank = text_input_role_rank(&b.role).cmp(&text_input_role_rank(&a.role));
-        if rank != std::cmp::Ordering::Equal { return rank; }
-        let area_a = a.bounds.map(|bounds| bounds.width * bounds.height).unwrap_or(f64::MAX);
-        let area_b = b.bounds.map(|bounds| bounds.width * bounds.height).unwrap_or(f64::MAX);
+        if rank != std::cmp::Ordering::Equal {
+            return rank;
+        }
+        let area_a = a
+            .bounds
+            .map(|bounds| bounds.width * bounds.height)
+            .unwrap_or(f64::MAX);
+        let area_b = b
+            .bounds
+            .map(|bounds| bounds.width * bounds.height)
+            .unwrap_or(f64::MAX);
         area_a.total_cmp(&area_b)
     });
     let Some(best) = candidates.first() else {
@@ -53,11 +66,16 @@ fn focused_text_input_id(snapshot: &UiSnapshot) -> Result<String, String> {
 }
 
 fn normalize_text_for_match(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn normalize_ocr_text_for_match(value: &str) -> String {
-    value.chars()
+    value
+        .chars()
         .filter(|character| character.is_alphanumeric() || character.is_whitespace())
         .collect::<String>()
         .split_whitespace()
@@ -67,10 +85,16 @@ fn normalize_ocr_text_for_match(value: &str) -> String {
 }
 
 fn ocr_contains_expected_text(capture: &VisionCapture, action: &Action) -> bool {
-    let Some(expected) = verification_text_for_action(action) else { return false; };
+    let Some(expected) = verification_text_for_action(action) else {
+        return false;
+    };
     let normalized_expected = normalize_ocr_text_for_match(&expected);
-    if normalized_expected.chars().count() < 12 { return false; }
-    let visible_text = capture.ocr_elements.iter()
+    if normalized_expected.chars().count() < 12 {
+        return false;
+    }
+    let visible_text = capture
+        .ocr_elements
+        .iter()
         .map(|element| element.text.as_str())
         .filter(|text| !text.trim().is_empty())
         .collect::<Vec<_>>()
@@ -80,14 +104,23 @@ fn ocr_contains_expected_text(capture: &VisionCapture, action: &Action) -> bool 
 
 fn verification_text_for_action(action: &Action) -> Option<String> {
     let text = action.params.get("text")?.as_str()?;
-    let mode = action.params.get("mode").and_then(|value| value.as_str()).unwrap_or("append");
+    let mode = action
+        .params
+        .get("mode")
+        .and_then(|value| value.as_str())
+        .unwrap_or("append");
     let expected = match mode {
         "delete_word" => return None,
-        "replace_part" => text.split_once(" -> ").map(|(_, replacement)| replacement).unwrap_or(text),
+        "replace_part" => text
+            .split_once(" -> ")
+            .map(|(_, replacement)| replacement)
+            .unwrap_or(text),
         _ => text,
     };
     let normalized = expected.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() { return None; }
+    if normalized.is_empty() {
+        return None;
+    }
     Some(normalized.chars().take(48).collect())
 }
 
@@ -95,8 +128,7 @@ fn is_actionable_element(element: &UiElement) -> bool {
     element.actions.iter().any(|action| action == "AXPress")
         || matches!(
             element.role.as_str(),
-            "AXButton" | "AXMenuItem" | "AXPopUpButton" | "AXLink"
-                | "DOM:button" | "DOM:link"
+            "AXButton" | "AXMenuItem" | "AXPopUpButton" | "AXLink" | "DOM:button" | "DOM:link"
         )
 }
 
@@ -130,13 +162,20 @@ fn consequential_action_confirmation_reason(
     action: &Action,
     snapshot: Option<&UiSnapshot>,
 ) -> Option<String> {
-    if action.params.get("requires_confirmation").and_then(|v| v.as_bool()) == Some(true) {
+    if action
+        .params
+        .get("requires_confirmation")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
         return None;
     }
 
     let snapshot = snapshot?;
     let target_element = match &action.target {
-        ActionTarget::ElementId { id } => snapshot.elements.iter().find(|element| element.id == *id),
+        ActionTarget::ElementId { id } => {
+            snapshot.elements.iter().find(|element| element.id == *id)
+        }
         _ => None,
     };
     let target_label = match &action.target {
@@ -179,7 +218,8 @@ fn consequential_action_confirmation_reason(
             .get("text")
             .and_then(|value| value.as_str())
             .is_some_and(|text| text.ends_with('\n') || text.ends_with('\r'));
-        let is_multiline = target_element.is_some_and(|element| is_multiline_text_role(&element.role));
+        let is_multiline =
+            target_element.is_some_and(|element| is_multiline_text_role(&element.role));
         if includes_submit_key && !is_multiline {
             return Some(
                 "Text entry includes a Return/Enter key in a single-line or unknown input; confirm before it can submit the current form."
@@ -205,12 +245,13 @@ fn consequential_action_confirmation_reason(
                     focused.role.as_str(),
                     "AXTextField" | "AXSearchField" | "AXComboBox" | "DOM:input" | "DOM:searchbox"
                 );
-                let consequential_control_in_same_context = snapshot.elements.iter().any(|element| {
-                    is_actionable_element(element)
-                        && element_consequential_label(element).is_some()
-                        && focused.parent_context.is_some()
-                        && element.parent_context == focused.parent_context
-                });
+                let consequential_control_in_same_context =
+                    snapshot.elements.iter().any(|element| {
+                        is_actionable_element(element)
+                            && element_consequential_label(element).is_some()
+                            && focused.parent_context.is_some()
+                            && element.parent_context == focused.parent_context
+                    });
                 if single_line_input && consequential_control_in_same_context {
                     return Some(
                         "Enter may activate a consequential form control in the focused input's context. Confirm before proceeding."
@@ -346,16 +387,28 @@ impl<B: NativeBridge> AgentExecutor<B> {
         if action.action == ActionType::TypeText && matches!(&action.target, ActionTarget::None) {
             if let Err(error) = self.refresh_state(true).await {
                 return ActionResult {
-                    action_id: action.id, success: false, verified: false, execution_ms: 0,
-                    verification_ms: 0, observed_value: None,
-                    error: Some(format!("Failed to refresh UI before resolving the focused text input: {error}")),
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
+                    error: Some(format!(
+                        "Failed to refresh UI before resolving the focused text input: {error}"
+                    )),
                 };
             }
             let Some(snapshot) = self.cache.current() else {
                 return ActionResult {
-                    action_id: action.id, success: false, verified: false, execution_ms: 0,
-                    verification_ms: 0, observed_value: None,
-                    error: Some("No UI snapshot available to resolve the focused text input".into()),
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
+                    error: Some(
+                        "No UI snapshot available to resolve the focused text input".into(),
+                    ),
                 };
             };
             match focused_text_input_id(snapshot) {
@@ -365,8 +418,13 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 }
                 Err(error) => {
                     return ActionResult {
-                        action_id: action.id, success: false, verified: false, execution_ms: 0,
-                        verification_ms: 0, observed_value: None, error: Some(error),
+                        action_id: action.id,
+                        success: false,
+                        verified: false,
+                        execution_ms: 0,
+                        verification_ms: 0,
+                        observed_value: None,
+                        error: Some(error),
                     };
                 }
             }
@@ -450,16 +508,27 @@ impl<B: NativeBridge> AgentExecutor<B> {
             };
             let Some(element) = self.cache.find_element(id) else {
                 return ActionResult {
-                    action_id: action.id, success: false, verified: false, execution_ms: 0,
-                    verification_ms: 0, observed_value: None,
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
                     error: Some(format!("Text input target {id} disappeared before typing")),
                 };
             };
             if !is_text_input_element(element) {
                 return ActionResult {
-                    action_id: action.id, success: false, verified: false, execution_ms: 0,
-                    verification_ms: 0, observed_value: None,
-                    error: Some(format!("Target {id} has role {} and is not an editable text input", element.role)),
+                    action_id: action.id,
+                    success: false,
+                    verified: false,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: None,
+                    error: Some(format!(
+                        "Target {id} has role {} and is not an editable text input",
+                        element.role
+                    )),
                 };
             }
             if let Some(needle) = verification_text_for_action(&action) {
@@ -486,9 +555,15 @@ impl<B: NativeBridge> AgentExecutor<B> {
         let active_bundle = before_snap.as_ref().map(|s| s.bundle_id.as_str());
 
         // Apply a target-aware confirmation guard independently of planner output.
-        if let Some(reason) = consequential_action_confirmation_reason(&action, before_snap.as_ref()) {
-            action.params.insert("requires_confirmation".into(), serde_json::json!(true));
-            action.params.insert("confirmation_reason".into(), serde_json::json!(reason));
+        if let Some(reason) =
+            consequential_action_confirmation_reason(&action, before_snap.as_ref())
+        {
+            action
+                .params
+                .insert("requires_confirmation".into(), serde_json::json!(true));
+            action
+                .params
+                .insert("confirmation_reason".into(), serde_json::json!(reason));
         }
 
         // 3. Independent policy engine check.
@@ -621,14 +696,14 @@ impl<B: NativeBridge> AgentExecutor<B> {
                             Some(rs) => (rs == "loading", rs.to_string()),
                             None => {
                                 let ax_loading = sn.elements.iter().any(|e| {
-                                    let label = e
-                                        .title
-                                        .as_deref()
-                                        .or(e.label.as_deref())
-                                        .unwrap_or("");
+                                    let label =
+                                        e.title.as_deref().or(e.label.as_deref()).unwrap_or("");
                                     label.to_ascii_lowercase().contains("stop loading")
                                 });
-                                (ax_loading, if ax_loading { "loading" } else { "complete" }.to_string())
+                                (
+                                    ax_loading,
+                                    if ax_loading { "loading" } else { "complete" }.to_string(),
+                                )
                             }
                         },
                         None => (false, "unknown".to_string()),
@@ -654,9 +729,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 let reason = verify_err
                     .as_deref()
                     .unwrap_or("navigation could not be verified");
-                open_url_status = Some(format!(
-                    "Effect: OpenUrl failed to load {url} ({reason})"
-                ));
+                open_url_status = Some(format!("Effect: OpenUrl failed to load {url} ({reason})"));
             }
         }
         let final_observed = match (observed_value, diff_summary, open_url_status) {
@@ -783,15 +856,21 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
         if action.action == ActionType::TypeText && needs_explicit {
             let target_pid = self.cache.current().map(|snapshot| snapshot.pid);
-            if let Ok(capture) = self.bridge.capture_ocr_for_pid_with_image_timeout(
-                false,
-                target_pid,
-                std::time::Duration::from_secs(2),
-            ).await {
+            if let Ok(capture) = self
+                .bridge
+                .capture_ocr_for_pid_with_image_timeout(
+                    false,
+                    target_pid,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+            {
                 if ocr_contains_expected_text(&capture, action) {
                     let diff = summarize_ui_diff(before_snap, self.cache.current());
                     let effect = match diff {
-                        Some(summary) => format!("{summary}; typed content confirmed by screen OCR"),
+                        Some(summary) => {
+                            format!("{summary}; typed content confirmed by screen OCR")
+                        }
                         None => "Effect: typed content confirmed by screen OCR".into(),
                     };
                     return (true, None, Some(effect));
@@ -896,27 +975,38 @@ fn matches_expected(snap: &UiSnapshot, action: &Action) -> Result<(), String> {
         };
         let needle_normalized = normalize_text_for_match(needle);
         let found = if action.action == ActionType::TypeText {
-            let target_element = target_id.and_then(|id| snap.elements.iter().find(|element| element.id == id));
+            let target_element =
+                target_id.and_then(|id| snap.elements.iter().find(|element| element.id == id));
             let target_bounds = target_element.and_then(|element| element.bounds);
-            let direct = target_element.is_some_and(|element| element.value.as_deref().is_some_and(|value| {
-                normalize_text_for_match(value).contains(&needle_normalized)
-            }));
-            direct || snap.elements.iter().any(|element| {
-                let same_target_or_ax_dom_twin = target_id == Some(element.id.as_str())
-                    || target_bounds.zip(element.bounds).is_some_and(|(target, candidate)| {
-                        let (tx, ty) = target.center();
-                        let (cx, cy) = candidate.center();
-                        (tx - cx).abs() <= 16.0 && (ty - cy).abs() <= 16.0
-                    });
-                same_target_or_ax_dom_twin && is_text_input_element(element) && element.focused
-                    && element.value.as_deref().is_some_and(|value| {
-                        normalize_text_for_match(value).contains(&needle_normalized)
-                    })
-            })
+            let direct = target_element.is_some_and(|element| {
+                element.value.as_deref().is_some_and(|value| {
+                    normalize_text_for_match(value).contains(&needle_normalized)
+                })
+            });
+            direct
+                || snap.elements.iter().any(|element| {
+                    let same_target_or_ax_dom_twin = target_id == Some(element.id.as_str())
+                        || target_bounds
+                            .zip(element.bounds)
+                            .is_some_and(|(target, candidate)| {
+                                let (tx, ty) = target.center();
+                                let (cx, cy) = candidate.center();
+                                (tx - cx).abs() <= 16.0 && (ty - cy).abs() <= 16.0
+                            });
+                    same_target_or_ax_dom_twin
+                        && is_text_input_element(element)
+                        && element.focused
+                        && element.value.as_deref().is_some_and(|value| {
+                            normalize_text_for_match(value).contains(&needle_normalized)
+                        })
+                })
         } else {
             snap.elements.iter().any(|element| {
                 target_id.map(|id| element.id == id).unwrap_or(true)
-                    && element.value.as_deref().is_some_and(|value| value.contains(needle.as_str()))
+                    && element
+                        .value
+                        .as_deref()
+                        .is_some_and(|value| value.contains(needle.as_str()))
             })
         };
         if !found {
@@ -1006,8 +1096,16 @@ fn summarize_ui_diff(before: Option<&UiSnapshot>, after: Option<&UiSnapshot>) ->
             if be.value != ae.value {
                 let lbl = element_display_name(ae).unwrap_or_else(|| ae.role.clone());
                 let new_val = ae.value.as_deref().unwrap_or("");
-                let short: String = new_val.chars().take(40).collect();
-                parts.push(format!("value of {:?} changed to {:?}", lbl, short));
+                let total_chars = new_val.chars().count();
+                if total_chars > 120 {
+                    let short: String = new_val.chars().take(120).collect();
+                    parts.push(format!(
+                        "value of {:?} changed to {:?}... ({} chars total; already entered)",
+                        lbl, short, total_chars
+                    ));
+                } else {
+                    parts.push(format!("value of {:?} changed to {:?}", lbl, new_val));
+                }
                 break;
             }
         }
@@ -1022,8 +1120,14 @@ fn summarize_ui_diff(before: Option<&UiSnapshot>, after: Option<&UiSnapshot>) ->
 
 #[cfg(test)]
 mod text_input_tests {
-    use super::{focused_text_input_id, is_text_input_element, matches_expected, ocr_contains_expected_text, verification_text_for_action};
-    use crate::schema::{Action, ActionTarget, ActionType, ExpectedResult, OcrElement, Precondition, Rect, UiElement, UiSnapshot, VisionCapture};
+    use super::{
+        focused_text_input_id, is_text_input_element, matches_expected, ocr_contains_expected_text,
+        verification_text_for_action,
+    };
+    use crate::schema::{
+        Action, ActionTarget, ActionType, ExpectedResult, OcrElement, Precondition, Rect,
+        UiElement, UiSnapshot, VisionCapture,
+    };
     use std::collections::BTreeMap;
 
     fn element(id: &str, role: &str, focused: bool, value: Option<&str>, x: f64) -> UiElement {
@@ -1035,7 +1139,12 @@ mod text_input_tests {
             label: Some("Editor".into()),
             value: value.map(str::to_string),
             identifier: None,
-            bounds: Some(Rect { x, y: 40.0, width: 360.0, height: 100.0 }),
+            bounds: Some(Rect {
+                x,
+                y: 40.0,
+                width: 360.0,
+                height: 100.0,
+            }),
             enabled: true,
             focused,
             actions: vec![],
@@ -1062,10 +1171,15 @@ mod text_input_tests {
         Action {
             id: "type-test".into(),
             action: ActionType::TypeText,
-            target: ActionTarget::ElementId { id: target_id.into() },
+            target: ActionTarget::ElementId {
+                id: target_id.into(),
+            },
             params: BTreeMap::new(),
             preconditions: Precondition::default(),
-            expected_result: ExpectedResult { field_contains: Some(expected.into()), ..ExpectedResult::default() },
+            expected_result: ExpectedResult {
+                field_contains: Some(expected.into()),
+                ..ExpectedResult::default()
+            },
         }
     }
 
@@ -1081,14 +1195,19 @@ mod text_input_tests {
     #[test]
     fn focused_resolution_refuses_when_only_a_container_is_focused() {
         let snap = snapshot(vec![element("ax_container", "AXGroup", true, None, 0.0)]);
-        assert!(focused_text_input_id(&snap).unwrap_err().contains("No focused, enabled text input"));
+        assert!(focused_text_input_id(&snap)
+            .unwrap_err()
+            .contains("No focused, enabled text input"));
     }
 
     #[test]
     fn focused_resolution_can_use_a_real_input_without_accessibility_bounds() {
         let mut input = element("dom_composer", "DOM:textbox", true, None, 0.0);
         input.bounds = None;
-        assert_eq!(focused_text_input_id(&snapshot(vec![input])).unwrap(), "dom_composer");
+        assert_eq!(
+            focused_text_input_id(&snapshot(vec![input])).unwrap(),
+            "dom_composer"
+        );
     }
 
     #[test]
@@ -1097,22 +1216,50 @@ mod text_input_tests {
             element("ax_a", "AXTextArea", true, None, 0.0),
             element("ax_b", "AXTextArea", true, None, 500.0),
         ]);
-        assert!(focused_text_input_id(&snap).unwrap_err().contains("Multiple focused text inputs"));
+        assert!(focused_text_input_id(&snap)
+            .unwrap_err()
+            .contains("Multiple focused text inputs"));
     }
 
     #[test]
     fn only_supported_editable_roles_are_accepted() {
-        assert!(is_text_input_element(&element("dom_editor", "DOM:textbox", true, None, 0.0)));
-        assert!(!is_text_input_element(&element("ax_container", "AXGroup", true, None, 0.0)));
+        assert!(is_text_input_element(&element(
+            "dom_editor",
+            "DOM:textbox",
+            true,
+            None,
+            0.0
+        )));
+        assert!(!is_text_input_element(&element(
+            "ax_container",
+            "AXGroup",
+            true,
+            None,
+            0.0
+        )));
     }
 
     #[test]
     fn typing_verification_requires_the_requested_content_in_the_target() {
         let action = type_action("dom_composer", "AI changed the world");
-        let good = snapshot(vec![element("dom_composer", "DOM:textbox", true, Some("My post: AI changed the world today"), 0.0)]);
-        let empty = snapshot(vec![element("dom_composer", "DOM:textbox", true, None, 0.0)]);
+        let good = snapshot(vec![element(
+            "dom_composer",
+            "DOM:textbox",
+            true,
+            Some("My post: AI changed the world today"),
+            0.0,
+        )]);
+        let empty = snapshot(vec![element(
+            "dom_composer",
+            "DOM:textbox",
+            true,
+            None,
+            0.0,
+        )]);
         assert!(matches_expected(&good, &action).is_ok());
-        assert!(matches_expected(&empty, &action).unwrap_err().contains("No target field contains"));
+        assert!(matches_expected(&empty, &action)
+            .unwrap_err()
+            .contains("No target field contains"));
     }
 
     #[test]
@@ -1120,7 +1267,13 @@ mod text_input_tests {
         let action = type_action("ax_editor", "AI changed the world");
         let snap = snapshot(vec![
             element("ax_editor", "AXTextArea", false, None, 0.0),
-            element("dom_editor", "DOM:textbox", true, Some("AI changed the world"), 1.0),
+            element(
+                "dom_editor",
+                "DOM:textbox",
+                true,
+                Some("AI changed the world"),
+                1.0,
+            ),
         ]);
         assert!(matches_expected(&snap, &action).is_ok());
     }
@@ -1129,14 +1282,33 @@ mod text_input_tests {
     fn visible_ocr_can_verify_rich_text_when_ax_value_is_unavailable() {
         let mut action = type_action("dom_composer", "unused");
         let expected = "AI has truly changed the world in ways we never imagined";
-        action.params.insert("text".into(), serde_json::json!(expected));
+        action
+            .params
+            .insert("text".into(), serde_json::json!(expected));
         let capture = VisionCapture {
             ocr_elements: vec![
-                OcrElement { text: "AI has truly changed the world".into(), x: 0.0, y: 0.0, width: 300.0, height: 30.0 },
-                OcrElement { text: "in ways we never imagined".into(), x: 0.0, y: 32.0, width: 300.0, height: 30.0 },
+                OcrElement {
+                    text: "AI has truly changed the world".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 300.0,
+                    height: 30.0,
+                },
+                OcrElement {
+                    text: "in ways we never imagined".into(),
+                    x: 0.0,
+                    y: 32.0,
+                    width: 300.0,
+                    height: 30.0,
+                },
             ],
-            image_base64: None, window_width: 800.0, window_height: 600.0,
-            window_x: 0.0, window_y: 0.0, image_pixel_width: 0.0, image_pixel_height: 0.0,
+            image_base64: None,
+            window_width: 800.0,
+            window_height: 600.0,
+            window_x: 0.0,
+            window_y: 0.0,
+            image_pixel_width: 0.0,
+            image_pixel_height: 0.0,
         };
         assert!(ocr_contains_expected_text(&capture, &action));
     }
@@ -1144,11 +1316,24 @@ mod text_input_tests {
     #[test]
     fn OCR_does_not_verify_very_short_or_missing_text() {
         let mut action = type_action("dom_composer", "unused");
-        action.params.insert("text".into(), serde_json::json!("hello"));
+        action
+            .params
+            .insert("text".into(), serde_json::json!("hello"));
         let capture = VisionCapture {
-            ocr_elements: vec![OcrElement { text: "hello".into(), x: 0.0, y: 0.0, width: 80.0, height: 20.0 }],
-            image_base64: None, window_width: 800.0, window_height: 600.0,
-            window_x: 0.0, window_y: 0.0, image_pixel_width: 0.0, image_pixel_height: 0.0,
+            ocr_elements: vec![OcrElement {
+                text: "hello".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 20.0,
+            }],
+            image_base64: None,
+            window_width: 800.0,
+            window_height: 600.0,
+            window_x: 0.0,
+            window_y: 0.0,
+            image_pixel_width: 0.0,
+            image_pixel_height: 0.0,
         };
         assert!(!ocr_contains_expected_text(&capture, &action));
     }
@@ -1158,20 +1343,31 @@ mod text_input_tests {
         let action = type_action("dom_target", "AI changed the world");
         let snap = snapshot(vec![
             element("dom_target", "DOM:textbox", false, None, 0.0),
-            element("dom_other", "DOM:textbox", true, Some("AI changed the world"), 700.0),
+            element(
+                "dom_other",
+                "DOM:textbox",
+                true,
+                Some("AI changed the world"),
+                700.0,
+            ),
         ]);
-        assert!(matches_expected(&snap, &action).unwrap_err().contains("No target field contains"));
+        assert!(matches_expected(&snap, &action)
+            .unwrap_err()
+            .contains("No target field contains"));
     }
 
     #[test]
     fn text_verification_normalizes_whitespace_and_bounds_the_match_prefix() {
         let mut action = type_action("dom_editor", "unused");
-        action.params.insert("text".into(), serde_json::json!("A long line\nwith    spaces"));
+        action.params.insert(
+            "text".into(),
+            serde_json::json!("A long line\nwith    spaces"),
+        );
         let expected = verification_text_for_action(&action).unwrap();
         assert_eq!(expected, "A long line with spaces");
         assert!(expected.len() <= 48);
     }
-    
+
     #[test]
     fn ax_consequential_controls_require_confirmation_even_without_model_flag() {
         use super::consequential_action_confirmation_reason;
@@ -1182,7 +1378,9 @@ mod text_input_tests {
         let action = Action {
             id: "press-post".into(),
             action: ActionType::PressElement,
-            target: ActionTarget::ElementId { id: "post-button".into() },
+            target: ActionTarget::ElementId {
+                id: "post-button".into(),
+            },
             params: BTreeMap::new(),
             preconditions: Precondition::default(),
             expected_result: ExpectedResult::default(),
@@ -1198,7 +1396,9 @@ mod text_input_tests {
         let action = Action {
             id: "press-compose".into(),
             action: ActionType::PressElement,
-            target: ActionTarget::ElementId { id: "compose".into() },
+            target: ActionTarget::ElementId {
+                id: "compose".into(),
+            },
             params: BTreeMap::new(),
             preconditions: Precondition::default(),
             expected_result: ExpectedResult::default(),
@@ -1206,13 +1406,14 @@ mod text_input_tests {
         assert!(consequential_action_confirmation_reason(&action, Some(&snap)).is_none());
     }
 
-    
     #[test]
     fn newline_in_single_line_text_input_requires_confirmation() {
         use super::consequential_action_confirmation_reason;
         let snap = snapshot(vec![element("field", "AXTextField", true, None, 10.0)]);
         let mut action = type_action("field", "submit");
-        action.params.insert("text".into(), serde_json::json!("submit\n"));
+        action
+            .params
+            .insert("text".into(), serde_json::json!("submit\n"));
         assert!(consequential_action_confirmation_reason(&action, Some(&snap)).is_some());
     }
 
@@ -1221,8 +1422,9 @@ mod text_input_tests {
         use super::consequential_action_confirmation_reason;
         let snap = snapshot(vec![element("editor", "AXTextArea", true, None, 10.0)]);
         let mut action = type_action("editor", "paragraph");
-        action.params.insert("text".into(), serde_json::json!("paragraph\n"));
+        action
+            .params
+            .insert("text".into(), serde_json::json!("paragraph\n"));
         assert!(consequential_action_confirmation_reason(&action, Some(&snap)).is_none());
     }
-
 }

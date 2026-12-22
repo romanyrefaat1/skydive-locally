@@ -646,7 +646,15 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
         // Never strip " done" from free-text commands (type, replace_all, replace_part, reply, ask).
         let supports_trailing_done = matches!(
             verb.as_str(),
-            "press" | "click" | "key" | "shortcut" | "open" | "open_app" | "open_url" | "open_folder" | "scroll"
+            "press"
+                | "click"
+                | "key"
+                | "shortcut"
+                | "open"
+                | "open_app"
+                | "open_url"
+                | "open_folder"
+                | "scroll"
         );
         let (rest, trailing_done) = if supports_trailing_done
             && rest_raw.to_lowercase().ends_with(" done")
@@ -955,9 +963,18 @@ pub fn parse_line_dsl_plan(raw: &str) -> Option<PlannerPlan> {
             break;
         }
     }
-    if is_done || !actions.is_empty() || watch_condition.is_some() || !searches.is_empty() || verify_search.is_some() {
+    if is_done
+        || !actions.is_empty()
+        || watch_condition.is_some()
+        || !searches.is_empty()
+        || verify_search.is_some()
+    {
         let summary = if !searches.is_empty() {
-            format!("Searching the accessibility tree with {} quer{}.", searches.len(), if searches.len() == 1 { "y" } else { "ies" })
+            format!(
+                "Searching the accessibility tree with {} quer{}.",
+                searches.len(),
+                if searches.len() == 1 { "y" } else { "ies" }
+            )
         } else if let Some(condition) = watch_condition.as_deref() {
             format!("Watching for: {condition}")
         } else if is_done {
@@ -2059,9 +2076,10 @@ pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&Visio
 
     // Semantic retrieval gets first access to the full AX snapshot before screenshot
     // fallback. This avoids treating "not in the short actionable list" as "not in AX".
-    let wants_tree_search = lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        matches!(word, "find" | "search" | "locate")
-    }) || lower.contains("look for");
+    let wants_tree_search = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "find" | "search" | "locate"))
+        || lower.contains("look for");
     let can_try_tree_search = wants_tree_search && !snap.elements.is_empty();
 
     // 2. Opaque canvas / game / icon-only / weak-AX Electron or web screen
@@ -2177,7 +2195,6 @@ pub fn navigation_precedes_interaction(instruction: &str) -> bool {
     matches!((navigation_index, interaction_index), (Some(nav), Some(interaction)) if nav < interaction)
 }
 
-
 #[cfg(test)]
 mod tree_search_directive_tests {
     use super::{limit_plan_to_next_action, needs_visual_vlm, parse_line_dsl_plan};
@@ -2244,9 +2261,8 @@ mod tree_search_directive_tests {
 
     #[test]
     fn search_turns_cannot_carry_actions_or_completion() {
-        let mut plan = parse_line_dsl_plan(
-            "press ax_12345678\nsearch 10 file rows\ndone"
-        ).expect("mixed response should parse");
+        let mut plan = parse_line_dsl_plan("press ax_12345678\nsearch 10 file rows\ndone")
+            .expect("mixed response should parse");
         limit_plan_to_next_action(&mut plan);
         assert!(plan.actions.is_empty());
         assert!(!plan.done);

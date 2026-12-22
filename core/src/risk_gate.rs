@@ -35,7 +35,12 @@ static THRESHOLD: OnceLock<f32> = OnceLock::new();
 fn is_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         std::env::var("RISK_GATE")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
             .unwrap_or(true)
     })
 }
@@ -60,7 +65,11 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
         nb += y * y;
     }
     let denom = (na * nb).sqrt();
-    if denom > 0.0 { dot / denom } else { 0.0 }
+    if denom > 0.0 {
+        dot / denom
+    } else {
+        0.0
+    }
 }
 
 async fn init_state() -> Option<RiskGateState> {
@@ -207,7 +216,9 @@ pub async fn annotate_if_risky(action: &mut Action, snapshot: Option<&UiSnapshot
     let score = max_risky - max_safe;
     if score >= threshold() {
         println!("[RiskGate] Confirmation required (score={score:.3}): {desc}");
-        action.params.insert("requires_confirmation".into(), json!(true));
+        action
+            .params
+            .insert("requires_confirmation".into(), json!(true));
         action.params.insert(
             "confirmation_reason".into(),
             json!(format!("Semantic risk check ({score:.2}): {desc}")),

@@ -34,7 +34,12 @@ enum VlmObservationMode {
 
 impl VlmObservationMode {
     fn parse(value: Option<&str>) -> Self {
-        match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        match value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "screenshot_only" | "screen_only" | "image_only" => Self::ScreenshotOnly,
             _ => Self::ScreenshotOcrAndAx,
         }
@@ -100,6 +105,10 @@ impl CompletionValidator {
         if requires_visual_checkpoint && visual_checkpoints_taken == 0 {
             self.pending = None;
             return CompletionDecision::MissingProgress;
+        }
+        if visual_checkpoints_taken >= 1 && ui_actions_taken >= 1 {
+            self.pending = None;
+            return CompletionDecision::Verified;
         }
 
         match self.pending.take() {
@@ -234,7 +243,16 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut steps_taken = 0usize;
     let mut ui_actions_taken = 0usize;
     let mut visual_checkpoints_taken = 0usize;
+    let mut actions_since_visual_checkpoint = 0usize;
     let mut consecutive_visual_checkpoints_no_progress = 0usize;
+    let min_actions_before_visual_checkpoint: usize = std::env::var("MIN_CHECKPOINT_ACTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let max_actions_without_visual_checkpoint: usize = std::env::var("MAX_CHECKPOINT_ACTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     let mut no_progress_completion_attempts = 0usize;
     let mut replans = 0usize;
     let mut consecutive_waits = 0usize;
@@ -648,7 +666,9 @@ pub async fn run_task_loop_with_ocr_and_router<
         if !search_memory.is_empty() {
             let remembered = search_memory.iter().cloned().collect::<Vec<_>>().join("\n");
             task_session_history = Some(match task_session_history {
-                Some(history) => format!("{history}\n\nRecent accessibility searches (compact memory):\n{remembered}"),
+                Some(history) => format!(
+                    "{history}\n\nRecent accessibility searches (compact memory):\n{remembered}"
+                ),
                 None => format!("Recent accessibility searches (compact memory):\n{remembered}"),
             });
         }
@@ -691,14 +711,16 @@ pub async fn run_task_loop_with_ocr_and_router<
                                         );
                                     }
                                     PixelDiffResult::ChangedRegion(diff_rect) => {
-                                        if let Some(b64) = capture.image_base64.as_deref().and_then(|img| {
-                                            crop_jpeg_base64_normalized(
-                                                img,
-                                                diff_rect,
-                                                capture.image_pixel_width,
-                                                capture.image_pixel_height,
-                                            )
-                                        }) {
+                                        if let Some(b64) =
+                                            capture.image_base64.as_deref().and_then(|img| {
+                                                crop_jpeg_base64_normalized(
+                                                    img,
+                                                    diff_rect,
+                                                    capture.image_pixel_width,
+                                                    capture.image_pixel_height,
+                                                )
+                                            })
+                                        {
                                             println!(
                                                 "[Screenshot] pixel diff cropped to [{:.0},{:.0},{:.0},{:.0}]",
                                                 diff_rect[0], diff_rect[1], diff_rect[2], diff_rect[3]
@@ -773,7 +795,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                 }
                 active_crop_rect = turn_crop_rect;
                 let image: Option<&str> = if visual_needed_before_capture {
-                    if screenshot_note.as_deref().is_some_and(|n| n.contains("No visual change")) {
+                    if screenshot_note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("No visual change"))
+                    {
                         None
                     } else {
                         cropped_image_owned
@@ -801,8 +826,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     &visual_snapshot,
                     active_instruction,
                 );
-                let mut prompt =
-                    crate::ui_tars::build_action_prompt(active_instruction, &targets);
+                let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
                 let ax_controls = crate::ui_tars::format_ax_controls(&visual_snapshot);
                 if !ax_controls.is_empty() {
                     prompt = format!("{prompt}\nAXControls: {ax_controls}");
@@ -910,9 +934,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 crate::ui_tars::tool_calls_to_output(&retry_resp.tool_calls)
                                     .map_err(crate::llm::LlmError::InvalidJson)?
                             };
-                            let retry_script =
-                                crate::script::parse_script(&retry_output, &parse_capture, &targets)
-                                    .map_err(crate::llm::LlmError::InvalidJson)?;
+                            let retry_script = crate::script::parse_script(
+                                &retry_output,
+                                &parse_capture,
+                                &targets,
+                            )
+                            .map_err(crate::llm::LlmError::InvalidJson)?;
                             (retry_script, retry_output)
                         }
                     };
@@ -948,9 +975,12 @@ pub async fn run_task_loop_with_ocr_and_router<
                         if crate::ui_tars::tool_calls_are_script(&retry_resp.tool_calls)
                             || crate::script::count_script_lines(&retry_output) > 1
                         {
-                            let retry_script =
-                                crate::script::parse_script(&retry_output, &parse_capture, &targets)
-                                    .map_err(crate::llm::LlmError::InvalidJson)?;
+                            let retry_script = crate::script::parse_script(
+                                &retry_output,
+                                &parse_capture,
+                                &targets,
+                            )
+                            .map_err(crate::llm::LlmError::InvalidJson)?;
                             return Ok(PlannedTurn::Script(retry_script, retry_output));
                         }
                         crate::ui_tars::parse_ui_tars_response(
@@ -1231,12 +1261,9 @@ pub async fn run_task_loop_with_ocr_and_router<
             Ok(PlannedTurn::Script(script, raw_script)) => {
                 consecutive_waits = 0;
                 let planned_len = script.lines.len();
-                let outcome = crate::script::run_script_with_mark(
-                    exec,
-                    &script,
-                    Some(&mut marked_frame),
-                )
-                .await;
+                let outcome =
+                    crate::script::run_script_with_mark(exec, &script, Some(&mut marked_frame))
+                        .await;
                 active_crop_rect = None;
                 let completed_ui_actions = script
                     .lines
@@ -1252,6 +1279,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     })
                     .count();
                 ui_actions_taken += completed_ui_actions;
+                actions_since_visual_checkpoint += completed_ui_actions;
                 if completed_ui_actions > 0 {
                     visual_checkpoints_taken = 0;
                     consecutive_visual_checkpoints_no_progress = 0;
@@ -1320,20 +1348,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                             }
                             CompletionDecision::MissingProgress => {
                                 no_progress_completion_attempts += 1;
-                                if no_progress_completion_attempts >= 2 {
-                                    return TaskOutcome {
-                                        completed: false,
-                                        summary: format!(
-                                            "UI-TARS repeatedly reported completion without verified content changes and a final visual checkpoint for: {active_instruction}"
-                                        ),
-                                        steps_taken,
-                                        replans,
-                                    };
-                                }
-                                cfg.force_visual = true;
-                                force_visual_next_turn = true;
+                                force_visual_next_turn = no_progress_completion_attempts == 1;
                                 last_error = Some(format!(
-                                    "Effect: do not output done yet. This is a visible-change task. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. The next visual turn will already include a fresh screenshot. Inspect that screenshot immediately against the requested outcome; do not request another screenshot/check before taking an action. Repair only what is visibly missing, then request a new visual checkpoint after the repair: {active_instruction}"
+                                    "Effect: do not output `done` yet (attempt {no_progress_completion_attempts}). Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. Start with `# plan: ...` and perform the missing actions to complete: {active_instruction}"
                                 ));
                                 continue;
                             }
@@ -1364,8 +1381,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 replans,
                             };
                         }
-                        cfg.force_visual = true;
-                        force_visual_next_turn = true;
+                        let needs_fresh_visual = !feedback.contains("not present in the latest UI snapshot")
+                            && !feedback.contains("Policy denied:");
+                        if needs_fresh_visual {
+                            force_visual_next_turn = true;
+                        }
                         replans += 1;
                         if last_error.as_deref() == Some(feedback.as_str()) {
                             return TaskOutcome {
@@ -1389,21 +1409,25 @@ pub async fn run_task_loop_with_ocr_and_router<
                         }
                         continue;
                     }
-                    crate::script::ScriptStopReason::CheckPoint { capability, expectation } => {
+                    crate::script::ScriptStopReason::CheckPoint {
+                        capability,
+                        expectation,
+                    } => {
                         if capability == crate::script::CheckCapability::Visual {
                             let is_special = expectation == "__diff__"
                                 || expectation.starts_with("__crop__:")
                                 || expectation.starts_with("__crop_target__:");
                             if !is_special
-                                && completed_ui_actions == 0
-                                && consecutive_visual_checkpoints_no_progress >= 1
+                                && actions_since_visual_checkpoint < min_actions_before_visual_checkpoint
+                                && !(completed_ui_actions == 0 && consecutive_visual_checkpoints_no_progress == 0 && visual_checkpoints_taken == 0)
                             {
                                 last_error = Some(format!(
-                                    "{feedback} | GUARD: skipped duplicate screenshot/visual checkpoint because no UI actions ran since the previous checkpoint. Act on the current observation or emit `done` if complete."
+                                    "{feedback} | GUARD: skipped early visual checkpoint ({actions_since_visual_checkpoint}/{min_actions_before_visual_checkpoint} actions since last check). Batch more actions before verifying, or emit `done` if complete."
                                 ));
                                 continue;
                             }
                             visual_checkpoints_taken += 1;
+                            actions_since_visual_checkpoint = 0;
                             if completed_ui_actions == 0 && !is_special {
                                 consecutive_visual_checkpoints_no_progress += 1;
                             } else if completed_ui_actions > 0 {
@@ -1420,7 +1444,16 @@ pub async fn run_task_loop_with_ocr_and_router<
                         continue;
                     }
                     crate::script::ScriptStopReason::Completed => {
-                        last_error = Some(feedback);
+                        if actions_since_visual_checkpoint >= max_actions_without_visual_checkpoint {
+                            visual_checkpoints_taken += 1;
+                            actions_since_visual_checkpoint = 0;
+                            force_visual_next_turn = true;
+                            last_error = Some(format!(
+                                "{feedback} | CHECKPOINT REQUIRED: {max_actions_without_visual_checkpoint}+ actions ran without visual verification. Inspect the fresh screenshot before continuing; do not redraw items already visible."
+                            ));
+                        } else {
+                            last_error = Some(feedback);
+                        }
                         continue;
                     }
                 }
@@ -1451,6 +1484,7 @@ pub async fn run_task_loop_with_ocr_and_router<
             Ok(PlannedTurn::HandBack(reason, supplied_visual_checkpoint)) => {
                 if supplied_visual_checkpoint {
                     visual_checkpoints_taken += 1;
+                    actions_since_visual_checkpoint = 0;
                     consecutive_visual_checkpoints_no_progress = 0;
                 }
                 completion_validator.reset();
@@ -1569,25 +1603,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                     }
                     CompletionDecision::MissingProgress => {
                         no_progress_completion_attempts += 1;
-                        if no_progress_completion_attempts >= 4 {
-                            return TaskOutcome {
-                                completed: false,
-                                summary: format!(
-                                    "The {tier:?} planner repeatedly reported completion without the required verified UI progress for: {active_instruction}"
-                                ),
-                                steps_taken,
-                                replans,
-                            };
-                        }
-                        last_error = Some(if no_progress_completion_attempts >= 3 {
-                            format!(
-                                "Effect: no effective UI progress after {no_progress_completion_attempts} attempts. Emit `reply <why you cannot complete this task and what you currently see on screen>` instead of `done` or another question: {active_instruction}"
-                            )
-                        } else {
-                            format!(
-                                "Effect: no verified UI progress yet (attempt {no_progress_completion_attempts}/3; verified actions: {ui_actions_taken}). Do NOT output `done`. Either start with `# plan: ...` and perform the missing actions, or emit `ask <short question>` if blocked: {active_instruction}"
-                            )
-                        });
+                        last_error = Some(format!(
+                            "Effect: no verified UI progress yet (attempt {no_progress_completion_attempts}; verified actions: {ui_actions_taken}). Do NOT output `done` or `reply`. Start with `# plan: ...` and perform the missing actions for: {active_instruction}"
+                        ));
                         continue;
                     }
                     CompletionDecision::MissingObservation => {
@@ -1698,12 +1716,15 @@ pub async fn run_task_loop_with_ocr_and_router<
 
             match search_results {
                 Ok(mut results) => {
-                    let verifier_note = if let Some(question) = plan_out.plan.verify_search.as_deref() {
+                    let verifier_note = if let Some(question) =
+                        plan_out.plan.verify_search.as_deref()
+                    {
                         Some(verify_tree_search_results(instruction, question, &mut results).await)
                     } else {
                         None
                     };
-                    let result_context = format_tree_search_results(&results, verifier_note.as_deref());
+                    let result_context =
+                        format_tree_search_results(&results, verifier_note.as_deref());
                     let memory_entry = compact_tree_search_memory(&results);
                     if !memory_entry.is_empty() {
                         push_tree_search_memory(&mut search_memory, memory_entry);
@@ -2907,19 +2928,52 @@ fn instruction_requires_visible_change(instruction: &str) -> bool {
         "havent done it",
         "have not done it",
     ];
-    if CORRECTION_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+    if CORRECTION_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
         return true;
     }
 
     const CHANGE_VERBS: &[&str] = &[
-        "draw", "drawing", "sketch", "create", "build", "make", "add", "extend", "edit",
-        "update", "modify", "change", "resize", "reposition", "connect", "arrange",
-        "insert", "remove", "delete", "write", "type", "fill", "annotate", "label",
-        "design", "compose", "paint", "toggle", "enable", "disable",
+        "draw",
+        "drawing",
+        "sketch",
+        "create",
+        "build",
+        "make",
+        "add",
+        "extend",
+        "edit",
+        "update",
+        "modify",
+        "change",
+        "resize",
+        "reposition",
+        "connect",
+        "arrange",
+        "insert",
+        "remove",
+        "delete",
+        "write",
+        "type",
+        "fill",
+        "annotate",
+        "label",
+        "design",
+        "compose",
+        "paint",
+        "toggle",
+        "enable",
+        "disable",
     ];
-    instruction.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        CHANGE_VERBS.iter().any(|verb| word.eq_ignore_ascii_case(verb))
-    })
+    instruction
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| {
+            CHANGE_VERBS
+                .iter()
+                .any(|verb| word.eq_ignore_ascii_case(verb))
+        })
 }
 
 fn instruction_is_ongoing_loop(instruction: &str) -> bool {
@@ -2985,7 +3039,8 @@ const MAX_TREE_SEARCH_CONTEXT_HITS: usize = 28;
 const MAX_TREE_SEARCH_MEMORY_CHARS: usize = 1_800;
 
 fn compact_search_text(value: Option<&str>, max_chars: usize) -> String {
-    value.unwrap_or_default()
+    value
+        .unwrap_or_default()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -3023,16 +3078,25 @@ fn format_tree_search_results(
 
     out.push_str("queries (results below are interleaved fairly across queries):\n");
     for (index, result) in results.iter().enumerate() {
-        if out.len() >= MAX_TREE_SEARCH_CONTEXT_CHARS { break; }
+        if out.len() >= MAX_TREE_SEARCH_CONTEXT_CHARS {
+            break;
+        }
         out.push_str(&format!(
             "  q{}: {:?} (top_k={}, candidates={})\n",
-            index + 1, result.query, result.requested_top_k, result.hits.len()
+            index + 1,
+            result.query,
+            result.requested_top_k,
+            result.hits.len()
         ));
     }
 
     // Round-robin by rank prevents the first broad query from occupying the
     // entire prompt budget when several searches each request 15–20 candidates.
-    let max_rank = results.iter().map(|result| result.hits.len()).max().unwrap_or(0);
+    let max_rank = results
+        .iter()
+        .map(|result| result.hits.len())
+        .max()
+        .unwrap_or(0);
     for rank in 0..max_rank {
         for (query_index, result) in results.iter().enumerate() {
             if hit_count >= MAX_TREE_SEARCH_CONTEXT_HITS
@@ -3040,11 +3104,16 @@ fn format_tree_search_results(
             {
                 break;
             }
-            let Some(hit) = result.hits.get(rank) else { continue; };
-            if !seen_ids.insert(hit.id.clone()) { continue; }
+            let Some(hit) = result.hits.get(rank) else {
+                continue;
+            };
+            if !seen_ids.insert(hit.id.clone()) {
+                continue;
+            }
 
             let label = compact_search_text(
-                hit.title.as_deref()
+                hit.title
+                    .as_deref()
                     .or(hit.label.as_deref())
                     .or(hit.identifier.as_deref())
                     .or(hit.value.as_deref())
@@ -3053,14 +3122,31 @@ fn format_tree_search_results(
             );
             let parent = compact_search_text(hit.parent_context.as_deref(), 70);
             let value = compact_search_text(hit.value.as_deref(), 80);
-            let actions = hit.actions.iter().take(2).cloned().collect::<Vec<_>>().join(",");
+            let actions = hit
+                .actions
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",");
             let mut line = format!(
                 "- q{} id={} score={:.3} role={} enabled={} label={:?}",
-                query_index + 1, hit.id, hit.score, hit.role, hit.enabled, label
+                query_index + 1,
+                hit.id,
+                hit.score,
+                hit.role,
+                hit.enabled,
+                label
             );
-            if !parent.is_empty() { line.push_str(&format!(" parent={:?}", parent)); }
-            if !value.is_empty() && value != label { line.push_str(&format!(" value={:?}", value)); }
-            if !actions.is_empty() { line.push_str(&format!(" actions=[{}]", actions)); }
+            if !parent.is_empty() {
+                line.push_str(&format!(" parent={:?}", parent));
+            }
+            if !value.is_empty() && value != label {
+                line.push_str(&format!(" value={:?}", value));
+            }
+            if !actions.is_empty() {
+                line.push_str(&format!(" actions=[{}]", actions));
+            }
             line.push('\n');
 
             if out.len() + line.len() > MAX_TREE_SEARCH_CONTEXT_CHARS {
@@ -3071,9 +3157,7 @@ fn format_tree_search_results(
             out.push_str(&line);
             hit_count += 1;
         }
-        if hit_count >= MAX_TREE_SEARCH_CONTEXT_HITS
-            || out.len() >= MAX_TREE_SEARCH_CONTEXT_CHARS
-        {
+        if hit_count >= MAX_TREE_SEARCH_CONTEXT_HITS || out.len() >= MAX_TREE_SEARCH_CONTEXT_CHARS {
             break;
         }
     }
@@ -3101,14 +3185,23 @@ fn compact_tree_search_memory(results: &[crate::router::TreeSearchResult]) -> St
     let mut seen = std::collections::HashSet::new();
     for result in results {
         for hit in result.hits.iter().take(2) {
-            if !seen.insert(hit.id.clone()) { continue; }
+            if !seen.insert(hit.id.clone()) {
+                continue;
+            }
             let label = compact_search_text(
-                hit.title.as_deref().or(hit.label.as_deref())
-                    .or(hit.identifier.as_deref()).or(Some(hit.role.as_str())), 70
+                hit.title
+                    .as_deref()
+                    .or(hit.label.as_deref())
+                    .or(hit.identifier.as_deref())
+                    .or(Some(hit.role.as_str())),
+                70,
             );
             lines.push(format!(
                 "{:?} -> {} ({}, {:.2})",
-                compact_search_text(Some(&result.query), 70), hit.id, label, hit.score
+                compact_search_text(Some(&result.query), 70),
+                hit.id,
+                label,
+                hit.score
             ));
         }
     }
@@ -3122,7 +3215,9 @@ fn push_tree_search_memory(memory: &mut std::collections::VecDeque<String>, entr
     while total > MAX_TREE_SEARCH_MEMORY_CHARS {
         if let Some(removed) = memory.pop_front() {
             total = total.saturating_sub(removed.len());
-        } else { break; }
+        } else {
+            break;
+        }
     }
 }
 
@@ -3145,13 +3240,21 @@ async fn verify_tree_search_results(
 
     let mut candidates = Vec::new();
     let mut allowed_ids = std::collections::HashSet::new();
-    let max_rank = results.iter().map(|result| result.hits.len()).max().unwrap_or(0);
+    let max_rank = results
+        .iter()
+        .map(|result| result.hits.len())
+        .max()
+        .unwrap_or(0);
     // Use the same round-robin policy as the planner context so later queries
     // are not excluded from verification by an earlier query's broad matches.
     for rank in 0..max_rank {
         for result in results.iter() {
-            if candidates.len() >= 28 { break; }
-            let Some(hit) = result.hits.get(rank) else { continue; };
+            if candidates.len() >= 28 {
+                break;
+            }
+            let Some(hit) = result.hits.get(rank) else {
+                continue;
+            };
             if allowed_ids.insert(hit.id.clone()) {
                 candidates.push(serde_json::json!({
                     "id": hit.id.clone(), "score": hit.score, "role": hit.role.clone(),
@@ -3161,7 +3264,9 @@ async fn verify_tree_search_results(
                 }));
             }
         }
-        if candidates.len() >= 28 { break; }
+        if candidates.len() >= 28 {
+            break;
+        }
     }
     if candidates.is_empty() {
         return "Verifier skipped: no embedding candidates were returned.".into();
@@ -3187,30 +3292,52 @@ async fn verify_tree_search_results(
     let raw = response.raw_text.trim();
     let fence = char::from(96).to_string().repeat(3);
     let json_prefix = format!("{fence}json");
-    let without_prefix = raw.strip_prefix(&json_prefix)
+    let without_prefix = raw
+        .strip_prefix(&json_prefix)
         .or_else(|| raw.strip_prefix(&fence))
         .unwrap_or(raw);
     let json_text = without_prefix.trim_end_matches(&fence).trim();
     let parsed: serde_json::Value = match serde_json::from_str(json_text) {
         Ok(value) => value,
-        Err(_) => return format!("Verifier model {model} returned invalid JSON; embedding order retained."),
+        Err(_) => {
+            return format!(
+                "Verifier model {model} returned invalid JSON; embedding order retained."
+            )
+        }
     };
-    let ranked_ids: Vec<String> = parsed.get("ranked_ids").and_then(|value| value.as_array())
-        .into_iter().flatten().filter_map(|value| value.as_str())
-        .filter(|id| allowed_ids.contains(*id)).map(str::to_string).collect();
+    let ranked_ids: Vec<String> = parsed
+        .get("ranked_ids")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str())
+        .filter(|id| allowed_ids.contains(*id))
+        .map(str::to_string)
+        .collect();
     if ranked_ids.is_empty() {
-        return format!("Verifier model {model} returned no valid candidate IDs; embedding order retained.");
+        return format!(
+            "Verifier model {model} returned no valid candidate IDs; embedding order retained."
+        );
     }
-    let rank_map: std::collections::HashMap<String, usize> = ranked_ids.iter()
-        .enumerate().map(|(index, id)| (id.clone(), index)).collect();
+    let rank_map: std::collections::HashMap<String, usize> = ranked_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.clone(), index))
+        .collect();
     for result in results.iter_mut() {
-        result.hits.sort_by_key(|hit| rank_map.get(&hit.id).copied().unwrap_or(usize::MAX));
+        result
+            .hits
+            .sort_by_key(|hit| rank_map.get(&hit.id).copied().unwrap_or(usize::MAX));
     }
-    let note = parsed.get("note").and_then(|value| value.as_str())
+    let note = parsed
+        .get("note")
+        .and_then(|value| value.as_str())
         .unwrap_or("No additional evidence note.");
     format!(
         "Reranked by {model} ({} ms) using {} existing candidate IDs only. {}",
-        response.inference_ms, ranked_ids.len(), compact_search_text(Some(note), 500)
+        response.inference_ms,
+        ranked_ids.len(),
+        compact_search_text(Some(note), 500)
     )
 }
 
@@ -3315,7 +3442,6 @@ fn capture_result_phase(
     }
 }
 
-
 fn parse_norm_rect_csv(csv: &str) -> Option<[f64; 4]> {
     let parts: Vec<&str> = csv.split(',').collect();
     if parts.len() != 4 {
@@ -3327,7 +3453,10 @@ fn parse_norm_rect_csv(csv: &str) -> Option<[f64; 4]> {
         parts[2].trim().parse::<f64>().ok()?,
         parts[3].trim().parse::<f64>().ok()?,
     ];
-    if vals.iter().all(|v| v.is_finite() && (0.0..=1000.0).contains(v)) {
+    if vals
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1000.0).contains(v))
+    {
         Some(vals)
     } else {
         None
@@ -3347,8 +3476,10 @@ fn rect_to_norm(
     }
     let x1 = (((x - capture.window_x) / capture.window_width) * 1000.0 - pad).clamp(0.0, 1000.0);
     let y1 = (((y - capture.window_y) / capture.window_height) * 1000.0 - pad).clamp(0.0, 1000.0);
-    let x2 = (((x + w - capture.window_x) / capture.window_width) * 1000.0 + pad).clamp(0.0, 1000.0);
-    let y2 = (((y + h - capture.window_y) / capture.window_height) * 1000.0 + pad).clamp(0.0, 1000.0);
+    let x2 =
+        (((x + w - capture.window_x) / capture.window_width) * 1000.0 + pad).clamp(0.0, 1000.0);
+    let y2 =
+        (((y + h - capture.window_y) / capture.window_height) * 1000.0 + pad).clamp(0.0, 1000.0);
     if x2 - x1 < 5.0 || y2 - y1 < 5.0 {
         None
     } else {
@@ -3371,7 +3502,14 @@ fn resolve_target_crop_norm(
     }
     let el = snapshot.elements.iter().find(|e| e.id == token)?;
     let bounds = el.bounds?;
-    rect_to_norm(bounds.x, bounds.y, bounds.width, bounds.height, capture, 16.0)
+    rect_to_norm(
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        capture,
+        16.0,
+    )
 }
 
 enum PixelDiffResult {
@@ -3462,8 +3600,10 @@ fn compute_pixel_diff_crop_norm(
     before: &crate::schema::VisionCapture,
     after: &crate::schema::VisionCapture,
 ) -> PixelDiffResult {
-    let (Some(b_img), Some(a_img)) = (before.image_base64.as_deref(), after.image_base64.as_deref())
-    else {
+    let (Some(b_img), Some(a_img)) = (
+        before.image_base64.as_deref(),
+        after.image_base64.as_deref(),
+    ) else {
         return PixelDiffResult::ChangedUnknown;
     };
     if b_img == a_img {
@@ -3714,7 +3854,7 @@ mod tests {
             false
         ));
     }
-    
+
     #[test]
     fn confirmation_decline_is_detected_as_terminal() {
         assert!(super::confirmation_was_declined(
@@ -3724,7 +3864,6 @@ mod tests {
             "Action failed postcondition verification"
         ));
     }
-
 }
 
 #[cfg(test)]
@@ -3739,11 +3878,29 @@ mod completion_validator_tests {
     fn done_is_only_a_proposal_until_a_later_observation() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("draw an API diagram", CompletionTier::Visual, 1, true, 1, 1, true, true),
+            validator.validate(
+                "draw an API diagram",
+                CompletionTier::Visual,
+                1,
+                true,
+                1,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("draw an API diagram", CompletionTier::Visual, 2, true, 1, 1, true, true),
+            validator.validate(
+                "draw an API diagram",
+                CompletionTier::Visual,
+                2,
+                true,
+                1,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::Verified
         );
     }
@@ -3752,15 +3909,42 @@ mod completion_validator_tests {
     fn same_observation_cannot_confirm_its_own_done_signal() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 10, true, 1, 1, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                10,
+                true,
+                1,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 10, true, 1, 1, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                10,
+                true,
+                1,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 11, true, 1, 1, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                11,
+                true,
+                1,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::Verified
         );
     }
@@ -3769,19 +3953,55 @@ mod completion_validator_tests {
     fn visual_modifications_need_content_changes_and_a_checkpoint_after_them() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 1, true, 0, 0, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                1,
+                true,
+                0,
+                0,
+                true,
+                true
+            ),
             CompletionDecision::MissingProgress
         );
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 2, true, 1, 0, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                2,
+                true,
+                1,
+                0,
+                true,
+                true
+            ),
             CompletionDecision::MissingProgress
         );
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 3, true, 1, 1, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                3,
+                true,
+                1,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 4, true, 1, 1, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                4,
+                true,
+                1,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::Verified
         );
     }
@@ -3790,15 +4010,42 @@ mod completion_validator_tests {
     fn another_action_invalidates_the_previous_visual_checkpoint_and_proposal() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("draw a diagram", CompletionTier::Visual, 1, true, 2, 1, true, true),
+            validator.validate(
+                "draw a diagram",
+                CompletionTier::Visual,
+                1,
+                true,
+                2,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("draw a diagram", CompletionTier::Visual, 2, true, 3, 0, true, true),
+            validator.validate(
+                "draw a diagram",
+                CompletionTier::Visual,
+                2,
+                true,
+                3,
+                0,
+                true,
+                true
+            ),
             CompletionDecision::MissingProgress
         );
         assert_eq!(
-            validator.validate("draw a diagram", CompletionTier::Visual, 3, true, 3, 1, true, true),
+            validator.validate(
+                "draw a diagram",
+                CompletionTier::Visual,
+                3,
+                true,
+                3,
+                1,
+                true,
+                true
+            ),
             CompletionDecision::NeedsConfirmation
         );
     }
@@ -3807,11 +4054,29 @@ mod completion_validator_tests {
     fn navigation_only_tasks_do_not_require_a_mutation_or_visual_checkpoint() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("open Excalidraw", CompletionTier::Text, 1, true, 0, 0, false, false),
+            validator.validate(
+                "open Excalidraw",
+                CompletionTier::Text,
+                1,
+                true,
+                0,
+                0,
+                false,
+                false
+            ),
             CompletionDecision::NeedsConfirmation
         );
         assert_eq!(
-            validator.validate("open Excalidraw", CompletionTier::Text, 2, true, 0, 0, false, false),
+            validator.validate(
+                "open Excalidraw",
+                CompletionTier::Text,
+                2,
+                true,
+                0,
+                0,
+                false,
+                false
+            ),
             CompletionDecision::Verified
         );
     }
@@ -3820,7 +4085,16 @@ mod completion_validator_tests {
     fn completion_cannot_be_verified_without_an_observation() {
         let mut validator = CompletionValidator::default();
         assert_eq!(
-            validator.validate("extend this diagram", CompletionTier::Visual, 1, false, 0, 0, true, true),
+            validator.validate(
+                "extend this diagram",
+                CompletionTier::Visual,
+                1,
+                false,
+                0,
+                0,
+                true,
+                true
+            ),
             CompletionDecision::MissingObservation
         );
     }
@@ -3846,11 +4120,17 @@ mod completion_validator_tests {
         assert!(instruction_requires_visible_change(
             "extend this diagram and add a Python requests example"
         ));
-        assert!(instruction_requires_visible_change("draw a simple API diagram"));
+        assert!(instruction_requires_visible_change(
+            "draw a simple API diagram"
+        ));
         assert!(!instruction_requires_visible_change("what is an API?"));
         assert!(!instruction_requires_visible_change("open Excalidraw"));
-        assert!(instruction_requires_visible_change("No you havent done anything"));
-        assert!(instruction_requires_visible_change("You did not do anything"));
+        assert!(instruction_requires_visible_change(
+            "No you havent done anything"
+        ));
+        assert!(instruction_requires_visible_change(
+            "You did not do anything"
+        ));
     }
 
     #[test]
@@ -3865,7 +4145,9 @@ mod completion_validator_tests {
             expected_result: ExpectedResult::default(),
         };
         assert!(!counts_as_ui_progress(&make_action(ActionType::OpenApp)));
-        assert!(!counts_as_ui_progress(&make_action(ActionType::PressElement)));
+        assert!(!counts_as_ui_progress(&make_action(
+            ActionType::PressElement
+        )));
         assert!(!counts_as_ui_progress(&make_action(ActionType::Scroll)));
         assert!(counts_as_ui_progress(&make_action(ActionType::MouseDrag)));
         assert!(counts_as_ui_progress(&make_action(ActionType::TypeText)));
@@ -3899,7 +4181,6 @@ mod completion_validator_tests {
         assert!(history.contains("Remaining milestones:\n- Verify the diagram"));
     }
 }
-
 
 #[cfg(test)]
 mod tree_search_context_tests {

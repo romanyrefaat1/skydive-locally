@@ -82,7 +82,8 @@ const SCRIPT_COMMANDS: &[ScriptCommandSpec] = &[
     },
     ScriptCommandSpec {
         name: "open_folder",
-        syntax: "open_folder FOLDER (downloads|desktop|documents|pictures|music|movies|applications)",
+        syntax:
+            "open_folder FOLDER (downloads|desktop|documents|pictures|music|movies|applications)",
     },
     ScriptCommandSpec {
         name: "screenshot",
@@ -174,9 +175,18 @@ pub struct UiTarsActionConstraints {
 }
 
 fn observed_target_id(element: &UiElement) -> Option<String> {
-    let label = element.title.as_deref().or(element.label.as_deref()).unwrap_or("").trim();
+    let label = element
+        .title
+        .as_deref()
+        .or(element.label.as_deref())
+        .unwrap_or("")
+        .trim();
     let id = element.id.trim();
-    if label.is_empty() || is_browser_chrome_label(label) || id.is_empty() || id.chars().any(char::is_whitespace) {
+    if label.is_empty()
+        || is_browser_chrome_label(label)
+        || id.is_empty()
+        || id.chars().any(char::is_whitespace)
+    {
         None
     } else {
         Some(id.to_string())
@@ -186,14 +196,21 @@ pub fn build_action_constraints(
     snapshot: &UiSnapshot,
     targets: &[VisualTarget],
 ) -> UiTarsActionConstraints {
-    let ax_ids = snapshot.elements.iter()
-        .filter(|element| element.enabled && element.actions.iter().any(|action| {
-            action.eq_ignore_ascii_case("AXPress") || action.eq_ignore_ascii_case("press")
-        }))
+    let ax_ids = snapshot
+        .elements
+        .iter()
+        .filter(|element| {
+            element.enabled
+                && element.actions.iter().any(|action| {
+                    action.eq_ignore_ascii_case("AXPress") || action.eq_ignore_ascii_case("press")
+                })
+        })
         .filter_map(observed_target_id)
         .take(32)
         .collect();
-    let text_input_ids = snapshot.elements.iter()
+    let text_input_ids = snapshot
+        .elements
+        .iter()
         .filter(|element| element.enabled && is_text_input_role(&element.role))
         .filter_map(observed_target_id)
         .take(32)
@@ -206,7 +223,18 @@ pub fn build_action_constraints(
 }
 
 fn is_text_input_role(role: &str) -> bool {
-    matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "DOM:input" | "DOM:textarea" | "DOM:textbox" | "DOM:searchbox" | "DOM:combobox")
+    matches!(
+        role,
+        "AXTextField"
+            | "AXTextArea"
+            | "AXComboBox"
+            | "AXSearchField"
+            | "DOM:input"
+            | "DOM:textarea"
+            | "DOM:textbox"
+            | "DOM:searchbox"
+            | "DOM:combobox"
+    )
 }
 
 fn ebnf_literal(value: &str) -> String {
@@ -257,11 +285,7 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         type_places.push("text_input_id".to_string());
     }
     rules.push(format!("type_place ::= {}", alternatives(type_places)));
-    let folder_names = alternatives(
-        SUPPORTED_FOLDERS
-            .iter()
-            .map(|folder| ebnf_literal(folder)),
-    );
+    let folder_names = alternatives(SUPPORTED_FOLDERS.iter().map(|folder| ebnf_literal(folder)));
     rules.push(format!("folder_name ::= {folder_names}"));
     rules.push("open_folder_command ::= \"open_folder \" folder_name".to_string());
 
@@ -307,7 +331,10 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
     all_commands.push("check_command".to_string());
     all_commands.push("screenshot_command".to_string());
 
-    rules.push(format!("script_command ::= (\"confirm \")? ({})", all_commands.join(" | ")));
+    rules.push(format!(
+        "script_command ::= (\"confirm \")? ({})",
+        all_commands.join(" | ")
+    ));
 
     format!(
         r##"root ::= script | one_shot
@@ -582,7 +609,11 @@ pub fn tool_calls_to_output(calls: &[VlmToolCall]) -> Result<String, String> {
                 format!("scroll {direction}")
             }
             "key" => format!("key {}", one_line(tool_str(&args, "keys")?, "keys")?),
-            "type" => format!("type {} {}", one_line(tool_str(&args, "place")?, "place")?, one_line(tool_str(&args, "text")?, "text")?),
+            "type" => format!(
+                "type {} {}",
+                one_line(tool_str(&args, "place")?, "place")?,
+                one_line(tool_str(&args, "text")?, "text")?
+            ),
             "wait" => format!("wait {}", tool_num(&args, "seconds")?),
             "check_visual" => format!(
                 "check visual {}",
@@ -1168,13 +1199,28 @@ pub fn parse_ui_tars_response(
             ActionType::Scroll
         }
         "type" => {
-            let tail = response.strip_prefix("type ").or_else(|| response.strip_prefix("Type ")).ok_or_else(|| "type action is missing destination and text".to_string())?;
+            let tail = response
+                .strip_prefix("type ")
+                .or_else(|| response.strip_prefix("Type "))
+                .ok_or_else(|| "type action is missing destination and text".to_string())?;
             let (place, text) = match tail.split_once(char::is_whitespace) {
-                Some((place, text)) if place == "focused" || place.starts_with("ax_") || place.starts_with("dom_") => (place, text.trim_start()),
+                Some((place, text))
+                    if place == "focused"
+                        || place.starts_with("ax_")
+                        || place.starts_with("dom_") =>
+                {
+                    (place, text.trim_start())
+                }
                 _ => ("focused", tail),
             };
-            if text.trim().is_empty() { return Err("type action is missing text".into()); }
-            if place != "focused" { target = ActionTarget::ElementId { id: place.to_string() }; }
+            if text.trim().is_empty() {
+                return Err("type action is missing text".into());
+            }
+            if place != "focused" {
+                target = ActionTarget::ElementId {
+                    id: place.to_string(),
+                };
+            }
             params.insert("text".into(), json!(text));
             ActionType::TypeText
         }
@@ -1380,7 +1426,11 @@ pub fn format_ax_controls(snapshot: &UiSnapshot) -> String {
                 return None;
             }
             let focused_tag = if e.focused { " [focused]" } else { "" };
-            Some(format!("{}=\"{}\"{focused_tag}", e.id, sanitize_target_label(label)))
+            Some(format!(
+                "{}=\"{}\"{focused_tag}",
+                e.id,
+                sanitize_target_label(label)
+            ))
         })
         .take(32)
         .collect::<Vec<_>>()
@@ -1694,12 +1744,21 @@ mod tests {
 
     #[test]
     fn type_command_accepts_explicit_ax_dom_and_focused_destinations() {
-        let ax = parse_ui_tars_response("type ax_composer The world is changing", &capture(), &[]).unwrap();
-        assert!(matches!(ax, UiTarsDecision::Execute(ref action) if action.action == crate::schema::ActionType::TypeText && matches!(&action.target, crate::schema::ActionTarget::ElementId { id } if id.as_str() == "ax_composer") && action.params.get("text").and_then(|v| v.as_str()) == Some("The world is changing")));
-        let dom = parse_ui_tars_response("type dom_composer A post about AI", &capture(), &[]).unwrap();
-        assert!(matches!(dom, UiTarsDecision::Execute(ref action) if matches!(&action.target, crate::schema::ActionTarget::ElementId { id } if id.as_str() == "dom_composer")));
-        let focused = parse_ui_tars_response("type focused A post about AI", &capture(), &[]).unwrap();
-        assert!(matches!(focused, UiTarsDecision::Execute(ref action) if action.action == crate::schema::ActionType::TypeText && action.target == crate::schema::ActionTarget::None));
+        let ax = parse_ui_tars_response("type ax_composer The world is changing", &capture(), &[])
+            .unwrap();
+        assert!(
+            matches!(ax, UiTarsDecision::Execute(ref action) if action.action == crate::schema::ActionType::TypeText && matches!(&action.target, crate::schema::ActionTarget::ElementId { id } if id.as_str() == "ax_composer") && action.params.get("text").and_then(|v| v.as_str()) == Some("The world is changing"))
+        );
+        let dom =
+            parse_ui_tars_response("type dom_composer A post about AI", &capture(), &[]).unwrap();
+        assert!(
+            matches!(dom, UiTarsDecision::Execute(ref action) if matches!(&action.target, crate::schema::ActionTarget::ElementId { id } if id.as_str() == "dom_composer"))
+        );
+        let focused =
+            parse_ui_tars_response("type focused A post about AI", &capture(), &[]).unwrap();
+        assert!(
+            matches!(focused, UiTarsDecision::Execute(ref action) if action.action == crate::schema::ActionType::TypeText && action.target == crate::schema::ActionTarget::None)
+        );
     }
 
     #[test]
@@ -1713,14 +1772,21 @@ mod tests {
             label: Some("Composer".into()),
             value: None,
             identifier: None,
-            bounds: Some(Rect { x: 20.0, y: 30.0, width: 400.0, height: 120.0 }),
+            bounds: Some(Rect {
+                x: 20.0,
+                y: 30.0,
+                width: 400.0,
+                height: 120.0,
+            }),
             enabled: true,
             focused: true,
             actions: vec![],
             parent_context: Some("webpage".into()),
         });
         let constraints = super::build_action_constraints(&snap, &[]);
-        assert!(constraints.text_input_ids.contains(&"dom_composer".to_string()));
+        assert!(constraints
+            .text_input_ids
+            .contains(&"dom_composer".to_string()));
     }
 
     #[test]
@@ -1732,12 +1798,18 @@ mod tests {
         };
         let tools = super::build_action_tools(&constraints);
         let tools = tools.as_array().unwrap();
-        let type_tool = tools.iter().find(|tool| tool["function"]["name"] == "type").unwrap();
+        let type_tool = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "type")
+            .unwrap();
         let place = &type_tool["function"]["parameters"]["properties"]["place"]["enum"];
         assert_eq!(place[0], "focused");
         assert_eq!(place[1], "dom_composer");
         assert_eq!(place[2], "ax_text_area");
-        assert!(type_tool["function"]["parameters"]["required"].as_array().unwrap().contains(&serde_json::json!("place")));
+        assert!(type_tool["function"]["parameters"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("place")));
     }
 
     #[test]
@@ -1800,8 +1872,7 @@ mod tests {
             "applications",
         ] {
             let decision =
-                parse_ui_tars_response(&format!("open_folder {folder}"), &capture(), &[])
-                    .unwrap();
+                parse_ui_tars_response(&format!("open_folder {folder}"), &capture(), &[]).unwrap();
             assert!(matches!(
                 decision,
                 UiTarsDecision::Execute(ref action)
@@ -1811,8 +1882,10 @@ mod tests {
             ));
         }
 
-        assert!(parse_ui_tars_response("open_folder /Volumes/Local/Downloads", &capture(), &[])
-            .is_err());
+        assert!(
+            parse_ui_tars_response("open_folder /Volumes/Local/Downloads", &capture(), &[])
+                .is_err()
+        );
         assert!(parse_ui_tars_response("open_folder", &capture(), &[]).is_err());
         assert!(parse_ui_tars_response("open_folder downloads desktop", &capture(), &[]).is_err());
     }
@@ -1839,9 +1912,18 @@ mod tests {
             .find(|tool| tool["function"]["name"] == "open_folder")
             .unwrap();
         let folder_enum = &open_folder["function"]["parameters"]["properties"]["folder"]["enum"];
-        assert_eq!(folder_enum, &serde_json::json!([
-            "downloads", "desktop", "documents", "pictures", "music", "movies", "applications"
-        ]));
+        assert_eq!(
+            folder_enum,
+            &serde_json::json!([
+                "downloads",
+                "desktop",
+                "documents",
+                "pictures",
+                "music",
+                "movies",
+                "applications"
+            ])
+        );
         let click = tools
             .iter()
             .find(|tool| tool["function"]["name"] == "click_target")

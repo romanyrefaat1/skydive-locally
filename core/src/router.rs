@@ -50,7 +50,9 @@ pub trait Embedder: Send + Sync {
     ) -> crate::llm::BoxFuture<'a, Result<Vec<Vec<f32>>, crate::llm::LlmError>>;
 }
 
-fn default_tree_search_top_k() -> usize { 10 }
+fn default_tree_search_top_k() -> usize {
+    10
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TreeSearchRequest {
@@ -375,9 +377,13 @@ impl<E: Embedder> SemanticRouter<E> {
             .take(MAX_REQUESTS)
             .filter_map(|request| {
                 let query = request.query.trim();
-                if query.is_empty() { return None; }
+                if query.is_empty() {
+                    return None;
+                }
                 let normalized = query.to_ascii_lowercase();
-                if !seen_queries.insert(normalized) { return None; }
+                if !seen_queries.insert(normalized) {
+                    return None;
+                }
                 Some(TreeSearchRequest {
                     query: query.chars().take(240).collect(),
                     top_k: request.top_k.clamp(1, 20),
@@ -388,9 +394,7 @@ impl<E: Embedder> SemanticRouter<E> {
             return Ok(Vec::new());
         }
 
-        let elements: Vec<&UiElement> = snapshot.elements.iter()
-            .take(MAX_INDEX_ELEMENTS)
-            .collect();
+        let elements: Vec<&UiElement> = snapshot.elements.iter().take(MAX_INDEX_ELEMENTS).collect();
         let descriptions: Vec<String> = elements.iter().map(|element| {
             let clip = |value: Option<&str>, max_chars: usize| -> String {
                 value.unwrap_or_default().trim().chars().take(max_chars).collect()
@@ -419,13 +423,23 @@ impl<E: Embedder> SemanticRouter<E> {
             )
         }).collect();
 
-        let cache_keys: Vec<String> = elements.iter().zip(descriptions.iter()).map(|(element, description)| {
-            format!("{}:{}:{}:{}", snapshot.bundle_id, snapshot.pid, element.id, description)
-        }).collect();
+        let cache_keys: Vec<String> = elements
+            .iter()
+            .zip(descriptions.iter())
+            .map(|(element, description)| {
+                format!(
+                    "{}:{}:{}:{}",
+                    snapshot.bundle_id, snapshot.pid, element.id, description
+                )
+            })
+            .collect();
         let mut element_vectors: Vec<Option<Vec<f32>>> = vec![None; elements.len()];
         let mut missing: Vec<(usize, String, String)> = Vec::new();
         {
-            let cache = self.tree_embedding_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let cache = self
+                .tree_embedding_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             for (index, key) in cache_keys.iter().enumerate() {
                 if let Some(vector) = cache.get(key) {
                     element_vectors[index] = Some(vector.clone());
@@ -441,10 +455,14 @@ impl<E: Embedder> SemanticRouter<E> {
             if vectors.len() != batch.len() {
                 return Err(crate::llm::LlmError::Provider(format!(
                     "Embedding count mismatch: expected {}, received {}",
-                    batch.len(), vectors.len()
+                    batch.len(),
+                    vectors.len()
                 )));
             }
-            let mut cache = self.tree_embedding_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cache = self
+                .tree_embedding_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             if cache.len().saturating_add(vectors.len()) > MAX_CACHE_ENTRIES {
                 cache.clear();
             }
@@ -454,48 +472,63 @@ impl<E: Embedder> SemanticRouter<E> {
             }
         }
 
-        let query_texts: Vec<String> = clean_requests.iter().map(|request| request.query.clone()).collect();
+        let query_texts: Vec<String> = clean_requests
+            .iter()
+            .map(|request| request.query.clone())
+            .collect();
         let query_vectors = self.embedder.embed(&query_texts).await?;
         if query_vectors.len() != clean_requests.len() {
             return Err(crate::llm::LlmError::Provider(format!(
                 "Query embedding count mismatch: expected {}, received {}",
-                clean_requests.len(), query_vectors.len()
+                clean_requests.len(),
+                query_vectors.len()
             )));
         }
 
-        let indexed_vectors: Vec<(usize, Vec<f32>)> = element_vectors.into_iter().enumerate()
+        let indexed_vectors: Vec<(usize, Vec<f32>)> = element_vectors
+            .into_iter()
+            .enumerate()
             .filter_map(|(index, vector)| vector.map(|vector| (index, vector)))
             .collect();
         let mut results = Vec::with_capacity(clean_requests.len());
         for (request, query_vector) in clean_requests.drain(..).zip(query_vectors.into_iter()) {
-            let mut ranked: Vec<(usize, f32)> = indexed_vectors.iter()
+            let mut ranked: Vec<(usize, f32)> = indexed_vectors
+                .iter()
                 .map(|(index, vector)| (*index, cosine_similarity(&query_vector, vector)))
                 .collect();
             ranked.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.0.cmp(&b.0))
             });
-            let hits = ranked.into_iter().take(request.top_k).map(|(index, score)| {
-                let element = elements[index];
-                TreeSearchHit {
-                    id: element.id.clone(),
-                    score,
-                    role: element.role.clone(),
-                    title: element.title.clone(),
-                    label: element.label.clone(),
-                    value: element.value.clone().filter(|_| {
-                        let role = element.role.to_ascii_lowercase();
-                        !role.contains("secure")
-                            && !role.contains("password")
-                            && !matches!(role.as_str(), "axtextfield" | "axtextarea" | "axsearchfield" | "axcombobox")
-                    }),
-                    identifier: element.identifier.clone(),
-                    parent_context: element.parent_context.clone(),
-                    enabled: element.enabled,
-                    actions: element.actions.clone(),
-                    bounds: element.bounds.clone(),
-                }
-            }).collect();
+            let hits = ranked
+                .into_iter()
+                .take(request.top_k)
+                .map(|(index, score)| {
+                    let element = elements[index];
+                    TreeSearchHit {
+                        id: element.id.clone(),
+                        score,
+                        role: element.role.clone(),
+                        title: element.title.clone(),
+                        label: element.label.clone(),
+                        value: element.value.clone().filter(|_| {
+                            let role = element.role.to_ascii_lowercase();
+                            !role.contains("secure")
+                                && !role.contains("password")
+                                && !matches!(
+                                    role.as_str(),
+                                    "axtextfield" | "axtextarea" | "axsearchfield" | "axcombobox"
+                                )
+                        }),
+                        identifier: element.identifier.clone(),
+                        parent_context: element.parent_context.clone(),
+                        enabled: element.enabled,
+                        actions: element.actions.clone(),
+                        bounds: element.bounds.clone(),
+                    }
+                })
+                .collect();
             results.push(TreeSearchResult {
                 query: request.query,
                 requested_top_k: request.top_k,

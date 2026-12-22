@@ -221,7 +221,10 @@ fn line_dsl_opens_only_supported_macos_user_folders() {
     assert_eq!(plan.actions[0].action, ActionType::OpenFolder);
     assert_eq!(plan.actions[0].target, ActionTarget::None);
     assert_eq!(
-        plan.actions[0].params.get("folder").and_then(|v| v.as_str()),
+        plan.actions[0]
+            .params
+            .get("folder")
+            .and_then(|v| v.as_str()),
         Some("downloads")
     );
 
