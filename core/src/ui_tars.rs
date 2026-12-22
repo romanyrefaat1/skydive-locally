@@ -839,6 +839,19 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
                         steps_taken,
                     );
                 }
+                crate::script::ScriptStopReason::ActionIndeterminate { error } => {
+                    return outcome(
+                        false,
+                        format!("UI-TARS script action was dispatched but remains unverified: {error}"),
+                        steps_taken,
+                    );
+                }
+                crate::script::ScriptStopReason::StateChanged { summary } => {
+                    history.push(format!(
+                        "UI state changed; the remaining script was paused for replanning: {summary}"
+                    ));
+                    continue;
+                }
                 crate::script::ScriptStopReason::Interrupted { reason } => {
                     return outcome(
                         false,
