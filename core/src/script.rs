@@ -391,12 +391,10 @@ pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
     if parse_screenshot_crop_coords(arg).is_some() {
         return true;
     }
+    // Any non-empty free-form argument is a deliberate visual checkpoint.
+    // Older prompts used natural-language reasons (which commonly contain spaces),
+    // while newer prompts can choose an explicit capture scope.
     !arg.is_empty()
-        && !arg.contains(char::is_whitespace)
-        && (arg.chars().all(|c| c.is_ascii_digit())
-            || arg.starts_with("el_")
-            || arg.starts_with("ax_")
-            || arg.starts_with("dom_"))
 }
 
 fn parse_screenshot_coordinates(raw: &str) -> Option<([f64; 4], f64)> {
@@ -1129,6 +1127,8 @@ done
                 ref expectation,
             } if expectation == "__capture_reason__:verify dialog opened"
         ));
+
+        assert!(is_special_screenshot_command("screenshot verify dialog opened"));
 
         let bare = parse_script("screenshot", &capture(), &[]).unwrap();
         assert!(matches!(
