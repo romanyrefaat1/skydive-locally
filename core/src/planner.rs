@@ -2026,7 +2026,19 @@ pub fn is_non_apple_native_app(bundle_id: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with("com.apple.")
 }
 
+/// Determines whether the current task requires visual grounding. The default
+/// path has no preceding verified accessibility-element press.
 pub fn needs_visual_vlm(
+    instruction: &str,
+    snap: &UiSnapshot,
+    ocr: Option<&VisionCapture>,
+) -> bool {
+    needs_visual_vlm_with_context(instruction, snap, ocr, false)
+}
+
+/// Context-aware visual-grounding decision used by the task loop when it has
+/// evidence about the immediately preceding interaction.
+pub fn needs_visual_vlm_with_context(
     instruction: &str,
     snap: &UiSnapshot,
     ocr: Option<&VisionCapture>,
@@ -2264,7 +2276,10 @@ pub fn navigation_precedes_interaction(instruction: &str) -> bool {
 
 #[cfg(test)]
 mod tree_search_directive_tests {
-    use super::{limit_plan_to_next_action, needs_visual_vlm, parse_line_dsl_plan};
+    use super::{
+        limit_plan_to_next_action, needs_visual_vlm, needs_visual_vlm_with_context,
+        parse_line_dsl_plan,
+    };
     use crate::schema::{UiElement, UiSnapshot};
 
     #[test]
@@ -2329,14 +2344,12 @@ mod tree_search_directive_tests {
         assert!(!needs_visual_vlm(
             "Open a new browser tab and click Continue",
             &snapshot,
-            None,
-            false
+            None
         ));
         assert!(needs_visual_vlm(
             "Click the second tab in the tab bar",
             &snapshot,
-            None,
-            false
+            None
         ));
     }
 
@@ -2357,7 +2370,7 @@ mod tree_search_directive_tests {
 
         // The Continue target disappeared after a verified AX press; Tier 1 should
         // inspect the fresh post-click state without an unnecessary screenshot.
-        assert!(!needs_visual_vlm(
+        assert!(!needs_visual_vlm_with_context(
             "Open a new browser tab and click Continue",
             &snapshot,
             None,
@@ -2365,7 +2378,7 @@ mod tree_search_directive_tests {
         ));
 
         // Without a verified transition, an empty tree remains an observation failure.
-        assert!(needs_visual_vlm(
+        assert!(needs_visual_vlm_with_context(
             "Open a new browser tab and click Continue",
             &snapshot,
             None,
@@ -2373,7 +2386,7 @@ mod tree_search_directive_tests {
         ));
 
         // A confirmed press must not suppress genuinely spatial visual requirements.
-        assert!(needs_visual_vlm(
+        assert!(needs_visual_vlm_with_context(
             "Click the second tab in the tab bar",
             &snapshot,
             None,
@@ -2413,8 +2426,8 @@ mod tree_search_directive_tests {
             page_ready_state: None,
         };
 
-        assert!(!needs_visual_vlm("find the newest file", &snapshot, None, false));
-        assert!(needs_visual_vlm("find the trash icon", &snapshot, None, false));
+        assert!(!needs_visual_vlm("find the newest file", &snapshot, None));
+        assert!(needs_visual_vlm("find the trash icon", &snapshot, None));
     }
 
     #[test]
