@@ -100,9 +100,18 @@ fn consequential_control_label(label: &str) -> bool {
     const TERMS: &[&str] = &[
         "send", "publish", "post", "submit", "delete", "remove", "trash",
         "buy", "purchase", "pay", "transfer", "order", "confirm", "share",
-        "invite",
+        "invite", "subscribe", "unsubscribe", "reserve", "book",
     ];
     TERMS.iter().any(|term| words.iter().any(|word| word == term))
+}
+
+fn is_actionable_element(element: &UiElement) -> bool {
+    element.actions.iter().any(|action| action == "AXPress")
+        || matches!(
+            element.role.as_str(),
+            "AXButton" | "AXMenuItem" | "AXPopUpButton" | "AXLink"
+                | "DOM:button" | "DOM:link"
+        )
 }
 
 fn element_consequential_label(element: &UiElement) -> Option<&str> {
@@ -114,9 +123,22 @@ fn element_consequential_label(element: &UiElement) -> Option<&str> {
     .into_iter()
     .flatten()
     .find(|label| consequential_control_label(label))
+    .or_else(|| {
+        is_actionable_element(element)
+            .then_some(element.value.as_deref())
+            .flatten()
+            .filter(|label| consequential_control_label(label))
+    })
 }
 
-/// Independent executor-side guard for consequential controls. This runs even
+fn is_multiline_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextArea" | "AXTextView" | "DOM:textarea" | "DOM:contenteditable"
+    )
+}
+
+/// Independent executor-side guard for consequential controls. It runs even
 /// when a planner forgets to emit the confirm prefix or uses an AX ID.
 fn consequential_action_confirmation_reason(
     action: &Action,
@@ -127,12 +149,12 @@ fn consequential_action_confirmation_reason(
     }
 
     let snapshot = snapshot?;
+    let target_element = match &action.target {
+        ActionTarget::ElementId { id } => snapshot.elements.iter().find(|element| element.id == *id),
+        _ => None,
+    };
     let target_label = match &action.target {
-        ActionTarget::ElementId { id } => snapshot
-            .elements
-            .iter()
-            .find(|element| element.id == *id)
-            .and_then(element_consequential_label),
+        ActionTarget::ElementId { .. } => target_element.and_then(element_consequential_label),
         ActionTarget::Coordinates { x, y } => snapshot
             .elements
             .iter()
@@ -165,7 +187,22 @@ fn consequential_action_confirmation_reason(
         }
     }
 
-    // Enter can submit a form even when the planner represents it as a shortcut.
+    if action.action == ActionType::TypeText {
+        let includes_submit_key = action
+            .params
+            .get("text")
+            .and_then(|value| value.as_str())
+            .is_some_and(|text| text.ends_with('\\n') || text.ends_with('\\r'));
+        let is_multiline = target_element.is_some_and(|element| is_multiline_text_role(&element.role));
+        if includes_submit_key && !is_multiline {
+            return Some(
+                "Text entry includes a Return/Enter key in a single-line or unknown input; confirm before it can submit the current form."
+                    .into(),
+            );
+        }
+    }
+
+    // Enter in a single-line field may activate a consequential form control.
     if action.action == ActionType::PressShortcut {
         let keys = action
             .params
@@ -177,11 +214,22 @@ fn consequential_action_confirmation_reason(
             .split(|ch: char| !ch.is_alphanumeric())
             .any(|key| matches!(key, "enter" | "return"));
         if is_enter {
-            if let Some(element) = snapshot.elements.iter().find(|element| element.focused) {
-                if let Some(label) = element_consequential_label(element) {
-                    return Some(format!(
-                        "Enter is being sent while a consequential control is focused ('{label}'). Confirm before proceeding."
-                    ));
+            if let Some(focused) = snapshot.elements.iter().find(|element| element.focused) {
+                let single_line_input = matches!(
+                    focused.role.as_str(),
+                    "AXTextField" | "AXSearchField" | "AXComboBox" | "DOM:input" | "DOM:searchbox"
+                );
+                let consequential_control_in_same_context = snapshot.elements.iter().any(|element| {
+                    is_actionable_element(element)
+                        && element_consequential_label(element).is_some()
+                        && focused.parent_context.is_some()
+                        && element.parent_context == focused.parent_context
+                });
+                if single_line_input && consequential_control_in_same_context {
+                    return Some(
+                        "Enter may activate a consequential form control in the focused input's context. Confirm before proceeding."
+                            .into(),
+                    );
                 }
             }
         }
