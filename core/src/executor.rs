@@ -106,6 +106,7 @@ fn ocr_contains_expected_text_with_min(
     normalize_ocr_text_for_match(&visible_text).contains(&normalized_expected)
 }
 
+#[cfg(test)]
 fn ocr_contains_expected_text(capture: &VisionCapture, action: &Action) -> bool {
     ocr_contains_expected_text_with_min(capture, action, 12)
 }
