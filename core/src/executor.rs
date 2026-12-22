@@ -148,6 +148,7 @@ fn consequential_action_confirmation_reason(
             .min_by_key(|label| label.len()),
         ActionTarget::MenuPath { path } => path
             .last()
+            .map(String::as_str)
             .filter(|label| consequential_control_label(label)),
         _ => None,
     };
