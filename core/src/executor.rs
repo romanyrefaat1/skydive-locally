@@ -1226,7 +1226,7 @@ mod text_input_tests {
         use super::consequential_action_confirmation_reason;
         let snap = snapshot(vec![element("field", "AXTextField", true, None, 10.0)]);
         let mut action = type_action("field", "submit");
-        action.params.insert("text".into(), serde_json::json!("submit\\n"));
+        action.params.insert("text".into(), serde_json::json!("submit\n"));
         assert!(consequential_action_confirmation_reason(&action, Some(&snap)).is_some());
     }
 
@@ -1235,7 +1235,7 @@ mod text_input_tests {
         use super::consequential_action_confirmation_reason;
         let snap = snapshot(vec![element("editor", "AXTextArea", true, None, 10.0)]);
         let mut action = type_action("editor", "paragraph");
-        action.params.insert("text".into(), serde_json::json!("paragraph\\n"));
+        action.params.insert("text".into(), serde_json::json!("paragraph\n"));
         assert!(consequential_action_confirmation_reason(&action, Some(&snap)).is_none());
     }
 
