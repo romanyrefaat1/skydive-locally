@@ -235,9 +235,25 @@ public final class VisionFallback {
             )
         }
 
+        let requestedRegionFrame: CGRect? = cropRect.flatMap { rect in
+            guard rect.count == 4,
+                  rect.allSatisfy({ $0.isFinite && (0.0...1000.0).contains($0) }),
+                  rect[2] > rect[0],
+                  rect[3] > rect[1]
+            else { return nil }
+            return CGRect(
+                x: captureFrame.origin.x + (rect[0] / 1000.0) * captureFrame.width,
+                y: captureFrame.origin.y + (rect[1] / 1000.0) * captureFrame.height,
+                width: ((rect[2] - rect[0]) / 1000.0) * captureFrame.width,
+                height: ((rect[3] - rect[1]) / 1000.0) * captureFrame.height
+            )
+        }
+
         let cgImage: CGImage
         var lastCaptureError: Error?
         var captured: CGImage?
+        var capturedFrame = captureFrame
+        var capturedAtRequestedRegion = false
         for attempt in 0..<2 {
             try Task.checkCancellation()
             do {
@@ -260,7 +276,15 @@ public final class VisionFallback {
                         configuration.displayIntent = .local
                         configuration.dynamicRange = .sdr
                         let output = try await withTaskCancellationHandler {
-                            try await SCScreenshotManager.captureScreenshot(
+                            if let requestedRegionFrame {
+                                // This API samples only the requested screen rectangle,
+                                // avoiding a full-window/display image for small checks.
+                                return try await SCScreenshotManager.captureScreenshot(
+                                    rect: requestedRegionFrame,
+                                    configuration: configuration
+                                )
+                            }
+                            return try await SCScreenshotManager.captureScreenshot(
                                 contentFilter: filter,
                                 configuration: configuration
                             )
@@ -280,6 +304,10 @@ public final class VisionFallback {
                         }
                         stageTiming.finish(phase: "success", details: ["request_id": requestID])
                         captured = image
+                        if let requestedRegionFrame {
+                            capturedFrame = requestedRegionFrame
+                            capturedAtRequestedRegion = true
+                        }
                     } catch {
                         stageTiming.finish(
                             phase: Task.isCancelled ? "timeout" : "error",
@@ -336,11 +364,15 @@ public final class VisionFallback {
         }
         cgImage = captured
 
-        // Crop before OCR, set-of-mark rendering, JPEG encoding, and IPC transfer.
-        // Returned geometry describes the cropped image, keeping coordinate actions grounded.
+        // A macOS 26 region capture is already cropped at the ScreenCaptureKit source.
+        // On older systems, retain a safe in-process crop of the full focused-app image.
+        // In both cases, returned geometry describes exactly the image sent to the model.
         let outputImage: CGImage
         let outputFrame: CGRect
-        if let cropRect,
+        if capturedAtRequestedRegion {
+            outputImage = cgImage
+            outputFrame = capturedFrame
+        } else if let cropRect,
            cropRect.count == 4,
            cropRect.allSatisfy({ $0.isFinite && (0.0...1000.0).contains($0) }),
            cropRect[2] > cropRect[0],
