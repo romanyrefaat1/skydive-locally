@@ -13,8 +13,12 @@ use agent_core::schema::{
     Precondition, Rect, UiElement, UiSnapshot,
 };
 use agent_core::trace::TimingSpan;
-use agent_core::voice::{execute_instruction, execute_text_instruction, run_voice_loop};
-use std::collections::{BTreeMap, VecDeque};
+use agent_core::session::{classify_pending_input, PendingInputIntent, TaskState};
+use agent_core::voice::{
+    execute_instruction, execute_text_instruction_with_state, resume_pending_interaction,
+    run_voice_loop,
+};
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -425,10 +429,7 @@ async fn run_text_session<B, C, E>(
     C: LlmClient,
     E: Embedder,
 {
-    const MAX_HISTORY_TURNS: usize = 8;
-    const MAX_HISTORY_CHARS: usize = 6_000;
-
-    let mut history: VecDeque<String> = VecDeque::new();
+    let mut task_state = TaskState::new();
     let mut next_instruction = first_instruction;
     let mut stdin_lines = {
         use tokio::io::AsyncBufReadExt;
@@ -498,65 +499,82 @@ async fn run_text_session<B, C, E>(
             break;
         }
 
-        let contextual_instruction = if history.is_empty() {
-            instruction.clone()
-        } else {
-            let mut selected: Vec<&String> = Vec::new();
-            let mut used_chars = 0usize;
-            for previous in history.iter().rev() {
-                if used_chars + previous.len() > MAX_HISTORY_CHARS {
-                    break;
-                }
-                selected.push(previous);
-                used_chars += previous.len();
-            }
-            selected.reverse();
-            let history_text = selected
-                .iter()
-                .enumerate()
-                .map(|(index, previous)| format!("Turn {}: {}", index + 1, previous))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "<SESSION_HISTORY>\nThese are earlier user messages and brief `Saw:` notes from this same live session. Use them to understand references and avoid repeating useless or empty clicks.\n{history_text}\n</SESSION_HISTORY>\n\n<CURRENT_REQUEST>\n{instruction}\n</CURRENT_REQUEST>"
-            )
-        };
-
         println!("\n[TextSession] Task: {instruction}");
-        let observed = execute_text_instruction(
-            &contextual_instruction,
-            exec,
-            planner,
-            router,
-            loop_cfg.clone(),
-        )
-        .await;
-
-        if activity_mode {
-            publish_agent_status(exec.bridge(), "ready", "Ready for another task").await;
+        if let Some(pending) = task_state.take_pending() {
+            match classify_pending_input(&instruction, &pending) {
+                PendingInputIntent::Cancel => {
+                    println!("[TextSession] Paused task cancelled.");
+                    if activity_mode {
+                        publish_agent_status(exec.bridge(), "ready", "Paused task cancelled").await;
+                    }
+                    if !keep_open {
+                        break;
+                    }
+                    continue;
+                }
+                PendingInputIntent::SideQuery => {
+                    println!(
+                        "[TextSession] Handling side request while keeping paused task: {}",
+                        pending.prompt_text()
+                    );
+                    let _ = execute_text_instruction_with_state(
+                        &instruction,
+                        exec,
+                        planner,
+                        router,
+                        loop_cfg.clone(),
+                        &mut task_state,
+                        event_rx.as_mut(),
+                    )
+                    .await;
+                    if !task_state.has_pending() {
+                        task_state.set_pending(Some(pending));
+                        println!(
+                            "[TextSession] Paused task is still waiting: {}",
+                            task_state.pending().map(|p| p.prompt_text()).unwrap_or("")
+                        );
+                    }
+                }
+                PendingInputIntent::Resume => {
+                    resume_pending_interaction(
+                        pending,
+                        &instruction,
+                        exec,
+                        planner,
+                        router,
+                        loop_cfg.clone(),
+                        &mut task_state,
+                        event_rx.as_mut(),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let _ = execute_text_instruction_with_state(
+                &instruction,
+                exec,
+                planner,
+                router,
+                loop_cfg.clone(),
+                &mut task_state,
+                event_rx.as_mut(),
+            )
+            .await;
         }
 
-        let history_entry = match observed.as_deref() {
-            Some(summary) => {
-                let compact = summary
-                    .replace("**", "")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let short: String = compact.chars().take(160).collect();
-                if short.is_empty() {
-                    instruction
-                } else if compact.chars().count() > 160 {
-                    format!("{instruction} | Saw: {short}...")
-                } else {
-                    format!("{instruction} | Saw: {short}")
-                }
+        if activity_mode {
+            if let Some(question) = task_state.pending_question() {
+                publish_agent_status(exec.bridge(), "question", question).await;
+            } else if let Some(condition) = task_state.pending_watch_condition() {
+                publish_agent_status(
+                    exec.bridge(),
+                    "watching",
+                    &format!("Waiting for: {condition}"),
+                )
+                .await;
+            } else {
+                publish_agent_status(exec.bridge(), "ready", "Ready for another task").await;
             }
-            None => instruction,
-        };
-        history.push_back(history_entry);
-        while history.len() > MAX_HISTORY_TURNS {
-            history.pop_front();
         }
 
         if !keep_open {

@@ -22,26 +22,12 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 
-#[derive(Debug, Clone)]
-struct PendingClarification {
-    paused_step: String,
-    paused_question: String,
-    original_goal: String,
-    completed_goals: Vec<String>,
-    remaining_steps: Vec<String>,
-}
-
 static IN_VOICE_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PENDING_CLARIFICATION: std::sync::Mutex<Option<PendingClarification>> =
-    std::sync::Mutex::new(None);
 
 struct VoiceLoopGuard;
 impl Drop for VoiceLoopGuard {
     fn drop(&mut self) {
         IN_VOICE_LOOP.store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut g) = PENDING_CLARIFICATION.lock() {
-            *g = None;
-        }
     }
 }
 
@@ -63,36 +49,47 @@ async fn prompt_text_clarification<B: NativeBridge>(bridge: &B, question: &str) 
     }
 }
 
-async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>(
-    pending: PendingClarification,
+/// Resumes a paused `PendingInteraction` (`Clarification` or `Watch`) using the
+/// shared `TaskState`, preserving executed action history, session facts, and any
+/// remaining split steps across `--voice`, `--interactive`, and `--activity`.
+pub async fn resume_pending_interaction<B: NativeBridge, C: LlmClient, E: Embedder>(
+    pending: crate::session::PendingInteraction,
     answer: &str,
     exec: &mut AgentExecutor<B>,
     planner: &Planner<C>,
     router: Option<&SemanticRouter<E>>,
     loop_cfg: LoopConfig,
+    task_state: &mut crate::session::TaskState,
+    mut user_event_rx: Option<&mut mpsc::Receiver<NativeEvent>>,
 ) {
-    let resumed_instruction = format!(
-        "{} (Agent asked: {} | User answered: {})",
-        pending.paused_step,
-        pending.paused_question,
-        answer.trim()
-    );
-    println!("[Voice] Resuming paused step: {resumed_instruction}");
+    let resumed_instruction = crate::session::TaskState::to_resumed_instruction(&pending, answer);
+    let current_goal = match &pending {
+        crate::session::PendingInteraction::Clarification { paused_step, .. } => {
+            paused_step.clone()
+        }
+        crate::session::PendingInteraction::Watch { original_goal, .. } => original_goal.clone(),
+    };
+    println!("[Session] Resuming paused task: {resumed_instruction}");
     exec.interrupts().reset_all();
     let mut resume_cfg = loop_cfg.clone();
+    resume_cfg.session_history = task_state.format_session_history();
+    resume_cfg.initial_action_history = task_state.executed_action_history.clone();
+    resume_cfg.initial_session_memories = task_state.session_memories.clone();
     resume_cfg.task_progress = Some(TaskProgress {
-        original_goal: pending.original_goal.clone(),
-        completed_goals: pending.completed_goals.clone(),
-        current_goal: pending.paused_step.clone(),
-        remaining_goals: pending.remaining_steps.clone(),
+        original_goal: pending.original_goal().to_string(),
+        completed_goals: pending.completed_goals().to_vec(),
+        current_goal: current_goal.clone(),
+        remaining_goals: pending.remaining_steps().to_vec(),
     });
-    let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
+    let outcome = crate::loop_runner::run_task_loop_with_ocr_router_and_state(
         exec,
         planner,
         &resumed_instruction,
         resume_cfg,
         None,
         router,
+        Some(&mut *task_state),
+        user_event_rx.as_mut().map(|rx| &mut **rx),
     )
     .await;
     if !outcome.completed {
@@ -102,38 +99,51 @@ async fn resume_clarified_voice_task<B: NativeBridge, C: LlmClient, E: Embedder>
             .map(str::trim)
         {
             println!("\n[Agent Question] {q}");
-            println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
-            *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
-                paused_step: resumed_instruction,
-                paused_question: q.to_string(),
-                original_goal: pending.original_goal,
-                completed_goals: pending.completed_goals,
-                remaining_steps: pending.remaining_steps,
-            });
+            return;
+        }
+        if let Some(cond) = task_state.pending_watch_condition() {
+            println!("[Session] Still watching: {cond}");
             return;
         }
         println!(
-            "[Voice] Outcome: completed={} steps={} replans={} summary={}",
+            "[Session] Outcome: completed={} steps={} replans={} summary={}",
             outcome.completed, outcome.steps_taken, outcome.replans, outcome.summary
         );
         return;
     }
     println!(
-        "[Voice] Resumed step completed (steps={} summary={})",
+        "[Session] Resumed step completed (steps={} summary={})",
         outcome.steps_taken, outcome.summary
     );
-    let mut completed_goals = pending.completed_goals.clone();
-    completed_goals.push(pending.paused_step.clone());
-    for (idx, rem) in pending.remaining_steps.iter().enumerate() {
+    let mut completed_goals = pending.completed_goals().to_vec();
+    completed_goals.push(current_goal);
+    let remaining_steps = pending.remaining_steps().to_vec();
+    for (idx, rem) in remaining_steps.iter().enumerate() {
         let mut rem_cfg = loop_cfg.clone();
+        rem_cfg.session_history = task_state.format_session_history();
+        rem_cfg.initial_action_history = task_state.executed_action_history.clone();
+        rem_cfg.initial_session_memories = task_state.session_memories.clone();
         rem_cfg.task_progress = Some(TaskProgress {
-            original_goal: pending.original_goal.clone(),
+            original_goal: pending.original_goal().to_string(),
             completed_goals: completed_goals.clone(),
             current_goal: rem.clone(),
-            remaining_goals: pending.remaining_steps[idx + 1..].to_vec(),
+            remaining_goals: remaining_steps[idx + 1..].to_vec(),
         });
-        execute_instruction(rem, exec, planner, router, rem_cfg, None, None).await;
-        if PENDING_CLARIFICATION.lock().unwrap().is_some() {
+        execute_instruction_inner(
+            rem,
+            exec,
+            planner,
+            router,
+            rem_cfg,
+            None,
+            None,
+            IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed),
+            None,
+            Some(&mut *task_state),
+            user_event_rx.as_mut().map(|rx| &mut **rx),
+        )
+        .await;
+        if task_state.has_pending() {
             return;
         }
         completed_goals.push(rem.clone());
@@ -537,6 +547,41 @@ pub async fn execute_text_instruction<B: NativeBridge, C: LlmClient, E: Embedder
         None,
         false,
         Some(&mut observed),
+        None,
+        None,
+    )
+    .await;
+    observed
+}
+
+/// Runs a text/activity instruction with a shared `TaskState` and optional live
+/// event receiver so `Clarification` and `Watch` interactions pause and resume
+/// with full execution context across turns.
+pub async fn execute_text_instruction_with_state<B: NativeBridge, C: LlmClient, E: Embedder>(
+    instruction: &str,
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    router: Option<&SemanticRouter<E>>,
+    mut loop_cfg: LoopConfig,
+    task_state: &mut crate::session::TaskState,
+    user_event_rx: Option<&mut mpsc::Receiver<NativeEvent>>,
+) -> Option<String> {
+    let mut observed: Option<String> = None;
+    loop_cfg.session_history = task_state.format_session_history();
+    loop_cfg.initial_action_history = task_state.executed_action_history.clone();
+    loop_cfg.initial_session_memories = task_state.session_memories.clone();
+    execute_instruction_inner(
+        instruction,
+        exec,
+        planner,
+        router,
+        loop_cfg,
+        None,
+        None,
+        false,
+        Some(&mut observed),
+        Some(task_state),
+        user_event_rx,
     )
     .await;
     observed
@@ -560,6 +605,38 @@ pub async fn execute_instruction<B: NativeBridge, C: LlmClient, E: Embedder>(
         speculative_hit,
         prewarmed_ocr,
         true,
+        None,
+        None,
+        None,
+    )
+    .await;
+}
+
+/// Runs a voice instruction wired to the shared `TaskState`.
+pub async fn execute_instruction_with_state<B: NativeBridge, C: LlmClient, E: Embedder>(
+    instruction: &str,
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    router: Option<&SemanticRouter<E>>,
+    mut loop_cfg: LoopConfig,
+    speculative_hit: Option<PlanOutput>,
+    prewarmed_ocr: Option<VisionCapture>,
+    task_state: &mut crate::session::TaskState,
+) {
+    loop_cfg.session_history = task_state.format_session_history();
+    loop_cfg.initial_action_history = task_state.executed_action_history.clone();
+    loop_cfg.initial_session_memories = task_state.session_memories.clone();
+    execute_instruction_inner(
+        instruction,
+        exec,
+        planner,
+        router,
+        loop_cfg,
+        speculative_hit,
+        prewarmed_ocr,
+        true,
+        None,
+        Some(task_state),
         None,
     )
     .await;
@@ -608,6 +685,8 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     mut prewarmed_ocr: Option<VisionCapture>,
     is_voice: bool,
     mut last_observation: Option<&mut Option<String>>,
+    mut task_state: Option<&mut crate::session::TaskState>,
+    mut user_event_rx: Option<&mut mpsc::Receiver<NativeEvent>>,
 ) {
     publish_agent_status(
         exec.bridge(),
@@ -1259,15 +1338,18 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                             if let Some(progress) = step_cfg.task_progress.as_mut() {
                                 progress.current_goal = current_step.clone();
                             }
-                            let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
-                                exec,
-                                planner,
-                                &current_step,
-                                step_cfg.clone(),
-                                step_capture.take(),
-                                router,
-                            )
-                            .await;
+                            let outcome =
+                                crate::loop_runner::run_task_loop_with_ocr_router_and_state(
+                                    exec,
+                                    planner,
+                                    &current_step,
+                                    step_cfg.clone(),
+                                    step_capture.take(),
+                                    router,
+                                    task_state.as_mut().map(|s| &mut **s),
+                                    user_event_rx.as_mut().map(|rx| &mut **rx),
+                                )
+                                .await;
                             if !outcome.completed {
                                 if let Some(q) = outcome
                                     .summary
@@ -1279,22 +1361,23 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                                         .current()
                                         .map(|c| c.bundle_id.clone())
                                         .filter(|b| !b.is_empty());
-                                    if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
-                                        println!("\n[Agent Question] {q}");
-                                        println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
+                                    if let Some(state) = task_state.as_mut() {
                                         let mut remaining: Vec<String> = steps[idx + 1..]
                                             .iter()
                                             .map(|s| s.instruction.clone())
                                             .collect();
                                         remaining.extend(inherited_remaining_goals.iter().cloned());
-                                        *PENDING_CLARIFICATION.lock().unwrap() =
-                                            Some(PendingClarification {
+                                        state.set_pending(Some(
+                                            crate::session::PendingInteraction::Clarification {
                                                 paused_step: current_step,
-                                                paused_question: q.to_string(),
+                                                question: q.to_string(),
                                                 original_goal: root_task_goal.clone(),
                                                 completed_goals: completed_step_goals.clone(),
                                                 remaining_steps: remaining,
-                                            });
+                                            },
+                                        ));
+                                        println!("\n[Agent Question] {q}");
+                                        println!("[Session] Reply to continue (or say \"cancel\" to stop).");
                                         return;
                                     } else if let Some(answer) =
                                         prompt_text_clarification(exec.bridge(), q).await
@@ -1392,13 +1475,15 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
     let mut current_ocr = prewarmed_ocr;
     loop {
         exec.interrupts().reset_all();
-        let outcome = crate::loop_runner::run_task_loop_with_ocr_and_router(
+        let outcome = crate::loop_runner::run_task_loop_with_ocr_router_and_state(
             exec,
             planner,
             &current_instruction,
             loop_cfg.clone(),
             current_ocr.take(),
             router,
+            task_state.as_mut().map(|s| &mut **s),
+            user_event_rx.as_mut().map(|rx| &mut **rx),
         )
         .await;
         if !outcome.completed {
@@ -1412,28 +1497,35 @@ async fn execute_instruction_inner<B: NativeBridge, C: LlmClient, E: Embedder>(
                     .current()
                     .map(|c| c.bundle_id.clone())
                     .filter(|b| !b.is_empty());
-                if IN_VOICE_LOOP.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(state) = task_state.as_mut() {
+                    if !state.has_pending() {
+                        state.set_pending(Some(
+                            crate::session::PendingInteraction::Clarification {
+                                paused_step: current_instruction,
+                                question: q.to_string(),
+                                original_goal: loop_cfg
+                                    .task_progress
+                                    .as_ref()
+                                    .map(|progress| progress.original_goal.clone())
+                                    .unwrap_or_else(|| instruction.to_string()),
+                                completed_goals: loop_cfg
+                                    .task_progress
+                                    .as_ref()
+                                    .map(|progress| progress.completed_goals.clone())
+                                    .unwrap_or_default(),
+                                remaining_steps: loop_cfg
+                                    .task_progress
+                                    .as_ref()
+                                    .map(|progress| progress.remaining_goals.clone())
+                                    .unwrap_or_default(),
+                            },
+                        ));
+                    }
                     println!("\n[Agent Question] {q}");
-                    println!("[Voice] Speak your answer (or say \"cancel\" to stop).");
-                    *PENDING_CLARIFICATION.lock().unwrap() = Some(PendingClarification {
-                        paused_step: current_instruction,
-                        paused_question: q.to_string(),
-                        original_goal: loop_cfg
-                            .task_progress
-                            .as_ref()
-                            .map(|progress| progress.original_goal.clone())
-                            .unwrap_or_else(|| instruction.to_string()),
-                        completed_goals: loop_cfg
-                            .task_progress
-                            .as_ref()
-                            .map(|progress| progress.completed_goals.clone())
-                            .unwrap_or_default(),
-                        remaining_steps: loop_cfg
-                            .task_progress
-                            .as_ref()
-                            .map(|progress| progress.remaining_goals.clone())
-                            .unwrap_or_default(),
-                    });
+                    println!("[Session] Reply to continue (or say \"cancel\" to stop).");
+                    if let Some(slot) = last_observation.as_deref_mut() {
+                        *slot = Some(outcome.summary.clone());
+                    }
                     return;
                 } else if let Some(answer) = prompt_text_clarification(exec.bridge(), q).await {
                     if let Some(bundle_id) = prev_bundle {
@@ -1743,7 +1835,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
     }
 
     let mut speculative = SpeculativePlanner::new();
-    let mut voice_history: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut task_state = crate::session::TaskState::new();
     let mut prev_partial_norm = String::new();
     let mut early_executed: Option<String> = None;
     let speculative_llm_enabled =
@@ -1778,7 +1870,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
 
                             NativeEvent::VoicePartial { text, duration_ms } => {
                                 println!("[Partial {}ms] {}", duration_ms, text);
-                                if PENDING_CLARIFICATION.lock().unwrap().is_some() {
+                                if task_state.has_pending() {
                                     continue;
                                 }
                                 let partial_norm = SpeculativePlanner::normalize(&text);
@@ -1836,7 +1928,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                         }
                                     }
                                 }
-                                if voice_history.is_empty() {
+                                if task_state.is_empty() {
                                     speculative
                                         .on_partial(
                                             &text,
@@ -1851,37 +1943,58 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                             NativeEvent::VoiceFinal { text, duration_ms } => {
                                 println!("[Final {}ms] {}", duration_ms, text);
                                 prev_partial_norm.clear();
-                                let pending_clarification = {
-            PENDING_CLARIFICATION.lock().unwrap().take()
-        };
-        if let Some(pending) = pending_clarification {
+                                if let Some(pending) = task_state.take_pending() {
                                     if text.trim().is_empty() {
-                                        *PENDING_CLARIFICATION.lock().unwrap() = Some(pending);
+                                        task_state.set_pending(Some(pending));
                                         continue;
                                     }
                                     early_executed = None;
                                     let _ = speculative.take_matching_or_cancel(&text).await;
-                                    if is_voice_stop_phrase(&text) {
-                                        println!("[Voice] Clarification cancelled.");
-                                        continue;
+                                    match crate::session::classify_pending_input(&text, &pending) {
+                                        crate::session::PendingInputIntent::Cancel => {
+                                            println!("[Voice] Paused task cancelled.");
+                                            continue;
+                                        }
+                                        crate::session::PendingInputIntent::SideQuery => {
+                                            println!(
+                                                "[Voice] Handling side request while keeping paused task: {}",
+                                                pending.prompt_text()
+                                            );
+                                            execute_instruction_with_state(
+                                                &text,
+                                                exec,
+                                                planner.as_ref(),
+                                                router,
+                                                loop_cfg.clone(),
+                                                None,
+                                                None,
+                                                &mut task_state,
+                                            )
+                                            .await;
+                                            if !task_state.has_pending() {
+                                                task_state.set_pending(Some(pending));
+                                                println!(
+                                                    "[Voice] Paused task is still waiting: {}",
+                                                    task_state.pending().map(|p| p.prompt_text()).unwrap_or("")
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        crate::session::PendingInputIntent::Resume => {
+                                            resume_pending_interaction(
+                                                pending,
+                                                &text,
+                                                exec,
+                                                planner.as_ref(),
+                                                router,
+                                                loop_cfg.clone(),
+                                                &mut task_state,
+                                                None,
+                                            )
+                                            .await;
+                                            continue;
+                                        }
                                     }
-                                    let clarification_history_entry = format!(
-                                        "Request: {} | Agent asked: {} | User answered: {}",
-                                        pending.paused_step, pending.paused_question, text
-                                    );
-                                    let mut clarification_cfg = loop_cfg.clone();
-                                    clarification_cfg.session_history = voice_history_prompt(&voice_history);
-                                    resume_clarified_voice_task(
-                                        pending,
-                                        &text,
-                                        exec,
-                                        planner.as_ref(),
-                                        router,
-                                        clarification_cfg,
-                                    )
-                                    .await;
-                                    push_voice_history(&mut voice_history, &clarification_history_entry);
-                                    continue;
                                 }
                                 if is_filler_utterance(&text) {
                                     println!("[Voice] Ignoring short/filler transcript: {:?}", text);
@@ -1894,7 +2007,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                     let final_norm = SpeculativePlanner::normalize(&text);
                                     if final_norm == early_norm {
                                         println!("[Voice][Early] Final transcript already executed during speech.");
-                                        push_voice_history(&mut voice_history, &text);
+                                        task_state.record_quick_turn(&text, true, "Executed early during speech.");
                                         let _ = speculative.take_matching_or_cancel(&text).await;
                                         continue;
                                     } else if let Some(rest) = final_norm.strip_prefix(&early_norm) {
@@ -1924,16 +2037,15 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                 let mut next_cmd: Option<(String, Option<PlanOutput>, Option<VisionCapture>)> = Some((text, hit, prewarmed_ocr));
                                 let interrupts = exec.interrupts().clone();
                                 while let Some((cmd, cmd_hit, cmd_ocr)) = next_cmd.take() {
-                                    let mut task_cfg = loop_cfg.clone();
-                                    task_cfg.session_history = voice_history_prompt(&voice_history);
-                                    let fut = execute_instruction(
+                                    let fut = execute_instruction_with_state(
                                         &cmd,
                                         exec,
                                         planner.as_ref(),
                                         router,
-                                        task_cfg,
+                                        loop_cfg.clone(),
                                         cmd_hit,
                                         cmd_ocr,
+                                        &mut task_state,
                                     );
                                     tokio::pin!(fut);
                                     let mut partial_stop_sent = false;
@@ -1964,7 +2076,6 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                                         } else if is_valid_barge_in_command(&barge_text, duration_ms) {
                                                             let cleaned = crate::router::normalize_asr_command(&barge_text);
                                                             println!("[Voice] Barge-in command: {cleaned:?}");
-                                                            push_voice_history(&mut voice_history, &cmd);
                                                             interrupts.trigger_cancel_think();
                                                             next_cmd = Some((cleaned, None, None));
                                                         } else {
@@ -1981,9 +2092,7 @@ pub async fn run_voice_loop<B: NativeBridge, C: LlmClient + 'static, E: Embedder
                                             }
                                         }
                                     }
-                                    if next_cmd.is_none() {
-                                        push_voice_history(&mut voice_history, &cmd);
-                                    }
+
                                 }
                             }
                             NativeEvent::EmergencyStopPressed { .. } => {

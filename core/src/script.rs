@@ -25,6 +25,10 @@ pub enum ScriptAssert {
 pub enum ScriptStmt {
     Action(Action),
     Wait(Duration),
+    WaitDiff {
+        rect: [f64; 4],
+        timeout: Duration,
+    },
     ScreenshotMark,
     Check {
         capability: CheckCapability,
@@ -32,6 +36,7 @@ pub enum ScriptStmt {
     },
     Assert(ScriptAssert),
     Remember(String),
+    Watch(String),
     Done,
 }
 
@@ -54,6 +59,9 @@ pub enum ScriptStopReason {
     CheckPoint {
         capability: CheckCapability,
         expectation: String,
+    },
+    Watch {
+        condition: String,
     },
     ActionFailed {
         error: String,
@@ -106,6 +114,9 @@ impl ScriptOutcome {
                     CheckCapability::Ax => "ax",
                 };
                 parts.push(format!("Checkpoint ({cap}): verify \"{expectation}\""));
+            }
+            ScriptStopReason::Watch { condition } => {
+                parts.push(format!("Watching for: \"{condition}\""));
             }
             ScriptStopReason::ActionFailed { error } => {
                 let line_label = self
@@ -349,6 +360,35 @@ fn parse_script_line(
         return Ok(ScriptStmt::Assert(assertion));
     }
 
+    if let Some(after) = lower.strip_prefix("wait diff ") {
+        let raw_args = line["wait diff ".len()..].trim();
+        let parts: Vec<&str> = raw_args
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if parts.len() != 4 && parts.len() != 5 {
+            return Err("wait diff expects `wait diff X1 Y1 X2 Y2 [TIMEOUT_SECONDS]`".into());
+        }
+        let coords_str = parts[..4].join(" ");
+        let rect = parse_screenshot_crop_coords(&coords_str)
+            .ok_or_else(|| "wait diff expects 4 normalized coordinates (0..1000)".to_string())?;
+        let timeout_secs = if parts.len() == 5 {
+            parts[4]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| "wait diff timeout must be a positive number of seconds".to_string())?
+                .clamp(1.0, 120.0)
+        } else {
+            30.0
+        };
+        let _ = after;
+        return Ok(ScriptStmt::WaitDiff {
+            rect,
+            timeout: Duration::from_secs_f64(timeout_secs),
+        });
+    }
+
     if let Some(_after) = lower.strip_prefix("remember ") {
         let note = line["remember ".len()..]
             .trim()
@@ -360,6 +400,19 @@ fn parse_script_line(
             return Err("remember note cannot be empty".into());
         }
         return Ok(ScriptStmt::Remember(note));
+    }
+
+    if let Some(_after) = lower.strip_prefix("watch ") {
+        let condition = line["watch ".len()..]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if condition.is_empty() {
+            return Err("watch condition cannot be empty".into());
+        }
+        return Ok(ScriptStmt::Watch(condition));
     }
 
     match parse_ui_tars_response(line, capture, targets)? {
@@ -643,6 +696,82 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                 tokio::time::sleep(*duration).await;
                 completed_steps.push(item.raw.clone());
             }
+            ScriptStmt::WaitDiff { rect, timeout } => {
+                let target_pid = exec.cache().current().map(|snap| snap.pid);
+                let baseline = exec
+                    .bridge()
+                    .capture_ocr_for_pid_with_image_timeout(true, target_pid, Duration::from_secs(2))
+                    .await
+                    .ok();
+                let Some(baseline_frame) = baseline else {
+                    println!("[WaitDiff] could not capture baseline frame; continuing");
+                    completed_steps.push(format!("{} (no baseline frame)", item.raw));
+                    continue;
+                };
+                println!(
+                    "[WaitDiff] waiting up to {:.0}s for region [{:.0},{:.0},{:.0},{:.0}] to change",
+                    timeout.as_secs_f64(),
+                    rect[0],
+                    rect[1],
+                    rect[2],
+                    rect[3]
+                );
+                let started = std::time::Instant::now();
+                let mut changed = false;
+                while started.elapsed() < *timeout {
+                    let wait_ms = timeout
+                        .saturating_sub(started.elapsed())
+                        .as_millis()
+                        .clamp(100, 2_000) as u64;
+                    tokio::select! {
+                        _ = exec.bridge().wait_for_screen_change(wait_ms) => {}
+                        reason = exec.interrupts().wait_for_think_interrupt() => {
+                            return ScriptOutcome {
+                                completed_steps,
+                                stop_reason: ScriptStopReason::Interrupted { reason: reason.to_string() },
+                                stopped_at_line: Some(item.line_number),
+                                remaining_lines: remaining(idx),
+                            };
+                        }
+                    }
+                    if let Ok(after) = exec
+                        .bridge()
+                        .capture_ocr_for_pid_with_image_timeout(true, target_pid, Duration::from_secs(2))
+                        .await
+                    {
+                        if crate::loop_runner::region_pixels_changed(&baseline_frame, &after, *rect)
+                            == Some(true)
+                        {
+                            changed = true;
+                            println!(
+                                "[WaitDiff] region [{:.0},{:.0},{:.0},{:.0}] changed after {}ms",
+                                rect[0],
+                                rect[1],
+                                rect[2],
+                                rect[3],
+                                started.elapsed().as_millis()
+                            );
+                            if let Some(slot) = marked_frame.as_mut() {
+                                **slot = Some(after);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if changed {
+                    completed_steps.push(item.raw.clone());
+                } else {
+                    println!(
+                        "[WaitDiff] timed out after {:.0}s with no change in region [{:.0},{:.0},{:.0},{:.0}]",
+                        timeout.as_secs_f64(),
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3]
+                    );
+                    completed_steps.push(format!("{} (timeout: no change)", item.raw));
+                }
+            }
             ScriptStmt::ScreenshotMark => {
                 if let Some(slot) = marked_frame.as_deref_mut() {
                     let target_pid = exec.cache().current().map(|snapshot| snapshot.pid);
@@ -682,6 +811,16 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     stop_reason: ScriptStopReason::CheckPoint {
                         capability: capability.clone(),
                         expectation: expectation.clone(),
+                    },
+                    stopped_at_line: Some(item.line_number),
+                    remaining_lines: remaining(idx + 1),
+                };
+            }
+            ScriptStmt::Watch(condition) => {
+                return ScriptOutcome {
+                    completed_steps,
+                    stop_reason: ScriptStopReason::Watch {
+                        condition: condition.clone(),
                     },
                     stopped_at_line: Some(item.line_number),
                     remaining_lines: remaining(idx + 1),

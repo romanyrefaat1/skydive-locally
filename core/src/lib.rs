@@ -11,6 +11,7 @@ pub mod risk_gate;
 pub mod router;
 pub mod schema;
 pub mod script;
+pub mod session;
 pub mod state;
 pub mod trace;
 pub mod ui_tars;

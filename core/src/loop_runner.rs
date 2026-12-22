@@ -174,6 +174,10 @@ pub struct LoopConfig {
     pub session_history: Option<String>,
     /// Original goal and milestone state for multi-step tasks, retained on replans.
     pub task_progress: Option<TaskProgress>,
+    /// Executed action history carried forward from earlier turns in the same live session.
+    pub initial_action_history: Vec<String>,
+    /// Compact session facts carried forward from earlier turns in the same live session.
+    pub initial_session_memories: Vec<String>,
 }
 
 impl Default for LoopConfig {
@@ -185,8 +189,17 @@ impl Default for LoopConfig {
             force_visual: false,
             session_history: None,
             task_progress: None,
+            initial_action_history: Vec::new(),
+            initial_session_memories: Vec::new(),
         }
     }
+}
+
+#[derive(Default)]
+struct LoopExitCapture {
+    executed_action_history: Vec<String>,
+    session_memories: Vec<String>,
+    pending_watch_condition: Option<String>,
 }
 
 /// Runs the Phase 2 Observe -> Plan -> Policy -> Execute -> Verify -> Replan loop.
@@ -225,9 +238,138 @@ pub async fn run_task_loop_with_ocr_and_router<
     exec: &mut AgentExecutor<B>,
     planner: &Planner<C>,
     instruction: &str,
+    cfg: LoopConfig,
+    prewarmed_ocr: Option<VisionCapture>,
+    router: Option<&crate::router::SemanticRouter<E>>,
+) -> TaskOutcome {
+    run_task_loop_with_ocr_router_and_state(
+        exec,
+        planner,
+        instruction,
+        cfg,
+        prewarmed_ocr,
+        router,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Runs the task loop while persisting execution memory, session facts, and any
+/// paused interaction (`Clarification` or `Watch`) into a shared `TaskState`.
+/// When `user_event_rx` is provided, active `watch` waits multiplex screen changes,
+/// incoming user messages, interrupts, and idle timeouts inside a single `tokio::select!`.
+pub async fn run_task_loop_with_ocr_router_and_state<
+    B: NativeBridge,
+    C: LlmClient,
+    E: crate::router::Embedder,
+>(
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    instruction: &str,
+    cfg: LoopConfig,
+    prewarmed_ocr: Option<VisionCapture>,
+    router: Option<&crate::router::SemanticRouter<E>>,
+    task_state: Option<&mut crate::session::TaskState>,
+    user_event_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::schema::NativeEvent>>,
+) -> TaskOutcome {
+    let mut capture = LoopExitCapture {
+        executed_action_history: cfg.initial_action_history.clone(),
+        session_memories: cfg.initial_session_memories.clone(),
+        pending_watch_condition: None,
+    };
+    let original_goal = cfg
+        .task_progress
+        .as_ref()
+        .map(|p| p.original_goal.clone())
+        .unwrap_or_else(|| instruction.to_string());
+    let completed_goals = cfg
+        .task_progress
+        .as_ref()
+        .map(|p| p.completed_goals.clone())
+        .unwrap_or_default();
+    let remaining_goals = cfg
+        .task_progress
+        .as_ref()
+        .map(|p| p.remaining_goals.clone())
+        .unwrap_or_default();
+
+    let outcome = run_task_loop_inner(
+        exec,
+        planner,
+        instruction,
+        cfg,
+        prewarmed_ocr,
+        router,
+        &mut capture,
+        user_event_rx,
+    )
+    .await;
+
+    if let Some(state) = task_state {
+        let (app_name, window_title) = exec
+            .cache()
+            .current()
+            .map(|s| (Some(s.app_name.clone()), s.window_title.clone()))
+            .unwrap_or((None, None));
+        let pending_question = if !outcome.completed {
+            outcome
+                .summary
+                .strip_prefix("Clarification needed:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let watch_condition = capture.pending_watch_condition.clone();
+
+        state.record_turn(crate::session::TurnRecord {
+            instruction: instruction.to_string(),
+            app_name,
+            window_title,
+            completed: outcome.completed,
+            summary: outcome.summary.clone(),
+            actions: capture.executed_action_history.clone(),
+            memories: capture.session_memories.clone(),
+            pending_question: pending_question.clone(),
+            watch_condition: watch_condition.clone(),
+        });
+
+        if let Some(question) = pending_question {
+            state.set_pending(Some(crate::session::PendingInteraction::Clarification {
+                paused_step: instruction.to_string(),
+                question,
+                original_goal,
+                completed_goals,
+                remaining_steps: remaining_goals,
+            }));
+        } else if let Some(condition) = watch_condition {
+            state.set_pending(Some(crate::session::PendingInteraction::Watch {
+                condition,
+                original_goal,
+                completed_goals,
+                remaining_steps: remaining_goals,
+            }));
+        }
+    }
+
+    outcome
+}
+
+async fn run_task_loop_inner<
+    B: NativeBridge,
+    C: LlmClient,
+    E: crate::router::Embedder,
+>(
+    exec: &mut AgentExecutor<B>,
+    planner: &Planner<C>,
+    instruction: &str,
     mut cfg: LoopConfig,
     mut prewarmed_ocr: Option<VisionCapture>,
     router: Option<&crate::router::SemanticRouter<E>>,
+    exit_capture: &mut LoopExitCapture,
+    mut user_event_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::schema::NativeEvent>>,
 ) -> TaskOutcome {
     let task_timing = TimingScope::new("agent_task", serde_json::json!({"source": "task_loop"}));
     let task_id = task_timing.task_id();
@@ -240,7 +382,6 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut last_no_change_sig: Option<String> = None;
     let mut recent_click_sigs: Vec<String> = Vec::new();
     let mut recent_click_label_sigs: Vec<String> = Vec::new();
-    let mut executed_action_history: Vec<String> = Vec::new();
     let mut steps_taken = 0usize;
     let mut ui_actions_taken = 0usize;
     let mut visual_checkpoints_taken = 0usize;
@@ -257,6 +398,9 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut no_progress_completion_attempts = 0usize;
     let mut replans = 0usize;
     let mut consecutive_waits = 0usize;
+    let mut consecutive_screenshot_marks = 0usize;
+    let mut consecutive_bare_checkpoints = 0usize;
+    let mut consecutive_handbacks = 0usize;
     const MAX_CONSECUTIVE_WAITS: usize = 3;
     let mut executed_actions: Vec<Action> = Vec::new();
     let mut last_browser_url: Option<String> = None;
@@ -267,9 +411,7 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut marked_frame: Option<crate::schema::VisionCapture> = None;
     let mut last_seen_capture: Option<crate::schema::VisionCapture> = None;
     let mut pending_screenshot_request: Option<String> = None;
-    let mut session_memories: Vec<String> = Vec::new();
     let mut active_crop_rect: Option<[f64; 4]> = None;
-    let mut pending_watch_condition: Option<String> = None;
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
     let mut pending_writing_ready = false;
     let initial_bundle_id = exec
@@ -287,21 +429,37 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut next_turn = 0usize;
     let mut turn_limit = cfg.max_turns;
     while next_turn < turn_limit {
-        if let Some(condition) = pending_watch_condition.take() {
+        if let Some(condition) = exit_capture.pending_watch_condition.take() {
             publish_agent_status(
                 exec.bridge(),
                 "watching",
                 &format!("Waiting for: {condition}"),
             )
             .await;
-            println!("[Watch] Waiting for a relevant screen change: {condition}");
+            println!("[Watch] Waiting for a relevant screen change or user update: {condition}");
+            let watch_max_idle_ms: u64 = std::env::var("WATCH_MAX_IDLE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(600_000);
+            let watch_deadline = if watch_max_idle_ms > 0 {
+                Some(tokio::time::Instant::now() + Duration::from_millis(watch_max_idle_ms))
+            } else {
+                None
+            };
+            let wake_reason: Option<String>;
             loop {
                 tokio::select! {
                     result = exec.bridge().wait_for_screen_change(30_000) => {
                         match result {
-                            Ok(true) => break,
+                            Ok(true) => {
+                                wake_reason = Some(format!(
+                                    "Watch condition: {condition}. The screen changed. Re-evaluate the current screen; if the condition is not true yet, output watch with the same condition again. Do not wait for a new user instruction."
+                                ));
+                                break;
+                            }
                             Ok(false) => continue,
                             Err(error) => {
+                                exit_capture.pending_watch_condition = Some(condition.clone());
                                 return TaskOutcome {
                                     completed: false,
                                     summary: format!("Could not monitor the screen for {condition}: {error}"),
@@ -311,7 +469,73 @@ pub async fn run_task_loop_with_ocr_and_router<
                             }
                         }
                     }
+                    maybe_ev = async {
+                        match user_event_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let user_text = match maybe_ev {
+                            Some(crate::schema::NativeEvent::TaskSubmitted { text })
+                            | Some(crate::schema::NativeEvent::VoiceFinal { text, .. }) => {
+                                let trimmed = text.trim().to_string();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                trimmed
+                            }
+                            Some(_) => continue,
+                            None => continue,
+                        };
+                        let pending_watch = crate::session::PendingInteraction::Watch {
+                            condition: condition.clone(),
+                            original_goal: instruction.to_string(),
+                            completed_goals: Vec::new(),
+                            remaining_steps: Vec::new(),
+                        };
+                        match crate::session::classify_pending_input(&user_text, &pending_watch) {
+                            crate::session::PendingInputIntent::Cancel => {
+                                exit_capture.pending_watch_condition = None;
+                                return TaskOutcome {
+                                    completed: false,
+                                    summary: format!("Stopped watching {condition} at user request."),
+                                    steps_taken,
+                                    replans,
+                                };
+                            }
+                            crate::session::PendingInputIntent::SideQuery => {
+                                exit_capture.pending_watch_condition = Some(condition.clone());
+                                return TaskOutcome {
+                                    completed: false,
+                                    summary: format!("Paused watch for side request: {user_text}"),
+                                    steps_taken,
+                                    replans,
+                                };
+                            }
+                            crate::session::PendingInputIntent::Resume => {
+                                wake_reason = Some(format!(
+                                    "Watch condition: {condition}. User update while watching: {user_text}. Re-evaluate the current screen and continue."
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    () = async {
+                        match watch_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        exit_capture.pending_watch_condition = Some(condition.clone());
+                        return TaskOutcome {
+                            completed: false,
+                            summary: format!("Watch timed out waiting for: {condition}. Send a message or resume when ready."),
+                            steps_taken,
+                            replans,
+                        };
+                    }
                     reason = exec.interrupts().wait_for_think_interrupt() => {
+                        exit_capture.pending_watch_condition = Some(condition.clone());
                         return TaskOutcome {
                             completed: false,
                             summary: format!("Stopped while watching {condition}: {reason}"),
@@ -322,6 +546,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                 }
             }
             if let Err(error) = exec.refresh_state(true).await {
+                exit_capture.pending_watch_condition = Some(condition.clone());
                 return TaskOutcome {
                     completed: false,
                     summary: format!("Screen changed, but re-observation failed: {error}"),
@@ -329,9 +554,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                     replans,
                 };
             }
-            last_error = Some(format!(
-                "Watch condition: {condition}. The screen changed. Re-evaluate the current screen; if the condition is not true yet, output watch with the same condition again. Do not wait for a new user instruction."
-            ));
+            last_error = wake_reason;
             turn_limit = turn_limit.saturating_add(1);
             continue;
         }
@@ -889,7 +1112,34 @@ pub async fn run_task_loop_with_ocr_and_router<
                     &visual_snapshot,
                     active_instruction,
                 );
-                let mut prompt = crate::ui_tars::build_action_prompt(active_instruction, &targets);
+                let current_url = state_snapshot.elements.iter().find_map(|e| {
+                    let lbl = e.title.as_deref().or(e.label.as_deref()).unwrap_or("");
+                    let is_addr = lbl.eq_ignore_ascii_case("smart search field")
+                        || lbl.to_lowercase().contains("address and search");
+                    if is_addr {
+                        e.value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                    } else {
+                        None
+                    }
+                });
+                let mut screen_ctx = format!(
+                    "Current screen: app={} ({})",
+                    state_snapshot.app_name, state_snapshot.bundle_id
+                );
+                if let Some(title) = state_snapshot
+                    .window_title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    screen_ctx.push_str(&format!(" win=\"{title}\""));
+                }
+                if let Some(url) = current_url {
+                    screen_ctx.push_str(&format!(" url=\"{url}\""));
+                }
+                let mut prompt = format!(
+                    "{screen_ctx}\n{}",
+                    crate::ui_tars::build_action_prompt(active_instruction, &targets)
+                );
                 let ax_controls = crate::ui_tars::format_ax_controls(&visual_snapshot);
                 if !ax_controls.is_empty() {
                     prompt = format!("{prompt}\nAXControls: {ax_controls}");
@@ -902,16 +1152,32 @@ pub async fn run_task_loop_with_ocr_and_router<
                         "{prompt}\nCropped view: full-window region [{cx1:.0},{cy1:.0},{cx2:.0},{cy2:.0}] (0..1000). Emit pointer coordinates relative to this crop (0..1000); they will be auto-mapped back to the full window."
                     );
                 }
+                if !exit_capture.executed_action_history.is_empty() {
+                    let recent_actions: Vec<&str> = exit_capture
+                        .executed_action_history
+                        .iter()
+                        .rev()
+                        .take(12)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    prompt = format!(
+                        "{prompt}\nActions already executed in this task (most recent last; do not claim these didn't happen or repeat them blindly): {}",
+                        recent_actions.join(" -> ")
+                    );
+                }
+                if !exit_capture.session_memories.is_empty() {
+                    prompt = format!(
+                        "{prompt}\nSession notes (remembered earlier in this run): {}",
+                        exit_capture.session_memories.join(" | ")
+                    );
+                }
                 if let Some(effect) = last_error
                     .as_deref()
                     .filter(|value| !value.trim().is_empty())
                 {
-                    if !session_memories.is_empty() {
-                        prompt = format!(
-                            "{prompt}\nSession notes (remembered earlier in this run): {}",
-                            session_memories.join(" | ")
-                        );
-                    }
                     prompt = format!(
                         "{prompt}\nLast action effect (do not repeat a completed click): {effect}"
                     );
@@ -1685,6 +1951,38 @@ pub async fn run_task_loop_with_ocr_and_router<
                     no_progress_completion_attempts = 0;
                     completion_validator.reset();
                 }
+                for (line, step_raw) in script.lines.iter().zip(outcome.completed_steps.iter()) {
+                    match &line.stmt {
+                        crate::script::ScriptStmt::Remember(note) => {
+                            let clean = note.trim();
+                            if !clean.is_empty()
+                                && !exit_capture
+                                    .session_memories
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case(clean))
+                            {
+                                exit_capture.session_memories.push(clean.to_string());
+                                if exit_capture.session_memories.len() > 16 {
+                                    let drain = exit_capture.session_memories.len() - 16;
+                                    exit_capture.session_memories.drain(0..drain);
+                                }
+                            }
+                        }
+                        crate::script::ScriptStmt::Action(action)
+                            if counts_as_ui_progress(action) =>
+                        {
+                            let entry = step_raw.trim();
+                            if !entry.is_empty() {
+                                exit_capture.executed_action_history.push(entry.to_string());
+                                if exit_capture.executed_action_history.len() > 24 {
+                                    let drain = exit_capture.executed_action_history.len() - 24;
+                                    exit_capture.executed_action_history.drain(0..drain);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 steps_taken += outcome.completed_steps.len();
                 let feedback = outcome.format_feedback();
                 println!(
@@ -1832,7 +2130,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 && !(completed_ui_actions == 0 && consecutive_visual_checkpoints_no_progress == 0 && visual_checkpoints_taken == 0)
                             {
                                 last_error = Some(format!(
-                                    "{feedback} | GUARD: skipped early visual checkpoint ({actions_since_visual_checkpoint}/{min_actions_before_visual_checkpoint} actions since last check). Batch more actions before verifying, or emit `done` if complete."
+                                    "{feedback} | GUARD: skipped early visual checkpoint ({actions_since_visual_checkpoint}/{min_actions_before_visual_checkpoint} actions since last check). Batch more actions before verifying."
                                 ));
                                 continue;
                             }
@@ -1848,12 +2146,76 @@ pub async fn run_task_loop_with_ocr_and_router<
                             }
                             force_visual_next_turn = true;
                         }
+                        if completed_ui_actions == 0 {
+                            consecutive_bare_checkpoints += 1;
+                            if consecutive_bare_checkpoints >= 4 {
+                                return TaskOutcome {
+                                    completed: false,
+                                    summary: "Clarification needed: model repeated screenshot/check without acting on the fresh screenshot."
+                                        .into(),
+                                    steps_taken,
+                                    replans,
+                                };
+                            }
+                            if consecutive_bare_checkpoints >= 2 {
+                                last_error = Some(format!(
+                                    "{feedback} | GUARD: repeated screenshot/check ({consecutive_bare_checkpoints}x in a row with no action between). A fresh screenshot is ALREADY attached above — do NOT emit `screenshot` or `check visual` again. Perform the next UI action now (click/drag/press/type), emit `wait SECONDS`, or emit `watch <condition>`."
+                                ));
+                                continue;
+                            }
+                        } else {
+                            consecutive_bare_checkpoints = 0;
+                        }
                         last_error = Some(format!(
-                            "{feedback} | Inspect the fresh screenshot: do NOT redraw items that are already visibly on screen and do NOT emit a bare `check visual` or `screenshot`. Start with `# plan: <what exists, what is missing, next steps>` followed by the repair actions, or `ask <short question>` if blocked. Emit `done` only when every requested change is visibly complete."
+                            "{feedback} | Inspect the fresh screenshot: do NOT emit another bare `check visual` or `screenshot`. Start with `# plan: <what exists, what is missing, next steps>` followed by the next action, `wait SECONDS`, or `watch <condition>`."
                         ));
                         continue;
                     }
+                    crate::script::ScriptStopReason::Watch { condition } => {
+                        exit_capture.pending_watch_condition = Some(condition);
+                        last_error = Some(feedback);
+                        continue;
+                    }
                     crate::script::ScriptStopReason::Completed => {
+                        let is_only_mark = outcome.completed_steps.len() == 1
+                            && outcome.completed_steps[0]
+                                .trim()
+                                .eq_ignore_ascii_case("screenshot mark");
+                        if is_only_mark {
+                            consecutive_screenshot_marks += 1;
+                            if consecutive_screenshot_marks >= 2 {
+                                force_visual_next_turn = true;
+                                last_error = Some(format!(
+                                    "{feedback} | GUARD: repeated `screenshot mark` ({consecutive_screenshot_marks}x in a row with no action between). Do NOT emit `screenshot mark` again — perform the next UI action, emit `watch <condition>`, or use `wait SECONDS`/`watch <condition>`."
+                                ));
+                            } else {
+                                last_error = Some(format!(
+                                    "{feedback} | Baseline frame saved. Do not repeat `screenshot mark` — perform your next action now."
+                                ));
+                            }
+                            continue;
+                        }
+                        consecutive_screenshot_marks = 0;
+                        consecutive_handbacks = 0;
+                        consecutive_bare_checkpoints = 0;
+                        let ends_with_wait_or_check = script
+                            .lines
+                            .iter()
+                            .zip(outcome.completed_steps.iter())
+                            .last()
+                            .is_some_and(|(line, _)| {
+                                matches!(
+                                    line.stmt,
+                                    crate::script::ScriptStmt::Wait(_)
+                                        | crate::script::ScriptStmt::WaitDiff { .. }
+                                        | crate::script::ScriptStmt::Check { .. }
+                                        | crate::script::ScriptStmt::ScreenshotMark
+                                )
+                            });
+                        if ends_with_wait_or_check {
+                            last_error = Some(feedback);
+                            continue;
+                        }
                         if actions_since_visual_checkpoint >= max_actions_without_visual_checkpoint {
                             visual_checkpoints_taken += 1;
                             actions_since_visual_checkpoint = 0;
@@ -1861,10 +2223,18 @@ pub async fn run_task_loop_with_ocr_and_router<
                             last_error = Some(format!(
                                 "{feedback} | CHECKPOINT REQUIRED: {max_actions_without_visual_checkpoint}+ actions ran without visual verification. Inspect the fresh screenshot before continuing; do not redraw items already visible."
                             ));
-                        } else {
-                            last_error = Some(feedback);
+                            continue;
                         }
-                        continue;
+                        return TaskOutcome {
+                            completed: true,
+                            summary: format!(
+                                "Completed {} step(s): {}",
+                                outcome.completed_steps.len(),
+                                feedback
+                            ),
+                            steps_taken,
+                            replans,
+                        };
                     }
                 }
             }
@@ -1888,23 +2258,37 @@ pub async fn run_task_loop_with_ocr_and_router<
                 continue;
             }
             Ok(PlannedTurn::Watch(condition)) => {
-                pending_watch_condition = Some(condition);
+                exit_capture.pending_watch_condition = Some(condition);
                 continue;
             }
             Ok(PlannedTurn::HandBack(reason, supplied_visual_checkpoint)) => {
+                consecutive_handbacks += 1;
                 if supplied_visual_checkpoint {
                     visual_checkpoints_taken += 1;
                     actions_since_visual_checkpoint = 0;
-                    consecutive_visual_checkpoints_no_progress = 0;
                 }
                 completion_validator.reset();
                 cfg.force_visual = false;
                 if single_loop_mode {
-                    println!("[SingleLoop] Switching to lazy AX-only turn: {reason}");
+                    if supplied_visual_checkpoint && consecutive_handbacks >= 4 {
+                        return TaskOutcome {
+                            completed: false,
+                            summary: "Clarification needed: I can see the current screen, but I hesitated to take an action. What exact first action should I perform?".into(),
+                            steps_taken,
+                            replans,
+                        };
+                    }
+                    println!("[SingleLoop] Skipping redundant check ({consecutive_handbacks}x): {reason}");
                     force_tier1_next_turn = false;
                     last_error = Some(if supplied_visual_checkpoint {
-                        "Effect: switched to lazy AX-only turn. A fresh visual checkpoint was already captured and supplied to the visual planner. Compare the current AX/DOM evidence with the requested outcome; do not request the same screenshot/check again. If AX/DOM cannot verify a material visual detail, hand back to vision with that exact unresolved detail."
-                            .into()
+                        if consecutive_handbacks >= 2 {
+                            format!(
+                                "GUARD: you already have the fresh screenshot attached above and requested `check visual` {consecutive_handbacks}x in a row with NO action. Do NOT emit `check visual` or `screenshot` again. Act directly on the image now (click/drag/press/type), emit `watch <condition>` if waiting for an external event, or use `wait SECONDS`/`watch <condition>`."
+                            )
+                        } else {
+                            "A fresh screenshot is already attached above. Do NOT emit `check visual` or `screenshot` again — inspect the image and perform the next UI action now (click/drag/press/type), emit `watch <condition>`, or use `wait SECONDS`/`watch <condition>`."
+                                .into()
+                        }
                     } else if reason.is_empty() {
                         "Effect: switched to lazy AX-only turn (no screenshot attached). Use AX/DOM evidence; request visual observation only for a specific unresolved visual fact."
                             .into()
@@ -3082,10 +3466,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                     _ => format!("{:?}", action.action),
                 };
                 let executed_action_type = action.action;
-                executed_action_history.push(hist_entry);
+                exit_capture.executed_action_history.push(hist_entry);
                 executed_actions.push(action);
                 let action_type_for_nav_check = executed_action_type;
-                let recent_hist: Vec<String> = executed_action_history
+                let recent_hist: Vec<String> = exit_capture.executed_action_history
                     .iter()
                     .rev()
                     .take(5)
@@ -3122,7 +3506,7 @@ pub async fn run_task_loop_with_ocr_and_router<
         }
 
         if !batch_failed && !plan_out.plan.done {
-            pending_watch_condition = plan_out.plan.watch_condition.clone();
+            exit_capture.pending_watch_condition = plan_out.plan.watch_condition.clone();
         }
 
         if batch_failed && replans > cfg.max_replans {
@@ -4397,10 +4781,6 @@ mod tests {
                 bounds: Some(Rect { x: 200.0, y: 300.0, width: 100.0, height: 50.0 }),
                 enabled: true,
                 focused: false,
-                selected: None,
-                checked: None,
-                expanded: None,
-                pressed: None,
                 actions: vec!["AXPress".into()],
                 parent_context: Some("toolbar".into()),
             }],
