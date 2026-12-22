@@ -529,6 +529,7 @@ pub async fn run_script<B: NativeBridge>(
 struct AxElementState {
     name: String,
     role: String,
+    parent_context: String,
     focused: bool,
     value: String,
     enabled: bool,
@@ -570,6 +571,7 @@ fn snapshot_ax_state(snapshot: Option<&UiSnapshot>) -> HashMap<String, AxElement
                 Some((el.id.clone(), AxElementState {
                     name,
                     role: el.role.clone(),
+                    parent_context: el.parent_context.as_deref().unwrap_or("").to_ascii_lowercase(),
                     focused: el.focused,
                     value,
                     enabled: el.enabled,
@@ -646,62 +648,47 @@ fn summarize_stable_ax_state_change(
     before: &HashMap<String, AxElementState>,
     after: &HashMap<String, AxElementState>,
 ) -> Option<String> {
+    // Checkbox/radio/focus transitions are frequently the intended result of an action
+    // (selecting a tool, focusing an editor, opening a tab). They do not automatically
+    // invalidate the remaining script. New or removed menus/dialogs/sheets/popovers do,
+    // because they materially change what the next action can safely target.
     let mut changes = Vec::new();
 
-    // Match by AX ID first, then by a unique (role, name) pair. Canvas apps and
-    // Electron/web toolbars can rebuild controls with fresh IDs between observations;
-    // membership churn alone must not interrupt a batch, but a real checked/focus/
-    // expanded-state transition should still be detected after an ID rebuild.
-    for (id, current) in after {
-        let previous = before.get(id).or_else(|| {
-            let mut matches = before
-                .values()
-                .filter(|candidate| candidate.role == current.role && candidate.name == current.name);
-            let candidate = matches.next()?;
-            if matches.next().is_none() {
-                Some(candidate)
-            } else {
-                None
-            }
-        });
-        let Some(previous) = previous else {
+    for current in after.values() {
+        if !is_interaction_surface_role(&current.role) {
             continue;
-        };
-
-        if current.role != previous.role || current.name != previous.name {
+        }
+        let existed = before.values().any(|previous| {
+            previous.role == current.role
+                && previous.name == current.name
+                && previous.parent_context == current.parent_context
+        });
+        if !existed {
             changes.push(format!(
-                "control {id} changed identity ({} -> {})",
-                previous.name, current.name
+                "interaction surface appeared: \"{}\" ({})",
+                current.name, current.role
             ));
         }
-        if current.focused != previous.focused {
-            changes.push(if current.focused {
-                format!("focus -> \"{}\"", current.name)
-            } else {
-                format!("focus left \"{}\"", previous.name)
-            });
+        if changes.len() >= 5 {
+            break;
         }
-        if current.enabled != previous.enabled {
+    }
+
+    for previous in before.values() {
+        if !is_interaction_surface_role(&previous.role) {
+            continue;
+        }
+        let remains = after.values().any(|current| {
+            current.role == previous.role
+                && current.name == previous.name
+                && current.parent_context == previous.parent_context
+        });
+        if !remains {
             changes.push(format!(
-                "\"{}\" {}",
-                current.name,
-                if current.enabled { "enabled" } else { "disabled" }
+                "interaction surface disappeared: \"{}\" ({})",
+                previous.name, previous.role
             ));
         }
-        if current.value != previous.value && !is_text_entry_role(&current.role) {
-            changes.push(format!("\"{}\" value changed", current.name));
-        }
-        for (field, old, new) in [
-            ("selected", previous.selected, current.selected),
-            ("checked", previous.checked, current.checked),
-            ("expanded", previous.expanded, current.expanded),
-            ("pressed", previous.pressed, current.pressed),
-        ] {
-            if old != new && (old.is_some() || new.is_some()) {
-                changes.push(format!("\"{}\" {field}={new:?}", current.name));
-            }
-        }
-
         if changes.len() >= 5 {
             break;
         }
@@ -1079,7 +1066,8 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                             reason: reason.to_string(),
                         },
                         stopped_at_line: Some(item.line_number),
-                        remaining_lines: remaining(idx),
+                        // The action was dispatched before the interrupt was observed.
+                        remaining_lines: remaining(idx + 1),
                     };
                 }
                 let after_snapshot = exec.cache().current().cloned();
@@ -1102,7 +1090,9 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                             completed_steps,
                             stop_reason: ScriptStopReason::ActionIndeterminate { error },
                             stopped_at_line: Some(item.line_number),
-                            remaining_lines: remaining(idx),
+                            // The native event may already have been dispatched. Reconcile it
+                            // before retrying; never return it as an automatic continuation.
+                            remaining_lines: remaining(idx + 1),
                         };
                     }
                     VerificationOutcome::Verified => {
@@ -1120,7 +1110,7 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                                     completed_steps,
                                     stop_reason: ScriptStopReason::StateChanged { summary },
                                     stopped_at_line: Some(item.line_number),
-                                    remaining_lines: remaining(idx),
+                                    remaining_lines: remaining(idx + 1),
                                 };
                             }
                         }
@@ -1188,24 +1178,50 @@ mod tests {
     }
 
     #[test]
-    fn interaction_state_change_detects_selection_without_app_specific_rules() {
+    fn ordinary_tool_selection_does_not_interrupt_a_script_batch() {
         let before = state_snapshot(Some(false), None);
         let after = state_snapshot(Some(true), None);
-        let delta = summarize_interaction_state_change(Some(&before), Some(&after))
-            .expect("selection change should invalidate later assumptions");
-        assert!(delta.contains("selected=Some(true)"));
+        assert_eq!(
+            summarize_interaction_state_change(Some(&before), Some(&after)),
+            None,
+            "selecting a tool is an expected state transition, not a reason to replan"
+        );
     }
 
     #[test]
-    fn semantic_control_state_change_survives_ax_id_rebuild() {
+    fn tool_selection_remains_ignorable_when_ax_ids_are_rebuilt() {
         let before = state_snapshot(Some(false), None);
         let mut after = before.clone();
         after.elements[0].id = "rebuilt_toolbar_control".into();
         after.elements[0].selected = Some(true);
+        assert_eq!(summarize_interaction_state_change(Some(&before), Some(&after)), None);
+    }
 
+    #[test]
+    fn opening_a_dialog_still_invalidates_the_remaining_batch() {
+        let before = state_snapshot(None, None);
+        let mut after = before.clone();
+        after.elements.push(UiElement {
+            id: "dialog".into(),
+            role: "AXDialog".into(),
+            subrole: None,
+            title: Some("Confirm".into()),
+            label: None,
+            value: None,
+            identifier: None,
+            bounds: None,
+            enabled: true,
+            focused: false,
+            actions: vec![],
+            parent_context: Some("window".into()),
+            selected: None,
+            checked: None,
+            expanded: None,
+            pressed: None,
+        });
         let delta = summarize_interaction_state_change(Some(&before), Some(&after))
-            .expect("a real state change should be detected even when AX IDs are rebuilt");
-        assert!(delta.contains("selected=Some(true)"));
+            .expect("a newly opened dialog changes the interaction surface");
+        assert!(delta.contains("interaction surface appeared"));
     }
 
     #[test]
