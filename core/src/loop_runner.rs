@@ -266,6 +266,10 @@ pub async fn run_task_loop_with_ocr_and_router<
     let mut completion_validator = CompletionValidator::default();
     let mut force_tier1_next_turn = false;
     let mut force_visual_next_turn = false;
+    // True for exactly the next observation after a verified accessibility-element press.
+    // It lets Tier 1 inspect an empty post-click tree without mistaking the removed target
+    // for a missing initial observation. Indeterminate actions do not set this flag.
+    let mut after_verified_ax_press = false;
     let mut marked_frame: Option<crate::schema::VisionCapture> = None;
     let mut last_seen_capture: Option<crate::schema::VisionCapture> = None;
     let mut pending_screenshot_request: Option<String> = None;
@@ -378,6 +382,9 @@ pub async fn run_task_loop_with_ocr_and_router<
             };
         }
         let ax_observation_ms = obs_start.elapsed().as_millis() as u64;
+        // Consume this state once, after refreshing the UI, so it cannot mask later
+        // missing-target observations or survive an additional planner turn.
+        let reobserving_after_verified_ax_press = std::mem::take(&mut after_verified_ax_press);
 
         let mut ocr_capture = {
             if turn == 0 {
@@ -476,7 +483,14 @@ pub async fn run_task_loop_with_ocr_and_router<
         let target_needs_visual = exec
             .cache()
             .current()
-            .map(|snap| needs_visual_vlm(active_instruction, snap, ocr_capture.as_ref()))
+            .map(|snap| {
+                needs_visual_vlm(
+                    active_instruction,
+                    snap,
+                    ocr_capture.as_ref(),
+                    reobserving_after_verified_ax_press,
+                )
+            })
             .unwrap_or(false);
         let request_visual_this_turn = force_visual_next_turn;
         force_visual_next_turn = false;
@@ -564,6 +578,7 @@ pub async fn run_task_loop_with_ocr_and_router<
 
         if instruction_requests_ui_action(active_instruction)
             && !has_grounding_observation(exec.cache().current(), ocr_capture.as_ref())
+            && !reobserving_after_verified_ax_press
             && !(steps_taken == 0 && instruction_has_navigation_step(active_instruction))
         {
             return TaskOutcome {
@@ -1219,6 +1234,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let mut stream_failed: Option<String> = None;
                 for (act, res) in early_results {
                     steps_taken += 1;
+                    after_verified_ax_press = res.success
+                        && res.verified
+                        && matches!(act.action, ActionType::PressElement)
+                        && matches!(act.target, ActionTarget::ElementId { .. });
                     if res.success && res.verified && counts_as_ui_progress(&act) {
                         ui_actions_taken += 1;
                         visual_checkpoints_taken = 0;
@@ -2522,6 +2541,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                 );
                 exec.execute(action.clone()).await
             };
+            after_verified_ax_press = res.success
+                && res.verified
+                && matches!(action.action, ActionType::PressElement)
+                && matches!(action.target, ActionTarget::ElementId { .. });
             if res.success && res.verified && counts_as_ui_progress(&action) {
                 ui_actions_taken += 1;
                 visual_checkpoints_taken = 0;
