@@ -1236,8 +1236,8 @@ pub async fn run_task_loop_with_ocr_and_router<
                     steps_taken += 1;
                     after_verified_ax_press = res.success
                         && res.verified
-                        && matches!(act.action, ActionType::PressElement)
-                        && matches!(act.target, ActionTarget::ElementId { .. });
+                        && matches!(&act.action, ActionType::PressElement)
+                        && matches!(&act.target, ActionTarget::ElementId { .. });
                     if res.success && res.verified && counts_as_ui_progress(&act) {
                         ui_actions_taken += 1;
                         visual_checkpoints_taken = 0;
@@ -2543,8 +2543,8 @@ pub async fn run_task_loop_with_ocr_and_router<
             };
             after_verified_ax_press = res.success
                 && res.verified
-                && matches!(action.action, ActionType::PressElement)
-                && matches!(action.target, ActionTarget::ElementId { .. });
+                && matches!(&action.action, ActionType::PressElement)
+                && matches!(&action.target, ActionTarget::ElementId { .. });
             if res.success && res.verified && counts_as_ui_progress(&action) {
                 ui_actions_taken += 1;
                 visual_checkpoints_taken = 0;
