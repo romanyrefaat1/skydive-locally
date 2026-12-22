@@ -3999,10 +3999,79 @@ fn crop_jpeg_base64_normalized(
 mod tests {
     use super::{
         capture_result_phase, has_grounding_observation, instruction_has_navigation_step,
-        instruction_requests_ui_action, should_capture_visually,
+        instruction_requests_ui_action, resolve_screenshot_capture_request,
+        should_capture_visually,
     };
     use crate::bridge::BridgeError;
-    use crate::schema::{UiSnapshot, VisionCapture};
+    use crate::schema::{Rect, UiElement, UiSnapshot, VisionCapture};
+
+    #[test]
+    fn screenshot_scope_parser_selects_display_or_focused_app() {
+        let (mode, crop, _) =
+            resolve_screenshot_capture_request(Some("__capture_mode__:full_screen"), None);
+        assert_eq!(mode, "full_screen");
+        assert_eq!(crop, None);
+
+        let (mode, crop, _) =
+            resolve_screenshot_capture_request(Some("__capture_mode__:focused_app"), None);
+        assert_eq!(mode, "focused_app");
+        assert_eq!(crop, None);
+    }
+
+    #[test]
+    fn screenshot_coordinate_request_uses_native_crop_bounds() {
+        let (mode, crop, note) = resolve_screenshot_capture_request(
+            Some("__capture_crop__:180.0,280.0,420.0,520.0:padding=20.0"),
+            None,
+        );
+        assert_eq!(mode, "focused_app");
+        assert_eq!(crop, Some([180.0, 280.0, 420.0, 520.0]));
+        assert!(note.unwrap().contains("already cropped"));
+    }
+
+    #[test]
+    fn screenshot_dom_item_crop_uses_window_relative_bounds_and_padding() {
+        let snapshot = UiSnapshot {
+            timestamp_ms: 1,
+            app_name: "Test".into(),
+            bundle_id: "com.example.test".into(),
+            pid: 1,
+            window_title: Some("Window".into()),
+            window_bounds: Some(Rect { x: 100.0, y: 200.0, width: 500.0, height: 400.0 }),
+            elements: vec![UiElement {
+                id: "ax_target".into(),
+                role: "AXButton".into(),
+                subrole: None,
+                title: Some("Target".into()),
+                label: None,
+                value: None,
+                identifier: None,
+                bounds: Some(Rect { x: 200.0, y: 300.0, width: 100.0, height: 50.0 }),
+                enabled: true,
+                focused: false,
+                selected: None,
+                checked: None,
+                expanded: None,
+                pressed: None,
+                actions: vec!["AXPress".into()],
+                parent_context: Some("toolbar".into()),
+            }],
+            from_notification: false,
+            visible_windows: vec![],
+            page_ready_state: None,
+        };
+        let (mode, crop, note) = resolve_screenshot_capture_request(
+            Some("__capture_dom__:ax_target:padding=32"),
+            Some(&snapshot),
+        );
+        assert_eq!(mode, "focused_app");
+        let rect = crop.unwrap();
+        assert!((rect[0] - 168.0).abs() < 0.01);
+        assert!((rect[1] - 218.0).abs() < 0.01);
+        assert!((rect[2] - 432.0).abs() < 0.01);
+        assert!((rect[3] - 407.0).abs() < 0.01);
+        assert!(note.unwrap().contains("ax_target"));
+    }
 
     #[test]
     fn identifies_explicit_ui_action_requests() {
