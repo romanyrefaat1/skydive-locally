@@ -1522,8 +1522,9 @@ pub async fn run_task_loop_with_ocr_and_router<
                         continue;
                     }
                     crate::script::ScriptStopReason::StateChanged { .. } => {
-                        // A changed focus/selection/expanded state can invalidate later steps in a batch.
-                        // Replan from the already-refreshed snapshot rather than executing stale assumptions.
+                        // A newly opened/closed interaction surface or app/window switch can invalidate
+                        // later targets. Routine tool-selection, focus, and checked-state transitions no
+                        // longer interrupt a script batch. Replan from the refreshed observation.
                         if instruction_requires_visible_change(active_instruction) {
                             force_visual_next_turn = true;
                             pending_screenshot_request = Some("__diff__".to_string());
