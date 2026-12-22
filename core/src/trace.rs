@@ -10,10 +10,28 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 static NEXT_TIMING_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
 static TIMING_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static RUN_ID: OnceLock<String> = OnceLock::new();
+
+fn timing_run_id() -> &'static str {
+    RUN_ID
+        .get_or_init(|| {
+            let elapsed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            format!(
+                "run-{}-{}-{}",
+                elapsed.as_secs(),
+                elapsed.subsec_nanos(),
+                std::process::id()
+            )
+        })
+        .as_str()
+}
 
 #[derive(Debug, Serialize)]
 struct TimingRecord<'a> {
     timestamp_unix_ms: u128,
+    run_id: &'a str,
     span_id: &'a str,
     task_id: Option<&'a str>,
     operation: &'a str,
@@ -75,6 +93,7 @@ impl TimingSpan {
         let timestamp_unix_ms = unix_time_ms();
         let record = TimingRecord {
             timestamp_unix_ms,
+            run_id: timing_run_id(),
             span_id: &self.span_id,
             task_id: self.task_id.as_deref(),
             operation: &self.operation,
