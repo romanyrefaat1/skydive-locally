@@ -2092,6 +2092,16 @@ pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&Visio
         "bottom-right",
         "at the top",
         "at the bottom",
+        // A generic mention of a browser tab is not inherently visual: the tab
+        // may be represented directly in the accessibility tree. Require an
+        // explicitly spatial/tab-strip target to force screenshot grounding.
+        "tab bar",
+        "tab strip",
+        "tab row",
+        "second tab",
+        "third tab",
+        "last tab",
+        "pinned tab",
         "icon",
         "logo",
         "avatar",
@@ -2264,6 +2274,50 @@ mod tree_search_directive_tests {
             .expect("search-only plan should parse");
         assert_eq!(plan.searches[0].top_k, 20);
         assert_eq!(plan.searches[0].query.chars().count(), 240);
+    }
+
+    #[test]
+    fn browser_tab_navigation_can_use_an_observed_accessibility_control() {
+        let snapshot = UiSnapshot {
+            timestamp_ms: 1,
+            app_name: "Example Browser".into(),
+            bundle_id: "com.example.Browser".into(),
+            pid: 42,
+            window_title: Some("Example".into()),
+            window_bounds: None,
+            elements: vec![UiElement {
+                id: "continue_button".into(),
+                role: "AXButton".into(),
+                subrole: None,
+                title: Some("Continue".into()),
+                label: Some("Continue".into()),
+                value: None,
+                identifier: None,
+                bounds: None,
+                enabled: true,
+                focused: false,
+                actions: vec!["AXPress".into()],
+                selected: None,
+                checked: None,
+                expanded: None,
+                pressed: None,
+                parent_context: None,
+            }],
+            from_notification: false,
+            visible_windows: vec![],
+            page_ready_state: None,
+        };
+
+        assert!(!needs_visual_vlm(
+            "Open a new browser tab and click Continue",
+            &snapshot,
+            None
+        ));
+        assert!(needs_visual_vlm(
+            "Click the second tab in the tab bar",
+            &snapshot,
+            None
+        ));
     }
 
     #[test]
