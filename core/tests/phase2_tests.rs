@@ -448,7 +448,10 @@ async fn task_loop_navigates_then_reobserves_before_interacting() {
         &mut exec,
         &planner,
         "Open a new browser tab and click Continue",
-        LoopConfig::default(),
+        LoopConfig {
+            enable_visual_model: false,
+            ..LoopConfig::default()
+        },
     )
     .await;
 
