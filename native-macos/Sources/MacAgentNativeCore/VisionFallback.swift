@@ -57,16 +57,16 @@ public final class VisionFallback {
         }
         let frontmostApp = NSWorkspace.shared.frontmostApplication
 
-        // Prefer the PID associated with the AX snapshot, but that snapshot can become
-        // stale between planning and screenshot capture. If it has no on-screen window,
-        // fall back to the actual frontmost application instead of failing on a stale PID.
+        // The agent observes the frontmost app. Prefer the live frontmost process because
+        // the PID cached in an AX snapshot can become stale between observation and capture.
+        // Retain the snapshot PID as a fallback when the frontmost app exposes no window.
         var candidateApps: [NSRunningApplication] = []
-        if let requestedApp {
-            candidateApps.append(requestedApp)
-        }
-        if let frontmostApp,
-           !candidateApps.contains(where: { $0.processIdentifier == frontmostApp.processIdentifier }) {
+        if let frontmostApp {
             candidateApps.append(frontmostApp)
+        }
+        if let requestedApp,
+           !candidateApps.contains(where: { $0.processIdentifier == requestedApp.processIdentifier }) {
+            candidateApps.append(requestedApp)
         }
         guard !candidateApps.isEmpty else {
             throw NSError(
@@ -132,7 +132,7 @@ public final class VisionFallback {
                     stageTiming.finish(
                         phase: "error",
                         details: enumerationDetails.merging(
-                            ["error": "No visible window for requested or frontmost app"]
+                            ["error": "No visible window for frontmost or snapshot app"]
                         ) { _, new in new }
                     )
                 }
