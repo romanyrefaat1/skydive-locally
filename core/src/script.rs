@@ -281,9 +281,9 @@ fn parse_script_line(
             format!("__crop_target__:{raw_arg}")
         } else {
             // Backwards compatibility: older prompts used a free-form reason such as
-            // "screenshot verify dialog opened". Keep the reason as the visual-check
-            // expectation and let the capture resolver use focused_app by default.
-            raw_arg.to_string()
+            // "screenshot verify dialog opened". Keep the reason explicit internally
+            // so it remains a requested checkpoint without changing its public syntax.
+            format!("__capture_reason__:{raw_arg}")
         };
         return Ok(ScriptStmt::Check {
             capability: CheckCapability::Visual,
@@ -1127,7 +1127,7 @@ done
             ScriptStmt::Check {
                 capability: CheckCapability::Visual,
                 ref expectation,
-            } if expectation == "verify dialog opened"
+            } if expectation == "__capture_reason__:verify dialog opened"
         ));
 
         let bare = parse_script("screenshot", &capture(), &[]).unwrap();
