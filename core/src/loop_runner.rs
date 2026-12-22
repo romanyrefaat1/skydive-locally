@@ -68,6 +68,7 @@ enum CompletionDecision {
 #[derive(Debug, Clone)]
 struct CompletionProposal {
     goal: String,
+    tier: CompletionTier,
     observation_turn: usize,
     ui_actions_taken: usize,
     visual_checkpoints_taken: usize,
@@ -85,7 +86,7 @@ impl CompletionValidator {
     fn validate(
         &mut self,
         goal: &str,
-        _tier: CompletionTier,
+        tier: CompletionTier,
         observation_turn: usize,
         observation_available: bool,
         ui_actions_taken: usize,
@@ -106,14 +107,10 @@ impl CompletionValidator {
             self.pending = None;
             return CompletionDecision::MissingProgress;
         }
-        if visual_checkpoints_taken >= 1 && ui_actions_taken >= 1 {
-            self.pending = None;
-            return CompletionDecision::Verified;
-        }
-
         match self.pending.take() {
             Some(previous)
                 if previous.goal == goal
+                    && previous.tier == tier
                     && previous.ui_actions_taken == ui_actions_taken
                     && previous.visual_checkpoints_taken == visual_checkpoints_taken
                     && observation_turn > previous.observation_turn =>
@@ -122,6 +119,7 @@ impl CompletionValidator {
             }
             Some(previous)
                 if previous.goal == goal
+                    && previous.tier == tier
                     && previous.ui_actions_taken == ui_actions_taken
                     && previous.visual_checkpoints_taken == visual_checkpoints_taken =>
             {
@@ -131,6 +129,7 @@ impl CompletionValidator {
             _ => {
                 self.pending = Some(CompletionProposal {
                     goal: goal.to_string(),
+                    tier,
                     observation_turn,
                     ui_actions_taken,
                     visual_checkpoints_taken,
@@ -4223,6 +4222,50 @@ mod completion_validator_tests {
                 true
             ),
             CompletionDecision::NeedsConfirmation
+        );
+    }
+
+    #[test]
+    fn completion_proposal_must_be_confirmed_by_the_same_observation_tier() {
+        let mut validator = CompletionValidator::default();
+        assert_eq!(
+            validator.validate(
+                "open and inspect a document",
+                CompletionTier::Visual,
+                1,
+                true,
+                0,
+                0,
+                false,
+                false
+            ),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate(
+                "open and inspect a document",
+                CompletionTier::Text,
+                2,
+                true,
+                0,
+                0,
+                false,
+                false
+            ),
+            CompletionDecision::NeedsConfirmation
+        );
+        assert_eq!(
+            validator.validate(
+                "open and inspect a document",
+                CompletionTier::Text,
+                3,
+                true,
+                0,
+                0,
+                false,
+                false
+            ),
+            CompletionDecision::Verified
         );
     }
 
