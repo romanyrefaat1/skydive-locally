@@ -1491,7 +1491,7 @@ fn mark_consequential_action(
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" ");
-                if contains_consequential_term(&label) {
+                if crate::policy::contains_consequential_control_term(&label) {
                     reason = Some(format!(
                         "UI-TARS is targeting consequential control `{label}`"
                     ));
@@ -1502,7 +1502,7 @@ fn mark_consequential_action(
         if reason.is_none() {
             for element in &capture.ocr_elements {
                 if point_near_rect(x, y, element.x, element.y, element.width, element.height)
-                    && contains_consequential_term(&element.text)
+                    && crate::policy::contains_consequential_control_term(&element.text)
                 {
                     reason = Some(format!(
                         "UI-TARS is targeting consequential control `{}`",
@@ -1530,7 +1530,7 @@ fn mark_consequential_action(
             .and_then(|value| value.as_str())
             .map(|text| text.split('+').any(|key| key == "enter" || key == "return"))
             .unwrap_or(false)
-        && (contains_consequential_term(instruction)
+        && (crate::policy::contains_consequential_control_term(instruction)
             || snapshot.elements.iter().any(|element| {
                 element.focused
                     && [
@@ -1589,19 +1589,6 @@ fn point_near_rect(x: f64, y: f64, rect_x: f64, rect_y: f64, width: f64, height:
         && x <= rect_x + width + margin
         && y >= rect_y - margin
         && y <= rect_y + height + margin
-}
-
-fn contains_consequential_term(label: &str) -> bool {
-    let words: Vec<_> = label
-        .split(|ch: char| !ch.is_alphanumeric())
-        .map(str::to_lowercase)
-        .collect();
-    [
-        "send", "publish", "post", "submit", "delete", "remove", "trash", "buy", "purchase", "pay",
-        "transfer", "confirm",
-    ]
-    .iter()
-    .any(|term| words.iter().any(|word| word == term))
 }
 
 fn uuid_fragment() -> String {
