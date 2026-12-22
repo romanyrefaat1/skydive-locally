@@ -1,0 +1,40 @@
+
+diff --git a/core/src/ui_tars.rs b/core/src/ui_tars.rs
+--- a/core/src/ui_tars.rs
++++ b/core/src/ui_tars.rs
+@@ -180,9 +180,19 @@ pub fn build_system_prompt(use_tools: bool) -> String {
+         format!("{SYSTEM_PROMPT_PREFIX}\n\n{HOSTED_SYSTEM_PROMPT}")
+     } else {
+         let script_reference = script_command_reference();
++        let local_prompt = LOCAL_SYSTEM_PROMPT
++            .replace(
++                "There is NO `done` command.",
++                "`done` is a supported terminal script statement, not a UI action command.",
++            )
++            .replace(
++                "Always use `verify` whenever",
++                "Use `check visual` (or `check ax` when accessibility state is the relevant evidence) whenever",
++            );
+         format!(
+             "{SYSTEM_PROMPT_PREFIX}\n\n{}",
+-            LOCAL_SYSTEM_PROMPT.replace("{SCRIPT_COMMANDS}", &script_reference)
++            local_prompt.replace("{SCRIPT_COMMANDS}", &script_reference)
+         )
+     }
+ }
+@@ -1877,10 +1887,15 @@ mod tests {
+     fn generated_prompt_uses_the_script_command_catalogue_without_exposing_a_step_limit() {
+         let prompt = super::build_system_prompt(false);
++        assert!(prompt.contains("`done` is a supported terminal script statement"));
++        assert!(!prompt.contains("There is NO `done` command."));
++        assert!(prompt.contains("Use `check visual`"));
++        assert!(!prompt.contains("Always use `verify` whenever"));
+         assert!(prompt.contains("type PLACE TEXT"));
+         assert!(prompt.contains("open_folder <folder>"));
+         assert!(prompt.contains("Script statements: press AX_ID"));
+         assert!(prompt.contains(r#"check visual "EXPECTATION""#));
+         assert!(prompt.contains("done"));
+         assert!(!prompt.contains("24 lines"));
+         assert!(!prompt.contains("10,000"));
+         assert!(!prompt.contains("10000"));
+     }
