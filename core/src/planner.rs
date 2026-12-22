@@ -2026,7 +2026,12 @@ pub fn is_non_apple_native_app(bundle_id: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with("com.apple.")
 }
 
-pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&VisionCapture>) -> bool {
+pub fn needs_visual_vlm(
+    instruction: &str,
+    snap: &UiSnapshot,
+    ocr: Option<&VisionCapture>,
+    after_verified_ax_press: bool,
+) -> bool {
     let lower = instruction.to_lowercase();
     let has_target_action = lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
         matches!(
@@ -2131,10 +2136,23 @@ pub fn needs_visual_vlm(instruction: &str, snap: &UiSnapshot, ocr: Option<&Visio
         || lower.contains("look for");
     let can_try_tree_search = wants_tree_search && !snap.elements.is_empty();
 
-    // 2. Opaque canvas / game / icon-only / weak-AX Electron or web screen
+    // A successful AX press is verified against a fresh post-action snapshot. If that
+    // transition leaves no actionable controls, give Tier 1 one turn to inspect the new
+    // state rather than treating the now-absent clicked target as an observation failure.
+    // Explicit spatial/icon cues above still require visual grounding, and indeterminate
+    // actions never set this flag.
     let ocr_text_count = ocr
         .map(|c| c.ocr_elements.iter().filter(|e| e.text != "[box]").count())
         .unwrap_or(0);
+    if after_verified_ax_press
+        && !has_actionable_ax_elements(snap)
+        && ocr_text_count < 5
+        && !can_try_tree_search
+    {
+        return false;
+    }
+
+    // 2. Opaque canvas / game / icon-only / weak-AX Electron or web screen
     if !has_actionable_ax_elements(snap) && ocr_text_count < 5 && !can_try_tree_search {
         return true;
     }
@@ -2311,12 +2329,54 @@ mod tree_search_directive_tests {
         assert!(!needs_visual_vlm(
             "Open a new browser tab and click Continue",
             &snapshot,
-            None
+            None,
+            false
         ));
         assert!(needs_visual_vlm(
             "Click the second tab in the tab bar",
             &snapshot,
             None
+        ));
+    }
+
+    #[test]
+    fn verified_ax_press_allows_one_empty_tree_reobservation_but_unverified_press_does_not() {
+        let snapshot = UiSnapshot {
+            timestamp_ms: 2,
+            app_name: "Example Browser".into(),
+            bundle_id: "com.example.Browser".into(),
+            pid: 42,
+            window_title: Some("Continued".into()),
+            window_bounds: None,
+            elements: vec![],
+            from_notification: false,
+            visible_windows: vec![],
+            page_ready_state: None,
+        };
+
+        // The Continue target disappeared after a verified AX press; Tier 1 should
+        // inspect the fresh post-click state without an unnecessary screenshot.
+        assert!(!needs_visual_vlm(
+            "Open a new browser tab and click Continue",
+            &snapshot,
+            None,
+            true
+        ));
+
+        // Without a verified transition, an empty tree remains an observation failure.
+        assert!(needs_visual_vlm(
+            "Open a new browser tab and click Continue",
+            &snapshot,
+            None,
+            false
+        ));
+
+        // A confirmed press must not suppress genuinely spatial visual requirements.
+        assert!(needs_visual_vlm(
+            "Click the second tab in the tab bar",
+            &snapshot,
+            None,
+            true
         ));
     }
 
@@ -2352,8 +2412,8 @@ mod tree_search_directive_tests {
             page_ready_state: None,
         };
 
-        assert!(!needs_visual_vlm("find the newest file", &snapshot, None));
-        assert!(needs_visual_vlm("find the trash icon", &snapshot, None));
+        assert!(!needs_visual_vlm("find the newest file", &snapshot, None, false));
+        assert!(needs_visual_vlm("find the trash icon", &snapshot, None, false));
     }
 
     #[test]
