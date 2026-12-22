@@ -1517,7 +1517,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                         if capability == crate::script::CheckCapability::Visual {
                             let is_special = expectation == "__diff__"
                                 || expectation.starts_with("__crop__:")
-                                || expectation.starts_with("__crop_target__:");
+                                || expectation.starts_with("__crop_target__:")
+                                || expectation.starts_with("__capture_mode__:")
+                                || expectation.starts_with("__capture_crop__:")
+                                || expectation.starts_with("__capture_dom__:");
                             if !is_special
                                 && actions_since_visual_checkpoint < min_actions_before_visual_checkpoint
                                 && !(completed_ui_actions == 0 && consecutive_visual_checkpoints_no_progress == 0 && visual_checkpoints_taken == 0)
