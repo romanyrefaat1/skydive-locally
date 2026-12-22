@@ -2354,7 +2354,7 @@ mod tree_search_directive_tests {
     }
 
     #[test]
-    fn verified_ax_press_allows_one_empty_tree_reobservation_but_unverified_press_does_not() {
+    fn verified_ax_press_allows_empty_tree_reobservations_but_unverified_press_does_not() {
         let snapshot = UiSnapshot {
             timestamp_ms: 2,
             app_name: "Example Browser".into(),
