@@ -149,7 +149,7 @@ enum PlannedTurn {
     Script(crate::script::SkydiveScript, String),
     Wait(Duration),
     Watch(String),
-    HandBack(String),
+    HandBack(String, bool),
     Finished(String, CompletionTier),
     Clarify(String),
 }
@@ -859,9 +859,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                     && !has_tool_calls
                     && image.is_some()
                 {
-                    let msg = "DUPLICATE_VISUAL_CHECK: You already requested a visual check on the current screenshot. Inspect the attached screenshot now and emit ONLY the missing/repair actions starting with a `# plan:` comment. If you cannot proceed, emit `ask <short question>` instead of `done`."
-                        .to_string();
-                    return Err(crate::llm::LlmError::InvalidJson(msg));
+                    return Ok(PlannedTurn::HandBack(
+                        "The current turn already included a fresh screenshot, but the visual planner requested another check without acting. Treat that supplied image as the checkpoint. Continue with current AX/DOM evidence and verify whether the requested outcome is present; only re-enter visual mode for a specific unresolved visual fact."
+                            .to_string(),
+                        true,
+                    ));
                 }
                 let mut parse_capture = visual_capture.clone();
                 if let Some([cx1, cy1, cx2, cy2]) = active_crop_rect {
@@ -971,7 +973,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                         Ok(PlannedTurn::Finished(summary, tier))
                     }
                     crate::ui_tars::UiTarsDecision::HandBack(reason) => {
-                        Ok(PlannedTurn::HandBack(reason))
+                        Ok(PlannedTurn::HandBack(reason, false))
                     }
                     crate::ui_tars::UiTarsDecision::Wait(duration) => {
                         Ok(PlannedTurn::Wait(duration))
@@ -1332,7 +1334,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 cfg.force_visual = true;
                                 force_visual_next_turn = true;
                                 last_error = Some(format!(
-                                    "Effect: do not output done yet. This is a visible-change task. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. Re-observe with a fresh screenshot, repair the missing content, then run check visual and inspect the result: {active_instruction}"
+                                    "Effect: do not output done yet. This is a visible-change task. Verified content-changing actions: {ui_actions_taken}; visual checkpoints after the last change: {visual_checkpoints_taken}. The next visual turn will already include a fresh screenshot. Inspect that screenshot immediately against the requested outcome; do not request another screenshot/check before taking an action. Repair only what is visibly missing, then request a new visual checkpoint after the repair: {active_instruction}"
                                 ));
                                 continue;
                             }
@@ -1439,7 +1441,11 @@ pub async fn run_task_loop_with_ocr_and_router<
                 pending_watch_condition = Some(condition);
                 continue;
             }
-            Ok(PlannedTurn::HandBack(reason)) => {
+            Ok(PlannedTurn::HandBack(reason, supplied_visual_checkpoint)) => {
+                if supplied_visual_checkpoint {
+                    visual_checkpoints_taken += 1;
+                    consecutive_visual_checkpoints_no_progress = 0;
+                }
                 completion_validator.reset();
                 cfg.force_visual = false;
                 if single_loop_mode {
