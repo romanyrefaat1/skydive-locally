@@ -206,3 +206,31 @@ pub fn append_trace(path: &Path, entry: &TraceEntry) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     writeln!(file, "{line}")
 }
+
+#[cfg(test)]
+mod timing_tests {
+    use super::{timing_run_id, TimingRecord};
+
+    #[test]
+    fn timing_run_id_is_stable_and_non_empty_within_a_process() {
+        let first = timing_run_id();
+        assert!(!first.is_empty());
+        assert_eq!(first, timing_run_id());
+    }
+
+    #[test]
+    fn serialized_timing_records_include_the_run_id() {
+        let record = TimingRecord {
+            timestamp_unix_ms: 1,
+            run_id: timing_run_id(),
+            span_id: "rust-1",
+            task_id: None,
+            operation: "test.operation",
+            phase: "start",
+            elapsed_ms: None,
+            details: &serde_json::json!({}),
+        };
+        let encoded = serde_json::to_value(record).expect("timing record should serialize");
+        assert_eq!(encoded["run_id"].as_str(), Some(timing_run_id()));
+    }
+}
