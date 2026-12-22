@@ -1940,12 +1940,14 @@ mod tests {
     #[test]
     fn generated_prompt_uses_the_script_command_catalogue_without_exposing_a_step_limit() {
         let prompt = super::build_system_prompt(false);
-        assert!(prompt.contains("checked=true or selected=true"));
-        assert!(prompt.contains("do not press it again"));
+        assert!(prompt.contains("already-active AXCheckBox or AXRadioButton"));
+        assert!(prompt.contains("toggle AX_ID"));
+        assert!(prompt.contains("safely skipped"));
         assert!(prompt.contains("Never output screenshot mark as a standalone turn"));
         assert!(prompt.contains("type PLACE TEXT"));
         assert!(prompt.contains("open_folder <folder>"));
         assert!(prompt.contains("Script statements: press AX_ID"));
+        assert!(prompt.contains("toggle AX_ID"));
         assert!(prompt.contains(r#"check visual "EXPECTATION""#));
         assert!(prompt.contains("done"));
         assert!(!prompt.contains("24 lines"));
