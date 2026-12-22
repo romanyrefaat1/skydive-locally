@@ -280,7 +280,10 @@ fn parse_script_line(
         } else if is_screenshot_target_token(raw_arg, targets) {
             format!("__crop_target__:{raw_arg}")
         } else {
-            return Err("screenshot expects full_screen, focused_app, coordinates, dom item, diff, mark, or a visible target ID".into());
+            // Backwards compatibility: older prompts used a free-form reason such as
+            // "screenshot verify dialog opened". Keep the reason as the visual-check
+            // expectation and let the capture resolver use focused_app by default.
+            raw_arg.to_string()
         };
         return Ok(ScriptStmt::Check {
             capability: CheckCapability::Visual,
