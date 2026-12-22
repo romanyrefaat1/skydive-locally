@@ -747,6 +747,10 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 Some("Requested screenshot scope was captured natively.".into())
                             });
                             println!("[Screenshot] {}", screenshot_note.as_deref().unwrap_or("scoped capture"));
+                        } else if let Some(reason) = req.strip_prefix("__capture_reason__:") {
+                            screenshot_note = Some(format!(
+                                "Screenshot requested to verify: {reason}. The focused application window was captured."
+                            ));
                         } else if req == "__diff__" {
                             let baseline = marked_frame.as_ref().or(last_seen_capture.as_ref());
                             if let Some(prev) = baseline {
@@ -1525,9 +1529,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                                 || expectation.starts_with("__capture_mode__:")
                                 || expectation.starts_with("__capture_crop__:")
                                 || expectation.starts_with("__capture_dom__:")
-                                || crate::script::is_special_screenshot_command(
-                                    &format!("screenshot {expectation}")
-                                );
+                                || expectation.starts_with("__capture_reason__:");
                             if !is_special
                                 && actions_since_visual_checkpoint < min_actions_before_visual_checkpoint
                                 && !(completed_ui_actions == 0 && consecutive_visual_checkpoints_no_progress == 0 && visual_checkpoints_taken == 0)
@@ -3641,6 +3643,13 @@ fn resolve_screenshot_capture_request(
                 "Screenshot is already cropped to focused-app coordinates [{:.0},{:.0},{:.0},{:.0}] with padding included; emit coordinates relative to this crop.",
                 r[0], r[1], r[2], r[3]
             )),
+        );
+    }
+    if let Some(reason) = request.strip_prefix("__capture_reason__:") {
+        return (
+            "focused_app".into(),
+            None,
+            Some(format!("Screenshot requested to verify: {reason}. Capture the focused application window.")),
         );
     }
     if let Some(rest) = request.strip_prefix("__capture_dom__:") {
