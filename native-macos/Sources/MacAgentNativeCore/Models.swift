@@ -197,6 +197,7 @@ public struct IpcRequestDTO: Codable {
     public let audio_path: String?
     public let include_image: Bool?
     public let target_pid: Int32?
+    public let capture_mode: String?
     public let crop_rect: [Double]?
     public let request_id: String?
     public let quiet_ms: UInt64?
