@@ -249,18 +249,55 @@ fn parse_script_line(
             return Ok(ScriptStmt::ScreenshotMark);
         }
         let expectation = if raw_arg.is_empty() {
-            "inspect current screen state".to_string()
+            "__capture_mode__:focused_app".to_string()
         } else if arg_lower == "diff" {
             "__diff__".to_string()
-        } else if let Some(coords) = parse_screenshot_crop_coords(raw_arg) {
+        } else if matches!(arg_lower.as_str(), "full_screen" | "fullscreen") {
+            "__capture_mode__:full_screen".to_string()
+        } else if matches!(arg_lower.as_str(), "focused_app" | "focused app" | "app") {
+            "__capture_mode__:focused_app".to_string()
+        } else if arg_lower.starts_with("coordinates ") || arg_lower.starts_with("coordinate ") {
+            let prefix_len = if arg_lower.starts_with("coordinates ") { "coordinates ".len() } else { "coordinate ".len() };
+            let rest = &raw_arg[prefix_len..];
+            let (coords, padding) = parse_screenshot_coordinates(rest)
+                .ok_or_else(|| "screenshot coordinates expects x1 y1 x2 y2 and optional padding, all in 0..1000".to_string())?;
             format!(
-                "__crop__:{:.1},{:.1},{:.1},{:.1}",
-                coords[0], coords[1], coords[2], coords[3]
+                "__capture_crop__:{:.1},{:.1},{:.1},{:.1}:padding={:.1}",
+                coords[0], coords[1], coords[2], coords[3], padding
+            )
+        } else if arg_lower.starts_with("dom item ") || arg_lower.starts_with("dom ") || arg_lower.starts_with("ax item ") {
+            let prefix_len = if arg_lower.starts_with("dom item ") {
+                "dom item ".len()
+            } else if arg_lower.starts_with("ax item ") {
+                "ax item ".len()
+            } else {
+                "dom ".len()
+            };
+            let rest = &raw_arg[prefix_len..];
+            let mut parts = rest.split_whitespace();
+            let id = parts.next().unwrap_or_default();
+            let padding_raw = parts.next();
+            let padding = match padding_raw {
+                Some(value) => value.parse::<f64>().map_err(|_| "screenshot dom item padding must be a number from 0 to 250".to_string())?,
+                None => 32.0,
+            };
+            if !is_screenshot_target_token(id, targets) || !padding.is_finite() || !(0.0..=250.0).contains(&padding) {
+                return Err("screenshot dom item expects an AX/DOM element ID and optional padding from 0 to 250".into());
+            }
+            format!("__capture_dom__:{id}:padding={padding:.1}")
+        } else if let Some(coords) = parse_screenshot_crop_coords(raw_arg) {
+            let padded = expand_screenshot_crop(coords, 32.0);
+            format!(
+                "__capture_crop__:{:.1},{:.1},{:.1},{:.1}:padding=32",
+                padded[0], padded[1], padded[2], padded[3]
             )
         } else if is_screenshot_target_token(raw_arg, targets) {
             format!("__crop_target__:{raw_arg}")
         } else {
-            raw_arg.to_string()
+            // Backwards compatibility: older prompts used a free-form reason such as
+            // "screenshot verify dialog opened". Keep the reason explicit internally
+            // so it remains a requested checkpoint without changing its public syntax.
+            format!("__capture_reason__:{raw_arg}")
         };
         return Ok(ScriptStmt::Check {
             capability: CheckCapability::Visual,
@@ -343,27 +380,73 @@ fn parse_script_line(
     }
 }
 
-/// Returns true when a `screenshot ...` command requests a mark, diff, or crop
-/// (which should never be suppressed as a duplicate full-window visual check).
+/// Returns true when a screenshot command requests a scoped observation.
+
 pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
+    if lower == "screenshot" {
+        return true;
+    }
     let Some(rest) = lower.strip_prefix("screenshot ") else {
         return false;
     };
     let arg = rest.trim().trim_matches('"').trim_matches('\'').trim();
-    if arg == "mark" || arg == "diff" {
+    let lower = arg.to_ascii_lowercase();
+    if matches!(lower.as_str(), "mark" | "diff" | "full_screen" | "fullscreen" | "focused_app" | "focused app" | "app")
+        || lower.starts_with("coordinates ")
+        || lower.starts_with("coordinate ")
+        || lower.starts_with("dom item ")
+        || lower.starts_with("dom ")
+        || lower.starts_with("ax item ")
+    {
         return true;
     }
     if parse_screenshot_crop_coords(arg).is_some() {
         return true;
     }
-    // Single token without spaces: likely an AX ID (e.g. el_...) or OCR target index (e.g. 12)
+    // Any non-empty free-form argument is a deliberate visual checkpoint.
+    // Older prompts used natural-language reasons (which commonly contain spaces),
+    // while newer prompts can choose an explicit capture scope.
     !arg.is_empty()
-        && !arg.contains(char::is_whitespace)
-        && (arg.chars().all(|c| c.is_ascii_digit())
-            || arg.starts_with("el_")
-            || arg.starts_with("ax_"))
+}
+
+fn parse_screenshot_coordinates(raw: &str) -> Option<([f64; 4], f64)> {
+    let parts: Vec<&str> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case("padding"))
+        .collect();
+    if parts.len() < 4 || parts.len() > 5 {
+        return None;
+    }
+    let coords = [
+        parts[0].parse::<f64>().ok()?,
+        parts[1].parse::<f64>().ok()?,
+        parts[2].parse::<f64>().ok()?,
+        parts[3].parse::<f64>().ok()?,
+    ];
+    let padding = match parts.get(4) {
+        Some(part) => part.parse::<f64>().ok()?,
+        None => 32.0,
+    };
+    if !coords.iter().all(|v| v.is_finite() && (0.0..=1000.0).contains(v))
+        || coords[2] <= coords[0]
+        || coords[3] <= coords[1]
+        || !padding.is_finite()
+        || !(0.0..=250.0).contains(&padding)
+    {
+        return None;
+    }
+    Some((expand_screenshot_crop(coords, padding), padding))
+}
+
+fn expand_screenshot_crop(rect: [f64; 4], padding: f64) -> [f64; 4] {
+    [
+        (rect[0] - padding).clamp(0.0, 1000.0),
+        (rect[1] - padding).clamp(0.0, 1000.0),
+        (rect[2] + padding).clamp(0.0, 1000.0),
+        (rect[3] + padding).clamp(0.0, 1000.0),
+    ]
 }
 
 fn parse_screenshot_crop_coords(raw: &str) -> Option<[f64; 4]> {
@@ -399,7 +482,7 @@ fn is_screenshot_target_token(raw: &str, targets: &[VisualTarget]) -> bool {
     if let Ok(idx) = raw.parse::<usize>() {
         return targets.iter().any(|t| t.index == idx);
     }
-    raw.starts_with("el_") || raw.starts_with("ax_")
+    raw.starts_with("el_") || raw.starts_with("ax_") || raw.starts_with("dom_")
 }
 
 fn element_label(el: &UiElement) -> Option<&str> {
@@ -461,6 +544,7 @@ pub async fn run_script<B: NativeBridge>(
 struct AxElementState {
     name: String,
     role: String,
+    parent_context: String,
     focused: bool,
     value: String,
     enabled: bool,
@@ -502,6 +586,7 @@ fn snapshot_ax_state(snapshot: Option<&UiSnapshot>) -> HashMap<String, AxElement
                 Some((el.id.clone(), AxElementState {
                     name,
                     role: el.role.clone(),
+                    parent_context: el.parent_context.as_deref().unwrap_or("").to_ascii_lowercase(),
                     focused: el.focused,
                     value,
                     enabled: el.enabled,
@@ -578,62 +663,47 @@ fn summarize_stable_ax_state_change(
     before: &HashMap<String, AxElementState>,
     after: &HashMap<String, AxElementState>,
 ) -> Option<String> {
+    // Checkbox/radio/focus transitions are frequently the intended result of an action
+    // (selecting a tool, focusing an editor, opening a tab). They do not automatically
+    // invalidate the remaining script. New or removed menus/dialogs/sheets/popovers do,
+    // because they materially change what the next action can safely target.
     let mut changes = Vec::new();
 
-    // Match by AX ID first, then by a unique (role, name) pair. Canvas apps and
-    // Electron/web toolbars can rebuild controls with fresh IDs between observations;
-    // membership churn alone must not interrupt a batch, but a real checked/focus/
-    // expanded-state transition should still be detected after an ID rebuild.
-    for (id, current) in after {
-        let previous = before.get(id).or_else(|| {
-            let mut matches = before
-                .values()
-                .filter(|candidate| candidate.role == current.role && candidate.name == current.name);
-            let candidate = matches.next()?;
-            if matches.next().is_none() {
-                Some(candidate)
-            } else {
-                None
-            }
-        });
-        let Some(previous) = previous else {
+    for current in after.values() {
+        if !is_interaction_surface_role(&current.role) {
             continue;
-        };
-
-        if current.role != previous.role || current.name != previous.name {
+        }
+        let existed = before.values().any(|previous| {
+            previous.role == current.role
+                && previous.name == current.name
+                && previous.parent_context == current.parent_context
+        });
+        if !existed {
             changes.push(format!(
-                "control {id} changed identity ({} -> {})",
-                previous.name, current.name
+                "interaction surface appeared: \"{}\" ({})",
+                current.name, current.role
             ));
         }
-        if current.focused != previous.focused {
-            changes.push(if current.focused {
-                format!("focus -> \"{}\"", current.name)
-            } else {
-                format!("focus left \"{}\"", previous.name)
-            });
+        if changes.len() >= 5 {
+            break;
         }
-        if current.enabled != previous.enabled {
+    }
+
+    for previous in before.values() {
+        if !is_interaction_surface_role(&previous.role) {
+            continue;
+        }
+        let remains = after.values().any(|current| {
+            current.role == previous.role
+                && current.name == previous.name
+                && current.parent_context == previous.parent_context
+        });
+        if !remains {
             changes.push(format!(
-                "\"{}\" {}",
-                current.name,
-                if current.enabled { "enabled" } else { "disabled" }
+                "interaction surface disappeared: \"{}\" ({})",
+                previous.name, previous.role
             ));
         }
-        if current.value != previous.value && !is_text_entry_role(&current.role) {
-            changes.push(format!("\"{}\" value changed", current.name));
-        }
-        for (field, old, new) in [
-            ("selected", previous.selected, current.selected),
-            ("checked", previous.checked, current.checked),
-            ("expanded", previous.expanded, current.expanded),
-            ("pressed", previous.pressed, current.pressed),
-        ] {
-            if old != new && (old.is_some() || new.is_some()) {
-                changes.push(format!("\"{}\" {field}={new:?}", current.name));
-            }
-        }
-
         if changes.len() >= 5 {
             break;
         }
@@ -1011,7 +1081,8 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                             reason: reason.to_string(),
                         },
                         stopped_at_line: Some(item.line_number),
-                        remaining_lines: remaining(idx),
+                        // The action was dispatched before the interrupt was observed.
+                        remaining_lines: remaining(idx + 1),
                     };
                 }
                 let after_snapshot = exec.cache().current().cloned();
@@ -1034,7 +1105,9 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                             completed_steps,
                             stop_reason: ScriptStopReason::ActionIndeterminate { error },
                             stopped_at_line: Some(item.line_number),
-                            remaining_lines: remaining(idx),
+                            // The native event may already have been dispatched. Reconcile it
+                            // before retrying; never return it as an automatic continuation.
+                            remaining_lines: remaining(idx + 1),
                         };
                     }
                     VerificationOutcome::Verified => {
@@ -1052,7 +1125,7 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                                     completed_steps,
                                     stop_reason: ScriptStopReason::StateChanged { summary },
                                     stopped_at_line: Some(item.line_number),
-                                    remaining_lines: remaining(idx),
+                                    remaining_lines: remaining(idx + 1),
                                 };
                             }
                         }
@@ -1120,24 +1193,50 @@ mod tests {
     }
 
     #[test]
-    fn interaction_state_change_detects_selection_without_app_specific_rules() {
+    fn ordinary_tool_selection_does_not_interrupt_a_script_batch() {
         let before = state_snapshot(Some(false), None);
         let after = state_snapshot(Some(true), None);
-        let delta = summarize_interaction_state_change(Some(&before), Some(&after))
-            .expect("selection change should invalidate later assumptions");
-        assert!(delta.contains("selected=Some(true)"));
+        assert_eq!(
+            summarize_interaction_state_change(Some(&before), Some(&after)),
+            None,
+            "selecting a tool is an expected state transition, not a reason to replan"
+        );
     }
 
     #[test]
-    fn semantic_control_state_change_survives_ax_id_rebuild() {
+    fn tool_selection_remains_ignorable_when_ax_ids_are_rebuilt() {
         let before = state_snapshot(Some(false), None);
         let mut after = before.clone();
         after.elements[0].id = "rebuilt_toolbar_control".into();
         after.elements[0].selected = Some(true);
+        assert_eq!(summarize_interaction_state_change(Some(&before), Some(&after)), None);
+    }
 
+    #[test]
+    fn opening_a_dialog_still_invalidates_the_remaining_batch() {
+        let before = state_snapshot(None, None);
+        let mut after = before.clone();
+        after.elements.push(UiElement {
+            id: "dialog".into(),
+            role: "AXDialog".into(),
+            subrole: None,
+            title: Some("Confirm".into()),
+            label: None,
+            value: None,
+            identifier: None,
+            bounds: None,
+            enabled: true,
+            focused: false,
+            actions: vec![],
+            parent_context: Some("window".into()),
+            selected: None,
+            checked: None,
+            expanded: None,
+            pressed: None,
+        });
         let delta = summarize_interaction_state_change(Some(&before), Some(&after))
-            .expect("a real state change should be detected even when AX IDs are rebuilt");
-        assert!(delta.contains("selected=Some(true)"));
+            .expect("a newly opened dialog changes the interaction surface");
+        assert!(delta.contains("interaction surface appeared"));
     }
 
     #[test]
@@ -1176,6 +1275,51 @@ mod tests {
         let mut after = before.clone();
         after.elements[0].value = Some("hello".into());
         assert_eq!(summarize_interaction_state_change(Some(&before), Some(&after)), None);
+    }
+
+    #[test]
+    fn screenshot_commands_select_capture_scope_and_padded_region() {
+        let full = parse_script("screenshot full_screen", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &full.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_mode__:full_screen"
+        ));
+
+        let focused = parse_script("screenshot focused_app", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &focused.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_mode__:focused_app"
+        ));
+
+        let region = parse_script("screenshot coordinates 200 300 400 500 20", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &region.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_crop__:180.0,280.0,420.0,520.0:padding=20.0"
+        ));
+
+        let dom = parse_script("screenshot dom item ax_123 48", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &dom.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_dom__:ax_123:padding=48.0"
+        ));
+
+        let default_scope = parse_script("screenshot", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &default_scope.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_mode__:focused_app"
+        ));
+
+        let mixed_case = parse_script("Screenshot COORDINATES 200 300 400 500 Padding 16", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &mixed_case.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_crop__:184.0,284.0,416.0,516.0:padding=16.0"
+        ));
+
+        assert!(parse_script(
+            "screenshot coordinates 200 300 400 500 invalid",
+            &capture(),
+            &[]
+        ).is_err());
     }
 
     #[test]
@@ -1282,8 +1426,10 @@ done
             ScriptStmt::Check {
                 capability: CheckCapability::Visual,
                 ref expectation,
-            } if expectation == "verify dialog opened"
+            } if expectation == "__capture_reason__:verify dialog opened"
         ));
+
+        assert!(is_special_screenshot_command("screenshot verify dialog opened"));
 
         let bare = parse_script("screenshot", &capture(), &[]).unwrap();
         assert!(matches!(

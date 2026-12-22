@@ -37,6 +37,9 @@ public final class VisionFallback {
         requestID: String,
         includeImage: Bool = false,
         targetPID: Int32? = nil,
+        captureMode: String = "focused_app",
+        targetWindowTitle: String? = nil,
+        targetWindowBounds: [Double]? = nil,
         cropRect: [Double]? = nil
     ) async throws -> VisionCaptureResult {
         let timing = startTiming(
@@ -55,20 +58,26 @@ public final class VisionFallback {
         let requestedApp = targetPID.flatMap {
             NSRunningApplication(processIdentifier: $0)
         }
+        let normalizedMode = captureMode.lowercased()
+        let isFullScreenCapture = normalizedMode == "full_screen" || normalizedMode == "fullscreen"
         let frontmostApp = NSWorkspace.shared.frontmostApplication
 
         // The agent observes the frontmost app. Prefer the live frontmost process because
         // the PID cached in an AX snapshot can become stale between observation and capture.
         // Retain the snapshot PID as a fallback when the frontmost app exposes no window.
         var candidateApps: [NSRunningApplication] = []
-        if let frontmostApp {
-            candidateApps.append(frontmostApp)
+        // A region is expressed in the AX snapshot's window coordinate space. In that
+        // case, prefer the snapshot process so the requested crop cannot be applied to
+        // an unrelated foreground window. Ordinary focused-app captures prefer live focus.
+        let preferSnapshotWindow = cropRect != nil || targetWindowBounds != nil
+        let orderedApps = preferSnapshotWindow
+            ? [requestedApp, frontmostApp].compactMap { $0 }
+            : [frontmostApp, requestedApp].compactMap { $0 }
+        for candidate in orderedApps where
+            !candidateApps.contains(where: { $0.processIdentifier == candidate.processIdentifier }) {
+            candidateApps.append(candidate)
         }
-        if let requestedApp,
-           !candidateApps.contains(where: { $0.processIdentifier == requestedApp.processIdentifier }) {
-            candidateApps.append(requestedApp)
-        }
-        guard !candidateApps.isEmpty else {
+        guard !candidateApps.isEmpty || isFullScreenCapture else {
             throw NSError(
                 domain: "VisionFallback",
                 code: 1,
@@ -78,6 +87,7 @@ public final class VisionFallback {
 
         var targetApp: NSRunningApplication?
         var appWindows: [SCWindow] = []
+        var availableDisplays: [SCDisplay] = []
         var enumerationAttempts = 0
         do {
             let stageTiming = startTiming(
@@ -100,6 +110,7 @@ public final class VisionFallback {
                         )
                     }
                     try Task.checkCancellation()
+                    availableDisplays = content.displays
 
                     for candidate in candidateApps {
                         let windows = content.windows.filter {
@@ -114,7 +125,7 @@ public final class VisionFallback {
                         }
                     }
 
-                    if targetApp != nil || attempt == 2 {
+                    if targetApp != nil || (isFullScreenCapture && !availableDisplays.isEmpty) || attempt == 2 {
                         break
                     }
                     try await Task.sleep(nanoseconds: 150_000_000)
@@ -127,6 +138,9 @@ public final class VisionFallback {
                 if let targetApp {
                     enumerationDetails["matched_pid"] = targetApp.processIdentifier
                     enumerationDetails["matched_app"] = targetApp.localizedName ?? "app"
+                    stageTiming.finish(phase: "success", details: enumerationDetails)
+                } else if isFullScreenCapture && !availableDisplays.isEmpty {
+                    enumerationDetails["matched_app"] = "display-only"
                     stageTiming.finish(phase: "success", details: enumerationDetails)
                 } else {
                     stageTiming.finish(
@@ -145,10 +159,47 @@ public final class VisionFallback {
             }
         }
 
-        guard let targetApp,
-              let targetWin = appWindows.max(by: {
-                  ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
-              }) else {
+        let requestedFrame: CGRect? = targetWindowBounds.flatMap { values in
+            guard values.count == 4,
+                  values.allSatisfy({ $0.isFinite }),
+                  values[2] > 0,
+                  values[3] > 0
+            else { return nil }
+            return CGRect(
+                x: CGFloat(values[0]),
+                y: CGFloat(values[1]),
+                width: CGFloat(values[2]),
+                height: CGFloat(values[3])
+            )
+        }
+        let exactTitleMatch = targetWindowTitle
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { requestedTitle in
+                appWindows.first(where: {
+                    ($0.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == requestedTitle
+                })
+            }
+        let geometryMatch: SCWindow? = requestedFrame.flatMap { frame in
+            let score: (SCWindow) -> CGFloat = { window in
+                let candidate = window.frame
+                let intersection = candidate.intersection(frame)
+                let intersectionArea = intersection.isNull ? 0 : intersection.width * intersection.height
+                let unionArea = candidate.width * candidate.height + frame.width * frame.height - intersectionArea
+                let iouPenalty = unionArea > 0 ? 1 - intersectionArea / unionArea : 1
+                let scale = max(max(frame.width, frame.height), 1)
+                let centerPenalty = hypot(candidate.midX - frame.midX, candidate.midY - frame.midY) / scale
+                let sizePenalty = abs(candidate.width - frame.width) / max(frame.width, 1)
+                    + abs(candidate.height - frame.height) / max(frame.height, 1)
+                return iouPenalty + centerPenalty * 0.25 + sizePenalty * 0.1
+            }
+            return appWindows.min(by: { score($0) < score($1) })
+        }
+        let targetWin = geometryMatch
+            ?? exactTitleMatch
+            ?? appWindows.max(by: {
+                ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
+            })
+        if !isFullScreenCapture && (targetApp == nil || targetWin == nil) {
             let requestedName = requestedApp?.localizedName ?? "requested app"
             let frontmostName = frontmostApp?.localizedName ?? "frontmost app"
             throw NSError(
@@ -161,13 +212,41 @@ public final class VisionFallback {
             )
         }
 
-        let pid = targetApp.processIdentifier
-        let filter = SCContentFilter(desktopIndependentWindow: targetWin)
+        let captureFrame: CGRect
+        let filter: SCContentFilter
+        if isFullScreenCapture {
+            let anchorFrame = targetWin?.frame ?? NSScreen.main?.frame
+            let anchorCenter = anchorFrame.map {
+                CGPoint(x: $0.midX, y: $0.midY)
+            }
+            let display = anchorCenter.flatMap { center in
+                availableDisplays.first(where: { $0.frame.contains(center) })
+            } ?? availableDisplays.first
+            guard let display else {
+                throw NSError(
+                    domain: "VisionFallback",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit did not expose a display for full-screen capture"]
+                )
+            }
+            filter = SCContentFilter(display: display, excludingWindows: [])
+            captureFrame = display.frame
+        } else {
+            guard let targetWin else {
+                throw NSError(
+                    domain: "VisionFallback",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "No visible target window is available for focused-app capture"]
+                )
+            }
+            filter = SCContentFilter(desktopIndependentWindow: targetWin)
+            captureFrame = targetWin.frame
+        }
 
         let captureLegacyImage: () async throws -> CGImage = {
             let configuration = SCStreamConfiguration()
-            configuration.width = max(1, Int(targetWin.frame.width))
-            configuration.height = max(1, Int(targetWin.frame.height))
+            configuration.width = max(1, Int(captureFrame.width))
+            configuration.height = max(1, Int(captureFrame.height))
             configuration.showsCursor = false
             return try await SCScreenshotManager.captureImage(
                 contentFilter: filter,
@@ -175,9 +254,25 @@ public final class VisionFallback {
             )
         }
 
+        let requestedRegionFrame: CGRect? = cropRect.flatMap { rect in
+            guard rect.count == 4,
+                  rect.allSatisfy({ $0.isFinite && (0.0...1000.0).contains($0) }),
+                  rect[2] > rect[0],
+                  rect[3] > rect[1]
+            else { return nil }
+            return CGRect(
+                x: captureFrame.origin.x + CGFloat(rect[0] / 1000.0) * captureFrame.width,
+                y: captureFrame.origin.y + CGFloat(rect[1] / 1000.0) * captureFrame.height,
+                width: CGFloat((rect[2] - rect[0]) / 1000.0) * captureFrame.width,
+                height: CGFloat((rect[3] - rect[1]) / 1000.0) * captureFrame.height
+            )
+        }
+
         let cgImage: CGImage
         var lastCaptureError: Error?
         var captured: CGImage?
+        var capturedFrame = captureFrame
+        var capturedAtRequestedRegion = false
         for attempt in 0..<2 {
             try Task.checkCancellation()
             do {
@@ -187,9 +282,9 @@ public final class VisionFallback {
                         requestID: requestID,
                         details: [
                             "request_id": requestID,
-                            "window_id": targetWin.windowID,
-                            "window_width": targetWin.frame.width,
-                            "window_height": targetWin.frame.height,
+                            "window_id": targetWin?.windowID ?? 0,
+                            "window_width": captureFrame.width,
+                            "window_height": captureFrame.height,
                             "attempt": attempt + 1,
                         ]
                     )
@@ -200,7 +295,15 @@ public final class VisionFallback {
                         configuration.displayIntent = .local
                         configuration.dynamicRange = .sdr
                         let output = try await withTaskCancellationHandler {
-                            try await SCScreenshotManager.captureScreenshot(
+                            if let requestedRegionFrame {
+                                // This API samples only the requested screen rectangle,
+                                // avoiding a full-window/display image for small checks.
+                                return try await SCScreenshotManager.captureScreenshot(
+                                    rect: requestedRegionFrame,
+                                    configuration: configuration
+                                )
+                            }
+                            return try await SCScreenshotManager.captureScreenshot(
                                 contentFilter: filter,
                                 configuration: configuration
                             )
@@ -220,6 +323,10 @@ public final class VisionFallback {
                         }
                         stageTiming.finish(phase: "success", details: ["request_id": requestID])
                         captured = image
+                        if let requestedRegionFrame {
+                            capturedFrame = requestedRegionFrame
+                            capturedAtRequestedRegion = true
+                        }
                     } catch {
                         stageTiming.finish(
                             phase: Task.isCancelled ? "timeout" : "error",
@@ -232,9 +339,9 @@ public final class VisionFallback {
                         "vision.capture_image_legacy",
                         details: [
                             "request_id": requestID,
-                            "window_id": targetWin.windowID,
-                            "window_width": targetWin.frame.width,
-                            "window_height": targetWin.frame.height,
+                            "window_id": targetWin?.windowID ?? 0,
+                            "window_width": captureFrame.width,
+                            "window_height": captureFrame.height,
                             "attempt": attempt + 1,
                         ]
                     )
@@ -276,11 +383,17 @@ public final class VisionFallback {
         }
         cgImage = captured
 
-        let ocrImage: CGImage
-        let isCroppedOcr: Bool
-        if let cropRect,
+        // A macOS 26 region capture is already cropped at the ScreenCaptureKit source.
+        // On older systems, retain a safe in-process crop of the full focused-app image.
+        // In both cases, returned geometry describes exactly the image sent to the model.
+        let outputImage: CGImage
+        let outputFrame: CGRect
+        if capturedAtRequestedRegion {
+            outputImage = cgImage
+            outputFrame = capturedFrame
+        } else if let cropRect,
            cropRect.count == 4,
-           cropRect.allSatisfy({ $0.isFinite }),
+           cropRect.allSatisfy({ $0.isFinite && (0.0...1000.0).contains($0) }),
            cropRect[2] > cropRect[0],
            cropRect[3] > cropRect[1]
         {
@@ -290,24 +403,31 @@ public final class VisionFallback {
             let py1 = max(0, min(imgH - 1, (cropRect[1] / 1000.0) * imgH))
             let px2 = max(px1 + 1, min(imgW, (cropRect[2] / 1000.0) * imgW))
             let py2 = max(py1 + 1, min(imgH, (cropRect[3] / 1000.0) * imgH))
-            let rect = CGRect(x: px1, y: py1, width: px2 - px1, height: py2 - py1)
-            if let cropped = cgImage.cropping(to: rect) {
-                ocrImage = cropped
-                isCroppedOcr = true
-            } else {
-                ocrImage = cgImage
-                isCroppedOcr = false
+            let pixelRect = CGRect(x: px1, y: py1, width: px2 - px1, height: py2 - py1)
+            guard let cropped = cgImage.cropping(to: pixelRect) else {
+                throw NSError(
+                    domain: "VisionFallback",
+                    code: 7,
+                    userInfo: [NSLocalizedDescriptionKey: "Could not crop the requested screenshot region"]
+                )
             }
+            outputImage = cropped
+            outputFrame = CGRect(
+                x: captureFrame.origin.x + CGFloat(cropRect[0] / 1000.0) * captureFrame.width,
+                y: captureFrame.origin.y + CGFloat(cropRect[1] / 1000.0) * captureFrame.height,
+                width: CGFloat((cropRect[2] - cropRect[0]) / 1000.0) * captureFrame.width,
+                height: CGFloat((cropRect[3] - cropRect[1]) / 1000.0) * captureFrame.height
+            )
         } else {
-            ocrImage = cgImage
-            isCroppedOcr = false
+            outputImage = cgImage
+            outputFrame = captureFrame
         }
 
         let elements = try detectTextAndBoxes(
-            in: ocrImage,
-            windowFrame: targetWin.frame,
+            in: outputImage,
+            windowFrame: outputFrame,
             requestID: requestID,
-            detectRectangles: !isCroppedOcr
+            detectRectangles: true
         )
 
         var b64: String? = nil
@@ -317,12 +437,20 @@ public final class VisionFallback {
                 requestID: requestID,
                 details: ["request_id": requestID, "element_count": elements.count]
             )
-            let annotated = drawSetOfMarkOverlay(cgImage: cgImage, elements: elements, windowFrame: targetWin.frame) ?? cgImage
+            let annotated = drawSetOfMarkOverlay(
+                cgImage: outputImage,
+                elements: elements,
+                windowFrame: outputFrame
+            ) ?? outputImage
             overlayTiming.finish(phase: "success")
             let encodeTiming = startTiming(
                 "vision.encode_jpeg",
                 requestID: requestID,
-                details: ["request_id": requestID, "max_width": 896]
+                details: [
+                    "request_id": requestID,
+                    "max_width": 896,
+                    "cropped": cropRect != nil,
+                ]
             )
             b64 = encodeJpegBase64(annotated, maxWidth: 896, quality: 0.55)
             encodeTiming.finish(
@@ -335,12 +463,12 @@ public final class VisionFallback {
         return VisionCaptureResult(
             ocr_elements: elements,
             image_base64: b64,
-            window_x: Double(targetWin.frame.origin.x),
-            window_y: Double(targetWin.frame.origin.y),
-            window_width: Double(targetWin.frame.width),
-            window_height: Double(targetWin.frame.height),
-            image_pixel_width: Double(cgImage.width),
-            image_pixel_height: Double(cgImage.height)
+            window_x: Double(outputFrame.origin.x),
+            window_y: Double(outputFrame.origin.y),
+            window_width: Double(outputFrame.width),
+            window_height: Double(outputFrame.height),
+            image_pixel_width: Double(outputImage.width),
+            image_pixel_height: Double(outputImage.height)
         )
     }
 
