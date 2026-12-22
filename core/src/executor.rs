@@ -522,6 +522,36 @@ impl<B: NativeBridge> AgentExecutor<B> {
                     error: Some(format!("Target element '{id}' does not support AXPress")),
                 };
             }
+
+            // Pressing an already-selected tool/option checkbox is not a fresh action.
+            // Treat it as a verified no-op instead of dispatching a redundant AXPress
+            // and then labelling the unchanged screen "indeterminate".
+            let explicit_toggle = action
+                .params
+                .get("allow_toggle")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if action.action == ActionType::PressElement
+                && !explicit_toggle
+                && is_already_active_ax_toggle(element)
+            {
+                let label = element
+                    .title
+                    .as_deref()
+                    .or(element.label.as_deref())
+                    .unwrap_or(id);
+                return ActionResult {
+                    action_id: action.id,
+                    success: true,
+                    verified: true,
+                    execution_ms: 0,
+                    verification_ms: 0,
+                    observed_value: Some(format!(
+                        "Effect: \\"{label}\\" is already active; skipped redundant press"
+                    )),
+                    error: None,
+                };
+            }
         }
 
         if action.action == ActionType::TypeText {
@@ -1133,6 +1163,59 @@ fn matches_expected(snap: &UiSnapshot, action: &Action) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn is_already_active_ax_toggle(element: &crate::schema::UiElement) -> bool {
+    match element.role.as_str() {
+        "AXCheckBox" => element.checked == Some(true),
+        "AXRadioButton" => element.selected == Some(true) || element.checked == Some(true),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod active_ax_toggle_tests {
+    use super::is_already_active_ax_toggle;
+    use crate::schema::UiElement;
+
+    fn control(role: &str, selected: Option<bool>, checked: Option<bool>) -> UiElement {
+        UiElement {
+            id: "tool".into(),
+            role: role.into(),
+            subrole: None,
+            title: Some("Rectangle".into()),
+            label: None,
+            value: None,
+            identifier: None,
+            bounds: None,
+            enabled: true,
+            focused: false,
+            actions: vec!["AXPress".into()],
+            parent_context: Some("toolbar".into()),
+            selected,
+            checked,
+            expanded: None,
+            pressed: None,
+        }
+    }
+
+    #[test]
+    fn checked_checkbox_is_already_active() {
+        assert!(is_already_active_ax_toggle(&control("AXCheckBox", None, Some(true))));
+        assert!(!is_already_active_ax_toggle(&control("AXCheckBox", None, Some(false))));
+    }
+
+    #[test]
+    fn selected_radio_button_is_already_active() {
+        assert!(is_already_active_ax_toggle(&control("AXRadioButton", Some(true), None)));
+        assert!(is_already_active_ax_toggle(&control("AXRadioButton", None, Some(true))));
+        assert!(!is_already_active_ax_toggle(&control("AXRadioButton", Some(false), None)));
+    }
+
+    #[test]
+    fn ordinary_buttons_are_not_suppressed() {
+        assert!(!is_already_active_ax_toggle(&control("AXButton", Some(true), Some(true))));
+    }
 }
 
 fn element_display_name(el: &crate::schema::UiElement) -> Option<String> {
