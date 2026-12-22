@@ -242,22 +242,31 @@ fn parse_script_line(
             "__capture_mode__:full_screen".to_string()
         } else if matches!(arg_lower.as_str(), "focused_app" | "focused app" | "app") {
             "__capture_mode__:focused_app".to_string()
-        } else if let Some(rest) = raw_arg.strip_prefix("coordinates ")
-            .or_else(|| raw_arg.strip_prefix("coordinate "))
-        {
+        } else if arg_lower.starts_with("coordinates ") || arg_lower.starts_with("coordinate ") {
+            let prefix_len = if arg_lower.starts_with("coordinates ") { "coordinates ".len() } else { "coordinate ".len() };
+            let rest = &raw_arg[prefix_len..];
             let (coords, padding) = parse_screenshot_coordinates(rest)
                 .ok_or_else(|| "screenshot coordinates expects x1 y1 x2 y2 and optional padding, all in 0..1000".to_string())?;
             format!(
                 "__capture_crop__:{:.1},{:.1},{:.1},{:.1}:padding={:.1}",
                 coords[0], coords[1], coords[2], coords[3], padding
             )
-        } else if let Some(rest) = raw_arg.strip_prefix("dom item ")
-            .or_else(|| raw_arg.strip_prefix("dom "))
-            .or_else(|| raw_arg.strip_prefix("ax item "))
-        {
+        } else if arg_lower.starts_with("dom item ") || arg_lower.starts_with("dom ") || arg_lower.starts_with("ax item ") {
+            let prefix_len = if arg_lower.starts_with("dom item ") {
+                "dom item ".len()
+            } else if arg_lower.starts_with("ax item ") {
+                "ax item ".len()
+            } else {
+                "dom ".len()
+            };
+            let rest = &raw_arg[prefix_len..];
             let mut parts = rest.split_whitespace();
             let id = parts.next().unwrap_or_default();
-            let padding = parts.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(32.0);
+            let padding_raw = parts.next();
+            let padding = match padding_raw {
+                Some(value) => value.parse::<f64>().map_err(|_| "screenshot dom item padding must be a number from 0 to 250".to_string())?,
+                None => 32.0,
+            };
             if !is_screenshot_target_token(id, targets) || !padding.is_finite() || !(0.0..=250.0).contains(&padding) {
                 return Err("screenshot dom item expects an AX/DOM element ID and optional padding from 0 to 250".into());
             }
