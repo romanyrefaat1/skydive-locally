@@ -220,6 +220,7 @@ mod timing_tests {
 
     #[test]
     fn serialized_timing_records_include_the_run_id() {
+        let details = serde_json::json!({});
         let record = TimingRecord {
             timestamp_unix_ms: 1,
             run_id: timing_run_id(),
@@ -228,7 +229,7 @@ mod timing_tests {
             operation: "test.operation",
             phase: "start",
             elapsed_ms: None,
-            details: &serde_json::json!({}),
+            details: &details,
         };
         let encoded = serde_json::to_value(record).expect("timing record should serialize");
         assert_eq!(encoded["run_id"].as_str(), Some(timing_run_id()));
