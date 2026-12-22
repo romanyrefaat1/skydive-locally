@@ -515,21 +515,38 @@ pub async fn run_task_loop_with_ocr_and_router<
                 .as_ref()
                 .and_then(|capture| capture.image_base64.as_ref())
                 .is_none();
+        // A requested screenshot scope is a fresh observation, even when a prior
+        // turn already has a cached image. Resolve its crop from the current AX tree.
+        let screenshot_request_for_capture = pending_screenshot_request.clone();
+        let (capture_mode, capture_crop_rect, capture_scope_note) =
+            resolve_screenshot_capture_request(
+                screenshot_request_for_capture.as_deref(),
+                exec.cache().current(),
+            );
+        let requested_scoped_capture = screenshot_request_for_capture.is_some();
 
-        if missing_ocr || missing_image {
+        if missing_ocr || missing_image || (visual_needed_before_capture && requested_scoped_capture) {
             let include_image = wants_vlm_image;
             let capture_result = {
                 let mut timing = TimingSpan::start(
                     Some(task_id),
                     "vision.ocr_capture",
-                    serde_json::json!({"turn": turn, "include_image": include_image, "timeout_ms": 3000}),
+                    serde_json::json!({
+                        "turn": turn,
+                        "include_image": include_image,
+                        "capture_mode": capture_mode,
+                        "has_crop": capture_crop_rect.is_some(),
+                        "timeout_ms": 3000
+                    }),
                 );
                 let target_pid = exec.cache().current().map(|snapshot| snapshot.pid);
                 let result = exec
                     .bridge()
-                    .capture_ocr_for_pid_with_image_timeout(
+                    .capture_ocr_scoped_timeout(
                         include_image,
                         target_pid,
+                        capture_mode.clone(),
+                        capture_crop_rect,
                         std::time::Duration::from_secs(3),
                     )
                     .await;
@@ -734,7 +751,15 @@ pub async fn run_task_loop_with_ocr_and_router<
                 let mut turn_crop_rect: Option<[f64; 4]> = None;
                 if visual_needed_before_capture {
                     if let Some(req) = screenshot_req.as_deref() {
-                        if req == "__diff__" {
+                        if req.starts_with("__capture_mode__:")
+                            || req.starts_with("__capture_crop__:")
+                            || req.starts_with("__capture_dom__:")
+                        {
+                            screenshot_note = capture_scope_note.clone().or_else(|| {
+                                Some("Requested screenshot scope was captured natively.".into())
+                            });
+                            println!("[Screenshot] {}", screenshot_note.as_deref().unwrap_or("scoped capture"));
+                        } else if req == "__diff__" {
                             let baseline = marked_frame.as_ref().or(last_seen_capture.as_ref());
                             if let Some(prev) = baseline {
                                 match compute_pixel_diff_crop_norm(prev, capture) {
@@ -830,7 +855,7 @@ pub async fn run_task_loop_with_ocr_and_router<
                             }
                         }
                     }
-                    if capture.image_base64.is_some() {
+                    if capture.image_base64.is_some() && capture_crop_rect.is_none() {
                         last_seen_capture = Some(capture.clone());
                     }
                 }
@@ -3654,6 +3679,98 @@ fn rect_to_norm(
         None
     } else {
         Some([x1, y1, x2, y2])
+    }
+}
+
+fn resolve_screenshot_capture_request(
+    request: Option<&str>,
+    snapshot: Option<&crate::schema::UiSnapshot>,
+) -> (String, Option<[f64; 4]>, Option<String>) {
+    let Some(request) = request else {
+        return ("focused_app".into(), None, None);
+    };
+    if let Some(mode) = request.strip_prefix("__capture_mode__:") {
+        let mode = if mode.eq_ignore_ascii_case("full_screen") {
+            "full_screen"
+        } else {
+            "focused_app"
+        };
+        return (
+            mode.into(),
+            None,
+            Some(if mode == "full_screen" {
+                "Screenshot scope: full display.".into()
+            } else {
+                "Screenshot scope: focused application window.".into()
+            }),
+        );
+    }
+    if let Some(rest) = request.strip_prefix("__capture_crop__:") {
+        let rect_text = rest.split(":padding=").next().unwrap_or(rest);
+        let rect = parse_norm_rect_csv(rect_text);
+        return (
+            "focused_app".into(),
+            rect,
+            rect.map(|r| format!(
+                "Screenshot is already cropped to focused-app coordinates [{:.0},{:.0},{:.0},{:.0}] with padding included; emit coordinates relative to this crop.",
+                r[0], r[1], r[2], r[3]
+            )),
+        );
+    }
+    if let Some(rest) = request.strip_prefix("__capture_dom__:") {
+        let (id, padding) = rest
+            .split_once(":padding=")
+            .map(|(id, value)| (id, value.parse::<f64>().unwrap_or(32.0)))
+            .unwrap_or((rest, 32.0));
+        let rect = snapshot.and_then(|snap| resolve_dom_item_crop_norm(id, snap, padding));
+        return (
+            "focused_app".into(),
+            rect,
+            Some(match rect {
+                Some(r) => format!(
+                    "Screenshot is already cropped around accessibility item {id} to [{:.0},{:.0},{:.0},{:.0}] with {padding:.0} units of padding. Coordinates are relative to this crop.",
+                    r[0], r[1], r[2], r[3]
+                ),
+                None => format!(
+                    "Could not resolve current accessibility bounds for {id}; captured the focused app window instead. Locate the item visually before acting."
+                ),
+            }),
+        );
+    }
+    if request == "__diff__" {
+        return (
+            "focused_app".into(),
+            None,
+            Some("Screenshot scope: focused application window; compare against the previous frame.".into()),
+        );
+    }
+    ("focused_app".into(), None, None)
+}
+
+fn resolve_dom_item_crop_norm(
+    id: &str,
+    snapshot: &crate::schema::UiSnapshot,
+    padding: f64,
+) -> Option<[f64; 4]> {
+    if !padding.is_finite() || !(0.0..=250.0).contains(&padding) {
+        return None;
+    }
+    let window = snapshot.window_bounds?;
+    if window.width <= 0.0 || window.height <= 0.0 {
+        return None;
+    }
+    let element = snapshot.elements.iter().find(|element| element.id == id)?;
+    let bounds = element.bounds?;
+    let rect = [
+        (((bounds.x - window.x) / window.width) * 1000.0 - padding).clamp(0.0, 1000.0),
+        (((bounds.y - window.y) / window.height) * 1000.0 - padding).clamp(0.0, 1000.0),
+        (((bounds.x + bounds.width - window.x) / window.width) * 1000.0 + padding).clamp(0.0, 1000.0),
+        (((bounds.y + bounds.height - window.y) / window.height) * 1000.0 + padding).clamp(0.0, 1000.0),
+    ];
+    if rect[2] - rect[0] < 5.0 || rect[3] - rect[1] < 5.0 {
+        None
+    } else {
+        Some(rect)
     }
 }
 
