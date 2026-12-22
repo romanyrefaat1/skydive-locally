@@ -397,10 +397,9 @@ pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
 }
 
 fn parse_screenshot_coordinates(raw: &str) -> Option<([f64; 4], f64)> {
-    let normalized = raw.replace(" padding ", " ");
-    let parts: Vec<&str> = normalized
+    let parts: Vec<&str> = raw
         .split(|c: char| c.is_ascii_whitespace() || c == ',')
-        .filter(|part| !part.is_empty())
+        .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case("padding"))
         .collect();
     if parts.len() < 4 || parts.len() > 5 {
         return None;
