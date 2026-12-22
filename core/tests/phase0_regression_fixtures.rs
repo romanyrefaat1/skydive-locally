@@ -349,7 +349,7 @@ async fn baseline_canvas_click_treats_any_screen_change_as_verified_without_ax_d
 }
 
 #[tokio::test]
-async fn baseline_noop_shortcut_is_reported_verified_without_observed_effect() {
+async fn baseline_noop_pointer_click_is_reported_verified_without_observed_effect() {
     let bridge = FixtureBridge::new(ScreenChangeBehavior::NoGeneration, vec![]);
     let action_calls = Arc::clone(&bridge.action_calls);
     let mut exec = make_executor(bridge);
