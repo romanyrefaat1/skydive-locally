@@ -367,3 +367,23 @@ pub fn validate_app_shortcut(shortcut: &str, active_bundle_id: Option<&str>) -> 
         "Shortcut '{shortcut}' is not on the verified allowlist for '{bundle}'; click the visible UI element instead."
     ))
 }
+
+#[cfg(test)]
+mod consequential_control_term_tests {
+    use super::contains_consequential_control_term;
+
+    #[test]
+    fn recognizes_consequential_verbs_across_generic_ui_labels() {
+        assert!(contains_consequential_control_term("Publish"));
+        assert!(contains_consequential_control_term("Send invitation"));
+        assert!(contains_consequential_control_term("Place Order"));
+        assert!(contains_consequential_control_term("Move to Trash"));
+    }
+
+    #[test]
+    fn does_not_match_unrelated_words_or_substrings() {
+        assert!(!contains_consequential_control_term("Compose message"));
+        assert!(!contains_consequential_control_term("Posture settings"));
+        assert!(!contains_consequential_control_term("Search"));
+    }
+}
