@@ -19,7 +19,7 @@ find_xcode_developer_dir() {
     if [[ -n "$active" ]] \
         && [[ -x "$active/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]] \
         && [[ -d "$active/Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework" ]]; then
-        printf '%s\\n' "$active"
+        printf '%s\n' "$active"
         return 0
     fi
 
@@ -33,7 +33,7 @@ find_xcode_developer_dir() {
     for candidate in "${candidates[@]}"; do
         if [[ -x "$candidate/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]] \
             && [[ -d "$candidate/Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework" ]]; then
-            printf '%s\\n' "$candidate"
+            printf '%s\n' "$candidate"
             return 0
         fi
     done
