@@ -3714,6 +3714,17 @@ mod tests {
             false
         ));
     }
+    
+    #[test]
+    fn confirmation_decline_is_detected_as_terminal() {
+        assert!(super::confirmation_was_declined(
+            "User declined sensitive action confirmation"
+        ));
+        assert!(!super::confirmation_was_declined(
+            "Action failed postcondition verification"
+        ));
+    }
+
 }
 
 #[cfg(test)]
