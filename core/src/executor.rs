@@ -1,6 +1,6 @@
 use crate::bridge::{publish_agent_status, NativeBridge};
 use crate::interrupt::InterruptController;
-use crate::policy::{PolicyDecision, PolicyEngine};
+use crate::policy::{contains_consequential_control_term, PolicyDecision, PolicyEngine};
 use crate::schema::{Action, ActionResult, ActionTarget, ActionType, ExpectedResult, UiElement, UiSnapshot, VisionCapture};
 use crate::state::StateCache;
 use crate::trace::TimingSpan;
@@ -91,20 +91,6 @@ fn verification_text_for_action(action: &Action) -> Option<String> {
     Some(normalized.chars().take(48).collect())
 }
 
-fn consequential_control_label(label: &str) -> bool {
-    let words: Vec<String> = label
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    const TERMS: &[&str] = &[
-        "send", "publish", "post", "submit", "delete", "remove", "trash",
-        "buy", "purchase", "pay", "transfer", "order", "confirm", "share",
-        "invite", "subscribe", "unsubscribe", "reserve", "book",
-    ];
-    TERMS.iter().any(|term| words.iter().any(|word| word == term))
-}
-
 fn is_actionable_element(element: &UiElement) -> bool {
     element.actions.iter().any(|action| action == "AXPress")
         || matches!(
@@ -122,12 +108,12 @@ fn element_consequential_label(element: &UiElement) -> Option<&str> {
     ]
     .into_iter()
     .flatten()
-    .find(|label| consequential_control_label(label))
+    .find(|label| contains_consequential_control_term(label))
     .or_else(|| {
         is_actionable_element(element)
             .then_some(element.value.as_deref())
             .flatten()
-            .filter(|label| consequential_control_label(label))
+            .filter(|label| contains_consequential_control_term(label))
     })
 }
 
@@ -171,7 +157,7 @@ fn consequential_action_confirmation_reason(
         ActionTarget::MenuPath { path } => path
             .last()
             .map(String::as_str)
-            .filter(|label| consequential_control_label(label)),
+            .filter(|label| contains_consequential_control_term(label)),
         _ => None,
     };
 
