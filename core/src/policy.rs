@@ -9,6 +9,21 @@ pub enum RiskTier {
     SensitiveOrIrreversible,
 }
 
+/// Shared vocabulary for UI controls that can trigger an external or
+/// otherwise consequential side effect. Keep this app-agnostic; callers must
+/// inspect the actual action target, not arbitrary page text.
+pub fn contains_consequential_control_term(label: &str) -> bool {
+    let words = label.split(|ch: char| !ch.is_alphanumeric());
+    const TERMS: &[&str] = &[
+        "send", "publish", "post", "submit", "delete", "remove", "trash",
+        "buy", "purchase", "pay", "transfer", "order", "confirm", "share",
+        "invite", "subscribe", "unsubscribe", "reserve", "book",
+    ];
+    words
+        .filter(|word| !word.is_empty())
+        .any(|word| TERMS.iter().any(|term| word.eq_ignore_ascii_case(term)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     Allow,
