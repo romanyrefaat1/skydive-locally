@@ -176,7 +176,7 @@ public final class VisionFallback {
                 let intersectionArea = intersection.isNull ? 0 : intersection.width * intersection.height
                 let unionArea = candidate.width * candidate.height + frame.width * frame.height - intersectionArea
                 let iouPenalty = unionArea > 0 ? 1 - intersectionArea / unionArea : 1
-                let scale = max(frame.width, frame.height, 1)
+                let scale = max(max(frame.width, frame.height), 1)
                 let centerPenalty = hypot(candidate.midX - frame.midX, candidate.midY - frame.midY) / scale
                 let sizePenalty = abs(candidate.width - frame.width) / max(frame.width, 1)
                     + abs(candidate.height - frame.height) / max(frame.height, 1)
