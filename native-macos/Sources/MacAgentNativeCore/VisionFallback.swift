@@ -342,9 +342,9 @@ public final class VisionFallback {
                         "vision.capture_image_legacy",
                         details: [
                             "request_id": requestID,
-                            "window_id": targetWin.windowID,
-                            "window_width": targetWin.frame.width,
-                            "window_height": targetWin.frame.height,
+                            "window_id": targetWin?.windowID ?? 0,
+                            "window_width": captureFrame.width,
+                            "window_height": captureFrame.height,
                             "attempt": attempt + 1,
                         ]
                     )
