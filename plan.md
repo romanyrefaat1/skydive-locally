@@ -2,139 +2,213 @@
 
 **Target branch:** `back-to-working`  
 **Baseline commit inspected:** `c629d239f689fc6e500bd3f2713e8814c386a6b2`  
-**Status:** Design and implementation plan — not yet implemented  
+**Status:** Phases 0 and 1 complete; Phase 2 (fast-path verifiability resolver) is next  
 **Working rule:** Complete one phase at a time, test it, review the diff, and commit before moving on.
 
 ---
 
+
 ## 1. Objective
 
-Make Skydive reliably understand and manage the state it is acting on. The goal is not to make the planner repeat instructions more carefully. The goal is to make the runtime expose accurate evidence, enforce valid command structures, reconcile incorrect execution assumptions when it can do so safely, and send the planner back to the screen only when a meaningful decision is needed.
+Make Skydive reliably understand and manage the state it is acting on. The goal is not to make the planner repeat instructions more carefully. The goal is to make the runtime expose accurate evidence, enforce valid command structures, track action outcomes, and return the planner to the screen only at meaningful decision boundaries.
 
 The architecture must remain generic. It must not contain special cases for chess, Excalidraw, Facebook, or any other particular website or application.
 
 The system should divide responsibilities clearly:
 
-- **Planner:** decides what the user wants, what assumptions the next step depends on, and what to do next.
-- **Command grammar and parser:** constrain the commands and argument structures the planner can emit.
-- **Executor:** dispatches native actions and records what actually happened at the execution layer.
-- **Observation manager:** obtains the right fresh evidence, using the smallest useful scope.
-- **`verify`:** checks whether the premises needed for the next planned operation are true, and deterministically reconciles them when safe.
-- **Verifier model:** optionally interprets ambiguous visual or semantic evidence. It does not execute UI actions.
-- **Orchestrator:** enforces boundaries, interruptions, persistence, retries, and task continuation consistently.
+- **Planner:** decides what the user wants, what actions to take, and when to reconsider the broader task. It does not choose or invoke action-verification mechanisms.
+- **Command grammar and parser:** constrain action, wait, and observation commands. There is no agent-facing action named `verify`.
+- **Executor:** validates targets, dispatches native actions, and invokes automatic action-level verification when a meaningful contract is available.
+- **Action verifiability resolver:** examines each proposed action in its current UI context and determines which evidence, if any, can establish its effect.
+- **Verification subsystem:** evaluates the resolver's contracts and records evidence. It is deterministic-first and does not require a model call for ordinary action checks.
+- **Observation manager:** obtains and reuses fresh evidence at the smallest useful scope.
+- **Task checkpoint verifier:** preserves the existing periodic checkpoint mechanism (for example, stopping the agent after six actions and asking it to assess whether the intended progress or goal has been achieved).
+- **Optional verifier model:** may interpret ambiguous evidence at a task checkpoint when needed. It does not classify every action, execute UI actions, or turn an unobservable effect into a confirmed one.
+- **Orchestrator:** enforces action boundaries, checkpoints, waits, interruptions, persistence, retries, and task continuation consistently.
 
-A successful dispatch is not proof that the intended UI effect occurred. Conversely, a missing immediate AX or pixel change is not proof that dispatch failed.
+Action-level verification and task-level checkpoint verification are separate:
 
-## 2. The exact meaning of `verify`
+- **Action-level verification** asks whether a specific, observable postcondition of one action occurred.
+- **Task-level checkpoint verification** asks whether the broader intended progress or goal has been achieved across multiple actions.
 
-`verify` is a **premise-validation and state-reconciliation barrier**. It is not merely a command to ask whether the last action succeeded.
+A successful native dispatch is not proof that the intended UI effect occurred. Conversely, missing AX or pixel evidence is not proof that dispatch failed.
 
-The planner emits:
 
-```text
-verify
-```
+## 2. Automatic, context-sensitive action verification
 
-It has no natural-language arguments. The runtime builds a verification request from the current task, the planner's recent plan/action context, the action ledger, the current observation, and the next-step context available at the verification boundary.
+There is no planner-facing `verify` command. Action verification is an internal executor capability: the runtime decides what can be checked, performs any justified check automatically, and records the result.
 
-### 2.1 What is a premise?
+The central rule is:
 
-A premise is a fact that must be true for the next operation to be safe and likely to work. Examples include:
+> Verifiability belongs to an action in its current UI context, not to an action type in isolation.
 
-- The intended application/window is active.
-- The screenshot and coordinate frame being used are current.
-- The crop-to-window coordinate transform is valid.
-- A target still exists and its bounds are still valid.
-- An AX target is enabled and supports the requested action.
-- The expected control, tool, menu, or input is selected/focused.
-- A dialog, menu, or transient state has reached the state the next action assumes.
-- A previous state transition has actually completed before dependent actions proceed.
-- The relevant region is visible and the observation contains enough evidence to ground the next action.
+A click is not automatically verifiable. Clicking an accessible checkbox may expose a deterministic checked-state transition; clicking an arbitrary point on an opaque canvas may expose no reliable semantic result. A drag can be verifiable when the dragged object exposes an identity and geometry, but not when the object exists only inside a custom-rendered canvas.
 
-The verifier must distinguish observable facts from assumptions. It must not invent a premise simply to produce a confident result.
+The resolver must be conservative. Incorrectly classifying an action as verifiable can make the system confidently trust a false result. Classifying an action as unavailable only leaves that individual effect unknown; the existing task checkpoint can still assess broader progress.
 
-### 2.2 Three results
+### 2.1 Resolver inputs
 
-The internal verification result should be structured, not free-form:
+Before dispatch, the resolver receives:
 
-1. **Satisfied** — every required premise is supported by current evidence.
-2. **Reconciled** — one or more premises were initially false, the runtime performed safe deterministic corrections, and a fresh check confirms they are now true.
-3. **Unresolved** — a premise is false, ambiguous, or cannot be corrected safely. Return evidence and the unresolved premise to the planner for replanning or a clarification if genuinely necessary.
+- The proposed action and its arguments.
+- The target AX ID, if one was supplied.
+- The current observation and its freshness/generation metadata.
+- The owning app/window identity and coordinate-frame metadata.
+- The target's AX role, parent/child relationships, exposed value/state, frame, enabled state, and supported actions where available.
+- A hit-test result when the action is coordinate-based.
+- The action's explicit semantic payload when one exists, such as text to enter or a requested value to set.
 
-A useful internal shape is:
+For coordinate-based actions, attempt an accessibility hit test and resolve the deepest relevant element plus its actionable ancestor. If the coordinates land on a canvas or other opaque surface with no accessible representation of the manipulated object, do not invent an object identity.
+
+The resolver must not use application names, website names, hardcoded screen coordinates, or special natural-language phrases. It should not call an LLM to decide whether an action is verifiable.
+
+### 2.2 Verifiability classes
+
+The resolver returns one of three availability classes:
+
+1. **Semantic** — a deterministic property or relationship can establish the specific expected postcondition. Examples: a checkbox becomes checked, a text field contains the requested text, or an accessible object's frame moves to the requested destination.
+2. **Effect-only** — the runtime can detect a relevant scoped change, but that evidence cannot establish the intended semantic result. A localized screenshot diff may prove that pixels changed; it does not by itself prove that the correct canvas object moved.
+3. **Unavailable** — there is no reliable, sufficiently scoped observation contract for the individual action. Do not capture screenshots or poll merely to manufacture a result.
+
+A candidate visual contract is useful only when the runtime can identify a relevant region and the result will add evidence. A generic full-screen pixel change is not a semantic postcondition and must never be reported as one.
+
+### 2.3 Internal verification contract
+
+When a meaningful check exists, the resolver creates an internal contract. The contract is not generated by the planner and is not a command the planner can invoke.
+
+A contract should contain, as appropriate:
+
+- Action ID and action type.
+- Stable target identity and owning window identity.
+- Verification method: AX property/state, AX geometry/relationship, native state, or scoped visual change.
+- The exact property or region to inspect.
+- Baseline value or evidence reference.
+- Expected postcondition, including tolerance where geometry is involved.
+- Observation scope and coordinate-frame generation.
+- A bounded evaluation/settling policy.
+- Evidence references and the reason this method is considered adequate.
+
+The contract must describe what the runtime can actually establish. For example, if a generic button exposes no post-action state or identifiable destination, the runtime must not invent an expected outcome merely because the AX role is `button`.
+
+### 2.4 Action outcome states
+
+Keep native dispatch state separate from verification state.
+
+Suggested internal types (adapt them to existing repository conventions):
 
 ```rust
-enum PremiseStatus {
-    Satisfied,
-    Reconciled,
-    Unresolved,
+enum DispatchStatus {
+    Accepted,
+    Rejected,
+    Failed,
+    Unknown,
 }
 
-struct PremiseVerificationResult {
-    status: PremiseStatus,
-    checks: Vec<PremiseCheck>,
-    repairs: Vec<ReconciliationRecord>,
-    observation: ObservationReference,
+enum VerificationAvailability {
+    Semantic,
+    EffectOnly,
+    Unavailable,
+}
+
+enum ActionVerificationStatus {
+    Confirmed,
+    EffectObserved,
+    NotObserved,
+    Unavailable,
+    Indeterminate,
 }
 ```
 
-The final types should be designed around existing repository types; this is illustrative, not an instruction to copy these definitions verbatim.
+Meanings:
 
-### 2.3 What may be corrected deterministically?
+- **Confirmed:** the contract's specific expected postcondition was observed.
+- **EffectObserved:** relevant evidence changed, but it does not establish the intended semantic result.
+- **NotObserved:** a valid contract was evaluated, but its expected postcondition was not detected within the bounded check. This is not proof that dispatch failed.
+- **Unavailable:** no meaningful action-level contract could be produced.
+- **Indeterminate:** a contract existed, but evidence capture failed, became stale, or conflicted.
 
-The runtime may correct operational state only when the intended correction is unambiguous and safe. Candidate examples:
+Do not collapse these into a boolean success/failure value. Do not automatically retry an action because it is `NotObserved`, `Unavailable`, or `Indeterminate`.
 
-- Refresh a stale AX snapshot.
-- Re-capture a stale screenshot or crop.
-- Recompute coordinate transformations from a fresh capture.
-- Wait for a known transition to settle.
-- Restore focus to the already-identified intended application/window when doing so is safe.
-- Re-resolve a stale target from current accessibility data when identity is unambiguous.
-- Focus a known editable element when the plan requires it and the target is unambiguous.
-- Bring a known off-screen target into view only when the runtime can do so using its observed geometry and without changing the user's intended context.
+### 2.5 Generic action-to-contract rules
 
-The runtime must **not** guess semantic intent or perform arbitrary UI mutations to force a premise to become true. For example, it must not guess which chess piece the user intends to move, guess a drawing tool from an ambiguous toolbar, repeatedly click a control that might toggle state, or silently substitute a different target.
+Use generic target capabilities and action semantics, not application-specific branches.
 
-If the intended correction is not deterministic, return `Unresolved` and let the planner decide.
+| Action and current target | Candidate contract | Important limitation |
+|---|---|---|
+| Click an accessible checkbox | Compare its checked state before and after | Confirm only the expected state transition |
+| Click an accessible radio button | Compare selected state | A click on an already-selected radio may have no state transition |
+| Click a link | Compare exposed URL/document/window identity when available | A generic tree change alone may only be effect evidence |
+| Click a generic button | Inspect exposed state or a uniquely identifiable result if one exists | Do not assume every button has a predictable semantic postcondition |
+| Type into an accessible text field | Compare the exposed value with the requested text | Handle secure fields without retaining/logging secret contents |
+| Drag an accessible movable element | Compare the same element's frame/position with the intended destination | Require stable identity and a meaningful geometry property |
+| Drag an accessible window | Compare the same window's frame | Do not infer success from unrelated screen movement |
+| Drag on an opaque canvas | Usually no semantic AX contract; a scoped visual change may be effect-only | A pixel change does not prove the correct object moved |
+| Scroll an exposed scroll container | Compare scroll offset or visible-child range | Use the relevant container, not a full-screen diff |
+| Keyboard action | Inspect a known affected state/property where exposed | Generic keypresses may have no inferable postcondition |
 
-### 2.4 Role of a smaller verifier model
+These are candidate rules, not unconditional classifications. The same action can receive different classifications depending on its target and current observation.
 
-Use deterministic checks first. A verifier model is an optional second-stage evidence interpreter for premises that cannot be established from AX, native state, geometry, or pixel measurements alone.
+### 2.6 Execution and cost policy
 
-Its input should be compact and structured:
+For each action:
 
-- User task and relevant recent planner context.
-- Premise/action context available at the `verify` boundary.
-- Before/after or current scoped image evidence.
-- Relevant AX state and target metadata.
-- Deterministic checks already performed and their results.
+1. Resolve the target and inspect its current capabilities.
+2. Generate zero or more truthful contracts.
+3. Reuse fresh AX/native/screenshot evidence already available as the baseline.
+4. Capture a new baseline only when a selected contract requires one and no adequate fresh evidence exists.
+5. Dispatch the action.
+6. Evaluate the contract using the cheapest adequate observation.
+7. Record dispatch and verification outcomes independently.
+8. Return the outcome in ordinary execution feedback.
 
-Its output must use a strict schema and distinguish `satisfied`, `not_satisfied`, and `uncertain`, with evidence references. It must not issue mouse/keyboard commands or claim that a premise was repaired. Only the runtime performs deterministic reconciliation.
+Do not make action verification mean unconditional screenshot capture. Prefer direct AX/native property reads for semantic contracts. Use a scoped screenshot only when an effect-only visual contract is useful and the region is grounded. Do not make a VLM call for ordinary action checks.
 
-Do not load another model by default. First implement the verifier interface and benchmark the existing VLM. Then test whether a smaller dedicated model improves latency, memory use, and accuracy enough to justify model switching or concurrent residency.
+Do not repeatedly poll without evidence of an in-flight transition or an explicit wait request. Use only bounded settling when there is a concrete reason to expect a delayed state update. Reuse fresh observations instead of recapturing them.
 
-## 3. Automatic action outcome tracking is separate from `verify`
+If no reliable contract exists, record `Unavailable` and continue according to the normal execution/checkpoint policy. Do not turn lack of observability into failure, and never blindly replay a potentially non-idempotent action.
 
-The executor still needs to track every dispatched action. That is runtime instrumentation, not the meaning of the planner's `verify` command.
+### 2.7 Zero-redundancy call budget
+
+To prevent verification from introducing latency creep on normal tasks, every action category must obey this hard call budget:
+
+| Action category | AX reads | Screenshot captures | VLM turns | Verification outcome |
+|---|---|---|---|---|
+| Non-UI (`reply`, `ask`, `remember`) | 0 | 0 | 0 | `NotApplicable` |
+| AX-verifiable (`type` on AX input, `open`/`open_url`, `open_folder`, movable AX element) | Reuse post-action snapshot (0 extra if fresh) | **0** | 0 | `Confirmed` / `NotObserved` |
+| Intermediate script step (e.g. tool select before `drag`, `click` before `type`) | 0 extra polling | **0** (defer to script boundary/checkpoint) | 0 | `Unavailable` / `EffectObserved` |
+| Opaque canvas / unidentifiable coordinate click or drag | 0 extra polling | **0 new captures** (only diff if a `screenshot mark` baseline already exists) | 0 | `EffectObserved` / `Unavailable` |
+| Explicit `screenshot region ...` / `check visual ...` | Existing only | 1 scoped crop (already requested) | 1 (existing checkpoint) | Ground truth for the preceding batch |
+
+Do **not** add an AX poll, screenshot capture, or VLM turn that isn't required by an explicit, grounded contract.
+
+
+## 3. Action ledger and outcome feedback
+
+The executor must track every dispatched action, whether or not the resolver found a verification contract. This is runtime instrumentation, not a planner command.
 
 For every action, record at least:
 
 - Action ID and type.
-- Target and coordinate frame, if applicable.
+- Target identity and coordinate frame, if applicable.
 - Relevant before-observation reference.
 - Native dispatch acknowledgement/error.
-- Post-dispatch AX/pixel/native evidence.
-- Whether the intended effect is confirmed, not observed, or uncertain.
+- Verification availability class and selected contract, if any.
+- Post-dispatch AX/native/visual evidence actually collected.
+- Action verification status and evidence references.
+- Whether the specific intended postcondition was confirmed, only an effect was observed, not observed, unavailable, or indeterminate.
 
-Do not equate these concepts:
+Keep these concepts distinct:
 
 - `dispatched`: the native bridge accepted/executed the input operation.
-- `effect_observed`: there is evidence the UI changed.
-- `intended_effect_confirmed`: the evidence supports the specific expected outcome.
+- `effect_observed`: evidence indicates a relevant UI change.
+- `intended_effect_confirmed`: the evidence supports the specific expected postcondition.
 
-A dispatched action with no detectable change must not automatically become a definitive task failure. It should be marked uncertain/not observed, the state should be refreshed, and the planner should receive the evidence needed to decide whether to inspect, verify premises, or replan. Never blindly repeat a potentially non-idempotent action.
+A dispatched action with no detectable change must not automatically become a definitive task failure. An unavailable contract must not be treated as a failed action. Never blindly repeat a potentially non-idempotent action.
 
-The current 300 ms pointer-change test in `core/src/executor.rs` is too weak as a universal definition of success. It must be replaced with action-aware, bounded evidence collection and explicit uncertainty. Do not merely increase the timeout and keep the same binary success/failure assumption.
+Expose compact, structured outcomes to the planner in normal execution feedback. The planner should not have to issue a separate command to retrieve them. The existing task checkpoint may use the accumulated action ledger and current observation to assess broader progress.
+
+Keep the rich internal enums (`ActionOutcome`, `VerificationContract`, `DispatchStatus`, `ActionVerificationStatus`) inside the ledger, traces, and tests. Translate them into terse, action-oriented facts for the model (for example, `typed "API" (confirmed)` or `dragged 150,300->300,400 (no AX change)`) — never leak raw enum jargon such as `ActionVerificationStatus::Unavailable` into prompts, which causes local quantized models to hesitate or waste extra VLM turns re-checking completed work.
+
 
 ## 4. Unified wait model; remove `watch`
 
@@ -153,14 +227,16 @@ wait region X1 Y1 X2 Y2 TIMEOUT_SECONDS
 
 ### 4.1 Semantics
 
-- `wait N`: sleep for the requested duration, then enter the verification/observation boundary.
-- `wait full_screen`: wait for a relevant display change, then refresh and verify. Preserve interruption, user-update, and persistent-session behavior currently supported by `watch`.
-- `wait focused_app`: wait for a relevant change in the active application, then refresh and verify.
-- `wait region ...`: compare pixels in the specified normalized region, wake on change or timeout, then verify the resulting state.
+- `wait N`: sleep for the requested duration, then return through the normal observation/planning boundary.
+- `wait full_screen`: wait for a relevant display change, then refresh the requested observation. Preserve interruption, user-update, and persistent-session behavior currently supported by `watch`.
+- `wait focused_app`: wait for a relevant change in the active application, then refresh the focused-app observation.
+- `wait region ...`: compare pixels in the specified normalized region, wake on change or timeout, then return the resulting observation.
 
-Every wait is a **planning boundary**: stop the current script, carry the wait result and observation context into the orchestrator, perform the required verification/observation work, and then return to the planner. Do not let the model continue executing later script lines against state that changed while it was waiting.
+Every wait is a **planning boundary**: stop the current script, carry the wait result and fresh observation context into the orchestrator, and then return to the planner. Do not let the model continue executing later script lines against state that changed while it was waiting.
 
-The user specifically wants every wait type to trigger the same verifier handoff, not only `watch`. A wait timeout is also a meaningful result; report timeout explicitly and let the planner decide what to do. Do not treat timeout as proof that nothing happened.
+A wait does not invoke an agent-facing verification command and does not repeat every previous action check. Action-level contracts are evaluated by the executor when their actions run. At a wait boundary, refresh the requested observation and run a task checkpoint only when the existing checkpoint policy says one is due or the orchestration policy explicitly requires it.
+
+A wait timeout is a structured result; report it explicitly and let the planner decide what to do. Do not treat timeout as proof that nothing happened.
 
 ### 4.2 Pixel change is only a wake-up signal
 
@@ -172,8 +248,7 @@ For event-driven and region waits:
 2. Wait for a change or timeout.
 3. Apply a bounded stability/debounce check (consecutive sufficiently similar frames or a well-defined settle signal).
 4. Capture the stable current observation.
-5. Run premise verification using that evidence.
-6. Return to the planner with the wait result, observation, and verification outcome.
+5. Return the wait result and observation to the planner; run a task-level checkpoint only if due.
 
 Stability thresholds and sample counts must be measured and configurable. Avoid expensive repeated full-resolution captures when a small region or native screen-change generation is enough.
 
@@ -207,6 +282,7 @@ A known region should be reused only while its window identity and geometry rema
 
 The planner should request the smallest scope that can establish the relevant premise or outcome. For a board/canvas-like UI, the initial observation can establish a region and later observations can reuse it without application-specific rules.
 
+
 ## 6. XGrammar and command contracts
 
 The existing `build_action_grammar()` dynamically constrains observed AX IDs and target numbers. Keep that foundation, but make the grammar a genuine enforcement layer rather than just a loose syntax hint.
@@ -227,52 +303,51 @@ Avoid independently maintaining subtly different copies in the parser, prompt, E
 
 ### 6.2 Grammar should enforce
 
-- `verify` is a no-argument statement.
+- There is no planner-facing `verify` statement; it must not be emitted or accepted as an executable command.
 - `watch` is no longer emitted or accepted after migration.
 - Every `wait` variant has valid arguments and well-defined scope.
 - A screenshot scope is mandatory; bare `screenshot` is invalid.
 - Coordinates are syntactically restricted to the supported normalized range 0–1000 (the current `coordinate` rule allows values up to 9999 and needs correction).
 - AX IDs and target numbers are from the current observation only.
 - Invalid argument combinations are rejected before execution.
-- Verification boundaries stop streaming before later actions can run.
+- Wait and checkpoint boundaries stop streaming before later actions can run.
 
-### 6.3 Verification requirements in grammar
+### 6.3 Verification is a runtime policy, not a grammar command
 
-The model should almost always use `verify` when the next step relies on uncertain or state-dependent premises. This must not be implemented as a simplistic rule that forces `verify` after every primitive action.
+The grammar must not ask the planner to choose an action verification method or emit verification arguments. The action verifiability resolver uses the current action, target, and observations to generate internal contracts.
 
-Define action classes and verification policies, then generate grammar constraints for the cases that are mechanically knowable. Examples:
+The runtime decides whether the available evidence supports a semantic check, an effect-only check, or no action-level check. The planner receives the outcome through normal execution feedback.
 
-- A state-dependent action sequence must pass through a verification boundary before dependent actions execute.
-- A wait automatically creates a verification boundary; a redundant adjacent `verify` should not be required.
-- An action batch may contain several operations when their preconditions are already established and remain valid, but it must verify before relying on a state transition that could invalidate those premises.
-- High-impact or irreversible actions require their own explicit precondition verification and existing confirmation safeguards.
-- Pure replies and operations that do not depend on UI state do not need `verify`.
-
-XGrammar can constrain the shape and placement of commands. It cannot determine whether a visual premise is true, whether coordinates represent the intended object, or whether the application has completed a semantic transition. Those require runtime evidence and, where needed, the verifier model.
+XGrammar can constrain command shape and dynamic target IDs. It cannot determine whether a visual premise is true, whether coordinates represent the intended object, or whether an application has completed a semantic transition. Those require runtime evidence and, for broader task progress, the existing task checkpoint mechanism.
 
 Do not create a giant app-specific grammar. Use typed action metadata, observed target constraints, and a small number of generic state/effect classes.
+
 
 ## 7. Remove prompt contradictions and teach capabilities, not magic words
 
 The current local prompt includes contradictory or unsupported directions, including:
 
 - It says there is no `done` command even though the parser implements `done`.
-- It tells the model to use `verify` although the current command catalogue does not implement it.
+- It tells the model to use `verify` even though verification is now automatic runtime behavior and must not be an agent command.
 - It gives examples of bare `screenshot` while elsewhere requiring a scoped screenshot.
 - It tells the model to use `watch` for games/ongoing tasks even when the user explicitly asks for pixel-diff waiting.
 - It describes `wait`, `watch`, and screenshot checkpoint behavior inconsistently.
-- Some instructions use `check visual` / `check ax` as verification while the intended new `verify` semantics are different.
+- Some instructions use `check visual` / `check ax` as verification while the intended architecture has automatic action contracts and separate task checkpoints.
 
 After the runtime contract is implemented, regenerate the prompt from the canonical command specification. Keep it short and hierarchical:
 
 1. What the agent can observe.
 2. Available command signatures and their precise semantics.
-3. When to use `verify` based on premises and dependencies.
-4. How waits behave and what gets returned after them.
-5. Screenshot scope rules.
-6. Safety and confirmation rules.
+3. How action outcomes are reported automatically.
+4. How the existing periodic task checkpoint works and what it asks the agent to assess.
+5. How waits behave and what observations are returned afterward.
+6. Screenshot scope rules.
+7. Safety and confirmation rules.
 
-Use examples that illustrate general behavior. Do not accumulate another long list of application-specific or repetitive prohibitions. Remove `check visual` and `check ax` if the unified design makes them redundant; otherwise explicitly distinguish their semantics from `verify`. Do not retain two competing verification mechanisms without a demonstrated need.
+Teach the planner that action-level evidence is collected automatically when reliable contracts exist. The planner must not emit `verify`, choose AX versus screenshot verification arguments, or assume that an unavailable action contract means the action failed. It should use the reported evidence and the normal checkpoint feedback to decide what to do next.
+
+Use examples that illustrate general behavior. Do not accumulate another long list of application-specific or repetitive prohibitions. Remove `check visual` and `check ax` if the unified design makes them redundant; otherwise define their distinct observation role and avoid overlapping action-verification semantics.
+
 
 ## 8. Unify orchestration and streaming behavior
 
@@ -281,45 +356,55 @@ The current repository has two UI-TARS execution paths:
 - `run_task_loop()` in `core/src/loop_runner.rs`.
 - `run_ui_tars_task()` in `core/src/ui_tars.rs`.
 
-They currently handle waits, failures, checkpoints, and continuation differently. The new verifier and wait semantics must not be implemented twice.
+They currently handle waits, failures, checkpoints, and continuation differently. The new automatic action-verification and wait semantics must not be implemented twice.
 
 Introduce shared services/state for:
 
 - Action ledger and dispatch/effect evidence.
+- Action verifiability resolver and internal verification contracts.
+- Bounded contract evaluation.
 - Observation scope and fresh evidence references.
-- Premise verification and reconciliation.
+- Task-level checkpoint evaluation using the existing checkpoint cadence.
 - Wait scheduling/results.
-- Verification policy and pending boundary state.
 
 Either route both execution paths through the same shared coordinator or consolidate them where appropriate after understanding their differences. Do not force a risky wholesale rewrite before tests demonstrate equivalent behavior.
 
-Streaming is a critical correctness boundary. When the model emits `verify` or any `wait` command:
+Streaming is a critical correctness boundary:
 
-- Stop consuming/executing later script lines.
+- Action contracts are resolved and evaluated inside the execution path; they are not emitted as planner commands or streaming boundaries.
+- When the model emits a `wait` command, stop consuming/executing later script lines.
+- When the existing action-count/task checkpoint becomes due, stop the stream, gather the checkpoint observation and action ledger, and run the existing task-level completion/progress assessment.
 - Preserve unexecuted lines only if the continuation model can safely re-evaluate them; never blindly replay them after a state change.
-- Run verification/wait orchestration.
-- Send the result and fresh observation to the planner.
-- Let the planner decide the next actions.
+- Return structured action outcomes, wait results, and checkpoint findings to the planner.
+- Let the planner decide the next actions using current evidence.
 
-The existing stream executor currently stops early for some checkpoints but not consistently for all wait forms. Add regression tests for every command and both text/hosted-tool modes.
+The existing stream executor currently stops early for some checkpoints but not consistently for all wait forms. Add regression tests for every wait command, checkpoint boundary, and both text/hosted-tool modes.
 
 Preserve interruption, persistent activity/session resumption, user updates, and timeout semantics currently handled by the watch path.
 
-## 9. Action verification and the 300 ms problem
+
+## 9. Replace the 300 ms binary action check with contract-based evaluation
 
 Replace the current binary pointer-action postcondition check that waits only 300 ms for a screen-change generation and otherwise relies on an AX diff.
 
 The new behavior should:
 
 - Record native dispatch success/error separately.
-- Use action-type-aware evidence collection.
-- Allow bounded settling and delayed observations.
+- Run the action verifiability resolver against the current target and observation before dispatch.
+- Select a semantic, effect-only, or unavailable result based on actual target capabilities and action context.
+- Reuse fresh pre-action evidence; do not capture a new screenshot unless a selected contract needs one.
+- Evaluate a semantic contract against the specific expected property, not against a generic screen change.
+- Treat a scoped pixel difference as `EffectObserved` at most unless an independent check establishes the intended semantic outcome.
+- Allow bounded settling only when there is evidence of an in-flight transition or a concrete expected delayed update.
 - Recognize that canvas/custom-rendered interfaces may not expose useful AX changes.
-- Avoid treating unchanged pixels as proof of failure when the action may have been accepted but its result is not observable yet.
-- Mark ambiguous results as uncertain and escalate to fresh scoped observation / planner verification rather than blindly retrying.
+- Mark a missing or ambiguous result as `NotObserved`, `Unavailable`, or `Indeterminate`, as appropriate; none of these alone proves dispatch failure.
 - Never claim an intended semantic result based only on a generic screen change.
+- Never automatically retry a potentially non-idempotent action because its result was not observed.
 
-`verify` does not replace this automatic instrumentation. The two systems interact: automatic action tracking supplies evidence to the premise verifier and planner, while `verify` checks whether the world is in the state needed for the next step.
+The action ledger supplies these results to normal planner feedback and to the existing task checkpoint. The checkpoint can assess a broader canvas or task result even when individual primitive actions were not semantically verifiable.
+
+Do not increase the old 300 ms timeout and retain the same binary success/failure assumption. The important change is the contract and evidence model, not a larger polling window.
+
 
 ## 10. Implementation phases
 
@@ -329,48 +414,52 @@ Each phase must end with tests passing, a reviewed `git diff`, and a dedicated c
 
 **Files likely involved:** `core/src/executor.rs`, `core/src/script.rs`, `core/src/ui_tars.rs`, `core/src/loop_runner.rs`, `core/tests/*`.
 
+**Status:** Complete. The focused `phase0_regression_fixtures` integration test passed 7/7 on the user's Mac. The full unit suite retained the same eight pre-existing failures recorded in `core/tests/phase0_baseline.md`; the build succeeded. These fixtures characterize current behavior and are not evidence that the runtime problems have already been fixed.
+
+Completed work includes:
+
+- Confirmed the `back-to-working` branch and recorded the baseline test/build status.
+- Added focused regression fixtures for delayed pointer updates, canvas-like changes without AX diffs, no-op input, action continuation after failure, intermediate-frame wait behavior, wait/watch continuation, and local/hosted grammar parity.
+- Documented baseline failures separately from newly introduced regressions.
+
+**Exit criteria:** Baseline behavior and known pre-existing failures are recorded; targeted characterization fixtures pass.
+
+### Phase 1 — Define canonical action, verification, and state contracts
+
+**Files changed:** `core/src/action_verification.rs`, `core/src/command_spec.rs`, `core/src/lib.rs`, `core/src/script.rs`, `core/src/ui_tars.rs`, `core/tests/phase1_contracts.rs`.
+
+**Status:** Complete. All 9/9 `phase1_contracts` tests pass (after rejecting bare `screenshot element` / `screenshot region` missing arguments), and `--lib` remains at the exact **76 passed / 8 failed** baseline with zero new regressions. `core/src/executor.rs`, `core/src/loop_runner.rs` (`MAX_CHECKPOINT_ACTIONS`), `core/src/schema.rs` (legacy `ActionResult`), and the native Swift bridge remain untouched.
+
+Completed work includes:
+
+- Added `VerificationAvailability`, `VerificationMethod`, `ActionVerificationStatus`, `DispatchStatus`, `CoordinateFrame`, `WindowIdentity`, `AccessibilityCapabilities` (strictly mirroring `UiElement`'s exposed fields), `TargetIdentity`, `ObservationReference`, `ExpectedPostcondition`, `VerificationContract` (capping `ScreenshotRegionDiff` at `EffectObserved`), `VerificationRuleInput`, `ActionOutcome`, `VerificationBoundaryPolicy`, and typed `WaitSpec` / `WaitOutcome` (`0.1–2.0s` fixed, `30s` default / `1–120s` region).
+- Added `CANONICAL_COMMANDS` in `core/src/command_spec.rs` as the single source of truth for allowlist validation, syntax reference, XGrammar (`0..=1000` coordinate rule), and hosted tool parity (including `wait_diff`, with no `verify` command).
+- Rejected bare `screenshot` (plus missing-arg `screenshot element` / `screenshot region`) in parser, `is_special_screenshot_command`, grammar, and hosted tools while retaining legacy aliases during migration.
+- Replaced the prompt instruction telling the model to emit `verify` with a note that action outcomes are collected automatically, and updated example 5 from bare `screenshot` to `screenshot focused_app`.
+
+**Exit criteria:** Met. Every action outcome and verification status has one documented meaning; internal contracts are separate from planner commands; invalid command structures are rejected; local XGrammar and hosted tools expose equivalent capabilities.
+
+### Phase 2 — Implement the fast-path action verifiability resolver (Rust only, 0 new captures)
+
+**Files likely involved:** `core/src/action_verification.rs` (pure resolver + evaluator), `core/src/script.rs`, `core/src/executor.rs`, and tests.
+
+**Hard latency guardrail:** Phase 2 adds **zero** new `capture_ocr` IPC calls and **zero** extra `GetSnapshot` polls. It reuses only the snapshot already captured around execution and any existing `screenshot mark` baseline. It replaces `soft_unverified_press` and `soft_unverified_type` string-matching workarounds in `script.rs` with structured `ActionOutcome` handling, and translates outcomes into terse, model-friendly feedback (never leaking enum names).
+
 Tasks:
 
-- Confirm branch and clean working tree.
-- Run the existing Rust test suite and build; record baseline failures separately.
-- Add focused tests reproducing delayed pointer UI updates (>300 ms), canvas-like actions with no AX diff, no-op input, a wait that sees an intermediate animation frame, screenshot scope parsing, and wait/watch continuation.
-- Add tests showing that a failed postcondition does not cause an automatic duplicate action.
-- Add tests for local grammar and hosted-tool parity.
+- Resolve AX targets and actionable ancestors from current observations.
+- Implement coordinate hit testing against the current accessibility tree where possible.
+- Inspect generic target capabilities: role, state/value, enabled/actions, parent/child identity, geometry, window/process ownership, and freshness.
+- Generate semantic contracts only when the expected postcondition is mechanically meaningful.
+- Generate effect-only visual contracts only when the relevant region is grounded and the resulting evidence is useful; otherwise return unavailable.
+- Implement generic action rules for click, type, drag, scroll, and keyboard actions without app-specific branches.
+- Reuse fresh pre-action evidence; capture a baseline only when required by a selected contract.
+- Evaluate contracts after dispatch using the cheapest adequate observation and bounded settling.
+- Keep `Confirmed`, `EffectObserved`, `NotObserved`, `Unavailable`, and `Indeterminate` distinct.
+- Ensure no contract failure or missing evidence automatically triggers a duplicate action.
+- Add tests proving that identical action types can receive different classifications for different targets/contexts.
 
-**Exit criteria:** Tests reproduce the current failures or explicitly document why a case requires a native integration test. Baseline build/test status is recorded.
-
-### Phase 1 — Define the canonical command and state contracts
-
-**Files likely involved:** `core/src/ui_tars.rs`, `core/src/script.rs`, and shared schema/types.
-
-Tasks:
-
-- Define typed `verify`, `wait`, and screenshot-scope commands.
-- Define generic action effect/verification classes and premise/result enums.
-- Specify exact `wait` timeout and interruption behavior.
-- Remove bare screenshot from the intended grammar; make all screenshot scopes explicit.
-- Make coordinate grammar enforce 0–1000.
-- Introduce a canonical command specification from which parser/reference/grammar/hosted schemas can be generated or validated.
-- Keep `watch` temporarily as a deprecated migration alias only if needed to keep existing tests/sessions working; do not expose it to the model once migration is active.
-- Add parser, grammar, hosted schema, and round-trip tests.
-
-**Exit criteria:** Every command has one documented meaning; invalid structures are rejected; local XGrammar and hosted tools expose equivalent capabilities.
-
-### Phase 2 — Implement the premise verifier and safe reconciliation layer
-
-**Files likely involved:** new verifier module plus `executor.rs`, schema, and tests.
-
-Tasks:
-
-- Define `VerificationRequest`, `PremiseCheck`, `ReconciliationRecord`, and `VerificationResult` using existing repository conventions.
-- Build requests from task context, planner/action context, action ledger, observation scope, and current AX/native state.
-- Implement deterministic checks first: foreground app/window identity, snapshot freshness, target identity/bounds/enabled/action support, coordinate-frame freshness, focus/selection state where exposed, and observation adequacy.
-- Implement only safe, deterministic repairs. Each repair must be logged and followed by a fresh check.
-- Return `Satisfied`, `Reconciled`, or `Unresolved`.
-- Add a verifier-model interface for ambiguous visual/semantic premise interpretation, but keep it disabled or use the existing VLM for the first benchmark.
-- Ensure verifier model cannot dispatch actions.
-
-**Exit criteria:** Unit/integration tests prove the verifier never claims an unobserved premise, never silently guesses, and only reports `Reconciled` after a confirming re-check.
+**Exit criteria:** Tests prove the resolver is context-sensitive, never invents target identity or semantic postconditions, never treats generic pixel changes as semantic confirmation, records unavailable/indeterminate outcomes without retrying actions, and asserts `capture_ocr` / `GetSnapshot` call counts do not increase on AX-only or multi-step canvas scripts.
 
 ### Phase 3 — Replace `watch` with unified wait boundaries
 
@@ -379,16 +468,29 @@ Tasks:
 Tasks:
 
 - Implement `wait N`, `wait full_screen`, `wait focused_app`, and `wait region ... timeout`.
-- Route every wait through one wait coordinator and one verification handoff.
+- Route every wait through one wait coordinator and one observation return path.
 - Reuse existing screen-change primitives where suitable.
-- Add stable-frame/debounce logic after event/pixel changes.
+- Add bounded stable-frame/debounce logic after event/pixel changes inside the *requested crop region only* (no repeated full-screen captures); keep fixed `wait` free of AX/screenshot calls.
 - Preserve user interruption, user updates, session resumption, and bounded/infinite wait policy.
 - Make timeout a structured result returned to the planner.
+- Do not rerun all previous action contracts at a wait boundary; only perform due/pending bounded work and refresh the requested observation.
 - Migrate and then remove `watch`; remove `wait diff` alias after compatibility tests pass.
 
-**Exit criteria:** Every wait variant stops script execution, observes the correct scope, verifies the resulting premises, and resumes the planner exactly once. No action after a wait runs prematurely.
+**Exit criteria:** Every wait variant stops script execution, returns the correct fresh observation and wait result, and resumes the planner exactly once. No action after a wait runs prematurely.
 
-### Phase 4 — Make observation scopes explicit and reusable
+### Phase 4 — Minimal native Swift AX sensor enrichment (highest accuracy ROI)
+
+**Files likely involved:** `MacAgentNative` `AccessibilityObserver.swift`, `core/src/schema.rs` (`UiElement`), `core/src/action_verification.rs` (`AccessibilityCapabilities`).
+
+Tasks:
+
+- Extend `AccessibilityObserver.swift` and `UiElement` with only the smallest high-leverage optional fields: `is_checked: Option<bool>` and `is_selected: Option<bool>` (plus `ax_window_id` only if multi-window identity proves necessary).
+- Feed those fields straight into `AccessibilityCapabilities` and Phase 2's existing resolver — no new Rust architecture or extra screenshot captures required.
+- Avoid a broad Swift bridge rewrite.
+
+**Exit criteria:** Checkboxes, toggles, radio buttons, and active tabs upgrade from `Unavailable` / `EffectObserved` to zero-screenshot semantic `Confirmed`.
+
+### Phase 5 — Make observation scopes explicit and reusable
 
 **Files likely involved:** `loop_runner.rs`, `ui_tars.rs`, screenshot capture helpers, bridge/snapshot types.
 
@@ -399,99 +501,123 @@ Tasks:
 - Add persistent observation scope and crop coordinate transforms.
 - Invalidate/recompute scopes when window identity or geometry changes.
 - Ensure a wait returns a fresh image/snapshot at the requested scope without requiring a redundant screenshot command.
+- Allow internal action contracts to reuse an existing fresh scoped observation when its identity and generation still match.
 - Prefer the smallest relevant crop when the scope is known and valid.
 
-**Exit criteria:** The model cannot request an implicit screenshot scope; repeated scoped observations do not accidentally fall back to full-app captures; coordinate mapping survives crop/re-observation tests.
+**Exit criteria:** The model cannot request an implicit screenshot scope; repeated scoped observations do not accidentally fall back to full-app captures; coordinate mapping survives crop/re-observation tests; automatic action checks do not cause unnecessary full-screen captures.
 
-### Phase 5 — Integrate `verify` into planning, streaming, and execution
+### Phase 6 — Integrate automatic action verification with checkpoints and execution
 
-**Files likely involved:** both execution paths, streaming parser, planner handoff, UI-TARS grammar and hosted tools.
-
-Tasks:
-
-- Make `verify` a real no-argument command in local grammar/parser and hosted tools.
-- Stop the stream at `verify` before any subsequent action executes.
-- Invoke the shared premise verifier and return structured results plus fresh relevant evidence.
-- Define a verification policy: mandatory, optional, and unnecessary cases based on action dependencies/effect classes, not arbitrary application names or keyword matching.
-- Make waits automatically invoke the same verification service, so a separate `verify` immediately after a wait is redundant.
-- Require premise verification before dependent actions when the previous action may have changed the state those actions rely on.
-- Require verification before irreversible/high-impact actions while retaining existing confirmation controls.
-- Ensure `done` after UI modifications is gated by the appropriate completion/evidence checks.
-- Ensure unresolved premises return to the planner, never to a blind retry loop.
-
-**Exit criteria:** Tests prove verification boundaries prevent dependent actions from running early, and the planner receives enough evidence to replan without duplicating completed actions.
-
-### Phase 6 — Unify paths, remove contradictions, and tune performance
+**Files likely involved:** both execution paths, executor, action ledger, checkpoint orchestration, UI-TARS grammar and hosted tools.
 
 Tasks:
 
-- Route both `run_task_loop()` and `run_ui_tars_task()` through shared verification/wait/observation components or document and test any intentional difference.
-- Remove old `check visual`/`check ax` forms if no longer needed; otherwise define their distinct role and avoid overlapping semantics.
-- Generate prompt instructions from the canonical command contract.
-- Remove stale `watch`, bare screenshot, unsupported `verify` wording, false `done` wording, and contradictory examples.
+- Invoke the shared resolver/evaluator inside the executor for every action.
+- Ensure both text and hosted-tool actions use the same action metadata and contract evaluation.
+- Return compact structured action outcomes through normal execution feedback.
+- Preserve the existing periodic action-count checkpoint and make its job explicitly task-level: assess whether the intended progress/goal has been achieved, not retroactively claim every primitive action was verified.
+- At a checkpoint, provide the current scoped observation, relevant action ledger entries, and unresolved/unavailable action outcomes.
+- Use the verifier model only when deterministic checkpoint evidence is insufficient and a model interpretation is justified.
+- Keep wait boundaries and task checkpoints distinct; a wait does not silently become an expensive VLM checkpoint unless policy says one is due.
+- Ensure `done` after UI modifications is gated by the existing completion/evidence checks.
+- Ensure unresolved or unavailable action outcomes return to normal planning, never to a blind retry loop.
+- Remove any remaining agent-facing `verify` tool, parser form, grammar rule, and prompt examples.
+
+**Exit criteria:** Tests prove action-level checks happen automatically when valid contracts exist, unavailable actions do not cause false failures, the existing checkpoint still assesses multi-step progress, and neither execution path duplicates completed actions.
+
+### Phase 7 — Unify paths, remove contradictions, cut over legacy types, and tune performance
+
+Tasks:
+
+- Route both `run_task_loop()` and `run_ui_tars_task()` through shared action-verification, wait, observation, and checkpoint components or document and test any intentional difference.
+- Remove old `check visual`/`check ax` forms if no longer needed; otherwise define their distinct observation role and avoid overlapping action-verification semantics.
+- Generate prompt instructions from the canonical command/action contract.
+- Remove stale `watch`, bare screenshot, temporary screenshot syntax aliases (`coordinates`, `dom item`), agent-facing `verify`, false `done` wording, and contradictory examples.
+- Migrate remaining callers off legacy binary `ActionResult` booleans so only one outcome representation is maintained long-term.
+- Clear or update the 8 baseline unit-test failures recorded in `core/tests/phase0_baseline.md` if still open.
 - Ensure local XGrammar and hosted function tools stay in sync.
-- Benchmark the existing VLM verifier path before testing a smaller dedicated verifier model.
+- Benchmark the existing VLM checkpoint path before testing a smaller dedicated verifier model.
 - Tune capture resolution, crop sizing, stability thresholds, model calls, and concurrency using measured latency and accuracy.
 
 **Exit criteria:** No known prompt/parser/grammar/tool contradiction; local and hosted paths behave equivalently; performance and accuracy metrics improve against the Phase 0 baseline.
+
 
 ## 11. Test matrix and acceptance metrics
 
 Test generic interfaces and states, not application-specific code paths:
 
-- Delayed visual update after a pointer action.
-- Canvas/custom-rendered UI where AX does not change.
-- AX controls with reliable selected/checked/focused state.
-- A control that toggles on each press, to prove reconciliation does not blindly repeat it.
-- A stale target ID or changed element bounds.
+- Same click action against an accessible checkbox versus an opaque canvas coordinate, producing different resolver results.
+- Accessible checkbox/radio state transition.
+- Typing into an AX text field with a readable value, including secure-field handling.
+- Generic button whose semantic outcome is not exposed.
+- Accessible drag target with stable identity and exposed geometry.
+- Canvas/custom-rendered drag where the manipulated object has no AX representation.
+- Scroll container with exposed offset/visible children versus one without useful scroll state.
+- Coordinate hit testing, actionable-ancestor resolution, and stale target IDs.
+- A delayed visual update after a pointer action.
+- A no-op input where dispatch succeeds but the expected postcondition is not observed.
+- A relevant pixel change that must be recorded as effect-only rather than semantic confirmation.
+- A control that toggles on each press, to prove missing evidence does not trigger a duplicate click.
 - A moved/resized window invalidating a prior crop transform.
 - An animation that changes pixels several times before settling.
 - A wait whose region never changes and times out.
 - A full-screen wait interrupted by a user update.
 - A wait that resumes a persistent session.
-- A model emitting an action after `verify` in the same streamed response.
-- A model emitting redundant screenshot commands after a wait.
+- Existing six-action checkpoint evaluating several actions, including actions with unavailable individual contracts.
+- A model emitting an action after a wait/checkpoint boundary in the same streamed response.
+- A redundant screenshot command after a wait.
 - Local XGrammar and hosted-tool equivalent outputs.
-- Ambiguous verifier-model output.
+- Ambiguous checkpoint-model output.
 - Capture failure and native daemon errors.
 
 Track at least:
 
-- False action-failure rate after successful dispatch.
+- False semantic-confirmation rate (especially false `Confirmed` results).
+- Resolver false-positive and false-negative rates by verification availability class.
+- Dispatch acknowledgement versus confirmed-effect rates.
 - Duplicate action rate.
-- Premises correctly identified as satisfied/reconciled/unresolved.
-- False claims of reconciled/satisfied premises.
-- Unnecessary verifier-model calls.
+- Correct `Unavailable` and `Indeterminate` classification rate.
+- Task checkpoint accuracy on multi-step goals.
+- Unnecessary AX refreshes, screenshots, and verifier-model calls.
 - Screenshot count and proportion of full-screen captures.
-- Average wait-to-observation and action-to-premise-verification latency.
+- Average action-to-contract-evaluation latency.
+- Average checkpoint latency and wait-to-observation latency.
 - Planner turns per completed task.
 - End-to-end task completion rate.
 
-The most important safety/accuracy metric is the rate of false `Satisfied` or `Reconciled` results. A verifier that is fast but confidently wrong makes the system worse.
+The most important safety/accuracy metric is the rate of false semantic confirmations. A fast resolver that confidently misclassifies an opaque or ambiguous action makes the system worse.
+
 
 ## 12. Non-goals and design constraints
 
 - Do not hardcode chess, drawing apps, websites, app names, or literal natural-language phrases to trigger behavior.
-- Do not ask the verifier model to execute UI actions.
+- Do not expose action-level verification as a planner command.
+- Do not ask the verifier/checkpoint model to execute UI actions.
+- Do not call an LLM merely to classify whether a primitive action is verifiable.
 - Do not make every primitive action cause a separate expensive VLM call.
+- Do not capture a screenshot after every action by default.
 - Do not make every wait depend on a natural-language condition.
 - Do not treat any pixel change as proof that an intended operation completed.
 - Do not treat no immediate pixel/AX change as proof that an action was not dispatched or did not work.
+- Do not treat unavailable evidence as an action failure.
 - Do not silently retry uncertain non-idempotent actions.
+- Do not collapse dispatch acknowledgement, observed effect, and confirmed intended effect into one boolean.
+- Do not remove or weaken the existing multi-action task checkpoint; it complements, rather than duplicates, action-level verification.
 - Do not add a second model to memory until benchmark results justify it.
 - Do not replace the entire orchestration loop in one untested refactor.
-- Do not use XGrammar as a substitute for runtime semantic checks.
+- Do not use XGrammar as a substitute for runtime target resolution or semantic checks.
+
 
 ## 13. Immediate next steps
 
-Start with **Phase 0 only**:
+Phases 0 and 1 are complete and committed on `back-to-working`.
 
-1. Confirm the current branch is `back-to-working` and the working tree is clean.
-2. Run the existing core tests/build and save the output.
-3. Add the focused regression tests, without changing runtime behavior yet.
-4. Review the test-only diff and commit it.
+Start with **Phase 2 only**:
 
-Then begin Phase 1. Do not implement the verifier, waits, or prompt rewrite before the command/state contracts and regression tests are agreed upon.
+1. Implement the pure `resolve_contract(&VerificationRuleInput) -> Option<VerificationContract>` resolver and contract evaluator with **zero** new `capture_ocr` calls or extra `GetSnapshot` polls.
+2. Replace `soft_unverified_press` / `soft_unverified_type` string-matching hacks with structured `ActionOutcome` handling while keeping model-facing feedback terse.
+3. Add call-count regression tests verifying zero added captures on AX-only and multi-step canvas scripts.
+4. Review the focused diff and commit it before starting Phase 3 (unified wait coordinator) or Phase 4 (minimal Swift `is_checked` / `is_selected` enrichment).
 
 ---
 
