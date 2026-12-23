@@ -255,24 +255,36 @@ fn parse_script_line(
             return Ok(ScriptStmt::ScreenshotMark);
         }
         let expectation = if raw_arg.is_empty() {
-            "__capture_mode__:focused_app".to_string()
+            return Err("bare `screenshot` is invalid; specify a scope: full_screen, focused_app, region X1 Y1 X2 Y2 [PADDING], element AX_ID [PADDING], mark, or diff".into());
         } else if arg_lower == "diff" {
             "__diff__".to_string()
         } else if matches!(arg_lower.as_str(), "full_screen" | "fullscreen") {
             "__capture_mode__:full_screen".to_string()
         } else if matches!(arg_lower.as_str(), "focused_app" | "focused app" | "app") {
             "__capture_mode__:focused_app".to_string()
-        } else if arg_lower.starts_with("coordinates ") || arg_lower.starts_with("coordinate ") {
-            let prefix_len = if arg_lower.starts_with("coordinates ") { "coordinates ".len() } else { "coordinate ".len() };
+        } else if arg_lower == "region" || arg_lower == "coordinates" || arg_lower == "coordinate" {
+            return Err("screenshot region expects x1 y1 x2 y2 and optional padding, all in 0..1000".into());
+        } else if arg_lower.starts_with("region ") || arg_lower.starts_with("coordinates ") || arg_lower.starts_with("coordinate ") {
+            let prefix_len = if arg_lower.starts_with("region ") {
+                "region ".len()
+            } else if arg_lower.starts_with("coordinates ") {
+                "coordinates ".len()
+            } else {
+                "coordinate ".len()
+            };
             let rest = &raw_arg[prefix_len..];
             let (coords, padding) = parse_screenshot_coordinates(rest)
-                .ok_or_else(|| "screenshot coordinates expects x1 y1 x2 y2 and optional padding, all in 0..1000".to_string())?;
+                .ok_or_else(|| "screenshot region expects x1 y1 x2 y2 and optional padding, all in 0..1000".to_string())?;
             format!(
                 "__capture_crop__:{:.1},{:.1},{:.1},{:.1}:padding={:.1}",
                 coords[0], coords[1], coords[2], coords[3], padding
             )
-        } else if arg_lower.starts_with("dom item ") || arg_lower.starts_with("dom ") || arg_lower.starts_with("ax item ") {
-            let prefix_len = if arg_lower.starts_with("dom item ") {
+        } else if matches!(arg_lower.as_str(), "element" | "dom" | "dom item" | "ax item") {
+            return Err("screenshot element expects an AX/DOM element ID and optional padding from 0 to 250".into());
+        } else if arg_lower.starts_with("element ") || arg_lower.starts_with("dom item ") || arg_lower.starts_with("dom ") || arg_lower.starts_with("ax item ") {
+            let prefix_len = if arg_lower.starts_with("element ") {
+                "element ".len()
+            } else if arg_lower.starts_with("dom item ") {
                 "dom item ".len()
             } else if arg_lower.starts_with("ax item ") {
                 "ax item ".len()
@@ -373,20 +385,38 @@ fn parse_script_line(
         let rect = parse_screenshot_crop_coords(&coords_str)
             .ok_or_else(|| "wait diff expects 4 normalized coordinates (0..1000)".to_string())?;
         let timeout_secs = if parts.len() == 5 {
-            parts[4]
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .ok_or_else(|| "wait diff timeout must be a positive number of seconds".to_string())?
-                .clamp(1.0, 120.0)
+            Some(
+                parts[4]
+                    .parse::<f64>()
+                    .map_err(|_| "wait diff timeout must be a positive number of seconds".to_string())?,
+            )
         } else {
-            30.0
+            None
+        };
+        let wait_spec = crate::action_verification::WaitSpec::region_change(rect, timeout_secs)?;
+        let timeout = match wait_spec {
+            crate::action_verification::WaitSpec::RegionChange { timeout_ms, .. } => {
+                Duration::from_millis(timeout_ms)
+            }
+            _ => unreachable!(),
         };
         let _ = after;
-        return Ok(ScriptStmt::WaitDiff {
-            rect,
-            timeout: Duration::from_secs_f64(timeout_secs),
-        });
+        return Ok(ScriptStmt::WaitDiff { rect, timeout });
+    }
+
+    if let Some(_after) = lower.strip_prefix("wait ") {
+        let raw_duration = line["wait ".len()..].trim();
+        let seconds = raw_duration
+            .parse::<f64>()
+            .map_err(|_| "wait expects a finite duration in seconds (0.1..=2.0)".to_string())?;
+        let wait_spec = crate::action_verification::WaitSpec::fixed_secs(seconds)?;
+        let duration = match wait_spec {
+            crate::action_verification::WaitSpec::Fixed { duration_ms } => {
+                Duration::from_millis(duration_ms)
+            }
+            _ => unreachable!(),
+        };
+        return Ok(ScriptStmt::Wait(duration));
     }
 
     if let Some(_after) = lower.strip_prefix("remember ") {
@@ -434,7 +464,7 @@ pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower == "screenshot" {
-        return true;
+        return false;
     }
     let Some(rest) = lower.strip_prefix("screenshot ") else {
         return false;
@@ -442,6 +472,8 @@ pub(crate) fn is_special_screenshot_command(raw: &str) -> bool {
     let arg = rest.trim().trim_matches('"').trim_matches('\'').trim();
     let lower = arg.to_ascii_lowercase();
     if matches!(lower.as_str(), "mark" | "diff" | "full_screen" | "fullscreen" | "focused_app" | "focused app" | "app")
+        || lower.starts_with("region ")
+        || lower.starts_with("element ")
         || lower.starts_with("coordinates ")
         || lower.starts_with("coordinate ")
         || lower.starts_with("dom item ")
@@ -1150,10 +1182,18 @@ mod tests {
             ScriptStmt::Check { expectation, .. } if expectation == "__capture_dom__:ax_123:padding=48.0"
         ));
 
-        let default_scope = parse_script("screenshot", &capture(), &[]).unwrap();
+        assert!(parse_script("screenshot", &capture(), &[]).is_err());
+
+        let canonical_region = parse_script("screenshot region 200 300 400 500 20", &capture(), &[]).unwrap();
         assert!(matches!(
-            &default_scope.lines[0].stmt,
-            ScriptStmt::Check { expectation, .. } if expectation == "__capture_mode__:focused_app"
+            &canonical_region.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_crop__:180.0,280.0,420.0,520.0:padding=20.0"
+        ));
+
+        let canonical_element = parse_script("screenshot element ax_123 48", &capture(), &[]).unwrap();
+        assert!(matches!(
+            &canonical_element.lines[0].stmt,
+            ScriptStmt::Check { expectation, .. } if expectation == "__capture_dom__:ax_123:padding=48.0"
         ));
 
         let mixed_case = parse_script("Screenshot COORDINATES 200 300 400 500 Padding 16", &capture(), &[]).unwrap();
@@ -1278,13 +1318,7 @@ done
 
         assert!(is_special_screenshot_command("screenshot verify dialog opened"));
 
-        let bare = parse_script("screenshot", &capture(), &[]).unwrap();
-        assert!(matches!(
-            bare.lines[0].stmt,
-            ScriptStmt::Check {
-                capability: CheckCapability::Visual,
-                ref expectation,
-            } if !expectation.is_empty()
-        ));
+        assert!(parse_script("screenshot", &capture(), &[]).is_err());
+        assert!(!is_special_screenshot_command("screenshot"));
     }
 }
