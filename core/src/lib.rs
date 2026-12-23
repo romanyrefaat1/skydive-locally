@@ -17,4 +17,5 @@ pub mod session;
 pub mod state;
 pub mod trace;
 pub mod ui_tars;
+pub mod verification_resolver;
 pub mod voice;
