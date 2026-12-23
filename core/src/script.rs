@@ -673,6 +673,98 @@ fn format_ax_delta(
     }
 }
 
+fn build_verification_rule_input(
+    action: &Action,
+    before_snapshot: Option<&UiSnapshot>,
+    has_marked_frame: bool,
+) -> crate::action_verification::VerificationRuleInput {
+    use crate::action_verification::{
+        AccessibilityCapabilities, CoordinateFrame, ObservationKind, ObservationReference,
+        TargetIdentity, VerificationRuleInput, WindowIdentity,
+    };
+
+    let owning_window = before_snapshot
+        .map(WindowIdentity::from)
+        .unwrap_or_else(|| WindowIdentity {
+            app_name: String::new(),
+            bundle_id: String::new(),
+            pid: 0,
+            window_title: None,
+            window_bounds: None,
+        });
+
+    let (target_identity, ax_capabilities) = match &action.target {
+        ActionTarget::ElementId { id } => {
+            if let Some(el) = before_snapshot.and_then(|s| s.elements.iter().find(|e| e.id == *id)) {
+                (
+                    TargetIdentity::AxElement {
+                        element_id: el.id.clone(),
+                        role: el.role.clone(),
+                        bounds: el.bounds,
+                        owning_window: owning_window.clone(),
+                    },
+                    Some(AccessibilityCapabilities::from(el)),
+                )
+            } else {
+                (TargetIdentity::None, None)
+            }
+        }
+        ActionTarget::Coordinates { x, y } => {
+            if let Some(el) =
+                before_snapshot.and_then(|s| crate::verification_resolver::hit_test_ax_element(s, *x, *y))
+            {
+                (
+                    TargetIdentity::AxElement {
+                        element_id: el.id.clone(),
+                        role: el.role.clone(),
+                        bounds: el.bounds,
+                        owning_window: owning_window.clone(),
+                    },
+                    Some(AccessibilityCapabilities::from(el)),
+                )
+            } else {
+                let wb = before_snapshot.and_then(|s| s.window_bounds);
+                let frame = CoordinateFrame::normalized_window(
+                    wb.map(|b| b.width).unwrap_or(1000.0).max(1.0),
+                    wb.map(|b| b.height).unwrap_or(800.0).max(1.0),
+                );
+                (
+                    TargetIdentity::OpaqueCanvas {
+                        region: None,
+                        frame,
+                    },
+                    None,
+                )
+            }
+        }
+        _ => (TargetIdentity::None, None),
+    };
+
+    let baseline_observation = if has_marked_frame {
+        Some(ObservationReference {
+            generation: 0,
+            timestamp_ms: before_snapshot.map(|s| s.timestamp_ms).unwrap_or(0),
+            kind: ObservationKind::Screenshot,
+        })
+    } else {
+        before_snapshot.map(|s| ObservationReference {
+            generation: 0,
+            timestamp_ms: s.timestamp_ms,
+            kind: ObservationKind::AccessibilitySnapshot,
+        })
+    };
+
+    VerificationRuleInput {
+        action: action.clone(),
+        target_identity,
+        ax_capabilities,
+        baseline_observation,
+        owning_window,
+        coordinate_frame: None,
+        visual_region: None,
+    }
+}
+
 pub async fn run_script_with_mark<B: NativeBridge>(
     exec: &mut AgentExecutor<B>,
     script: &SkydiveScript,
@@ -1089,35 +1181,101 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     }
                 }
                 let ax_before = snapshot_ax_state(exec.cache().current());
+                let has_marked_frame = marked_frame
+                    .as_deref()
+                    .and_then(|slot| slot.as_ref())
+                    .is_some();
+                let rule_input = build_verification_rule_input(
+                    &resolved_action,
+                    exec.cache().current(),
+                    has_marked_frame,
+                );
+                let decision = crate::verification_resolver::resolve_contract(&rule_input);
+                let action_id = resolved_action.id.clone();
                 let result = exec.execute(resolved_action).await;
                 let ax_after = snapshot_ax_state(exec.cache().current());
                 last_ax_delta = format_ax_delta(&ax_before, &ax_after);
-                if !result.success || !result.verified {
+
+                let error_text = result.error.as_deref().unwrap_or("");
+                let dispatch = if result.success
+                    || error_text.contains("No accessibility or visual screen change")
+                    || error_text.contains("No target field contains")
+                {
+                    crate::action_verification::DispatchStatus::Accepted
+                } else {
+                    crate::action_verification::DispatchStatus::Failed
+                };
+
+                let action_outcome = if let Some(contract) = &decision.contract {
+                    crate::verification_resolver::evaluate_contract(
+                        contract,
+                        dispatch,
+                        result.execution_ms,
+                        result.verification_ms,
+                        exec.cache().current(),
+                        None,
+                    )
+                } else {
+                    let verification = match decision.availability {
+                        crate::action_verification::VerificationAvailability::NotApplicable => {
+                            crate::action_verification::ActionVerificationStatus::NotApplicable
+                        }
+                        _ => crate::action_verification::ActionVerificationStatus::Unavailable,
+                    };
+                    crate::action_verification::ActionOutcome {
+                        action_id,
+                        dispatch,
+                        verification,
+                        execution_ms: result.execution_ms,
+                        verification_ms: result.verification_ms,
+                    }
+                };
+
+                let feedback_label =
+                    crate::verification_resolver::format_outcome_for_model(&item.raw, &action_outcome);
+
+                if action_outcome.dispatch == crate::action_verification::DispatchStatus::Failed {
                     let error = result
                         .error
-                        .unwrap_or_else(|| "action produced no verified change".into());
-                    // A successful AX press with no detectable diff often means a toggle/tool
-                    // button was already selected or changed too subtly to trip screen diffing.
-                    // Continue to the next step so the following action (or check) verifies state.
-                    // executor.rs sets `success: verified`, so a native AX press that succeeded
-                    // with no detectable diff arrives with `success == false` and this exact error.
-                    let soft_unverified_press = action.action == ActionType::PressElement
-                        && error.contains("No accessibility or visual screen change");
-                    let has_later_visual_check = script.lines[idx + 1..]
-                        .iter()
-                        .any(|l| matches!(l.stmt, ScriptStmt::Check { capability: CheckCapability::Visual, .. }));
+                        .unwrap_or_else(|| "action dispatch failed".into());
+                    return ScriptOutcome {
+                        completed_steps,
+                        stop_reason: ScriptStopReason::ActionFailed { error },
+                        stopped_at_line: Some(item.line_number),
+                        remaining_lines: remaining(idx),
+                    };
+                }
+
+                if !result.success || !result.verified {
+                    let has_later_visual_check = script.lines[idx + 1..].iter().any(|l| {
+                        matches!(
+                            l.stmt,
+                            ScriptStmt::Check {
+                                capability: CheckCapability::Visual,
+                                ..
+                            }
+                        )
+                    });
                     let next_is_escape = script
                         .lines
                         .get(idx + 1)
                         .is_some_and(|l| l.raw.trim().eq_ignore_ascii_case("key escape"));
-                    let soft_unverified_type = action.action == ActionType::TypeText
-                        && error.contains("No target field contains")
+                    let allow_continue = matches!(
+                        action_outcome.verification,
+                        crate::action_verification::ActionVerificationStatus::Confirmed
+                            | crate::action_verification::ActionVerificationStatus::Unavailable
+                            | crate::action_verification::ActionVerificationStatus::NotApplicable
+                    ) || (action.action == ActionType::TypeText
                         && next_is_escape
-                        && has_later_visual_check;
-                    if soft_unverified_press || soft_unverified_type {
-                        completed_steps.push(format!("{} (unverified) [{last_ax_delta}]", item.raw));
+                        && has_later_visual_check);
+                    if allow_continue {
+                        last_action_changed = action_outcome.is_semantically_confirmed();
+                        completed_steps.push(format!("{feedback_label} [{last_ax_delta}]"));
                         continue;
                     }
+                    let error = result
+                        .error
+                        .unwrap_or_else(|| "action produced no verified change".into());
                     return ScriptOutcome {
                         completed_steps,
                         stop_reason: ScriptStopReason::ActionFailed { error },
@@ -1126,7 +1284,7 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     };
                 }
                 last_action_changed = result.verified;
-                completed_steps.push(format!("{} [{last_ax_delta}]", item.raw));
+                completed_steps.push(format!("{feedback_label} [{last_ax_delta}]"));
             }
         }
     }
