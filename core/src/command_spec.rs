@@ -147,13 +147,13 @@ pub const CANONICAL_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: CommandId::Wait,
         name: "wait",
-        syntax: "wait SECONDS or wait diff X1 Y1 X2 Y2 [TIMEOUT]",
+        syntax: "wait SECONDS | wait full_screen [TIMEOUT] | wait focused_app [TIMEOUT] | wait region X1 Y1 X2 Y2 [TIMEOUT] | wait region_text X1 Y1 X2 Y2 [TIMEOUT]",
         args: &[
             CommandArgKind::DurationSeconds,
             CommandArgKind::Coordinate,
             CommandArgKind::TimeoutSeconds,
         ],
-        hosted_tools: &["wait", "wait_diff"],
+        hosted_tools: &["wait", "wait_region", "wait_region_text", "wait_diff"],
     },
     CommandSpec {
         id: CommandId::Check,

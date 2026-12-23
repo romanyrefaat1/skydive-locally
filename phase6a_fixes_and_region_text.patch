@@ -1,0 +1,486 @@
+diff --git a/core/src/action_verification.rs b/core/src/action_verification.rs
+index d1a22a3..d360db0 100644
+--- a/core/src/action_verification.rs
++++ b/core/src/action_verification.rs
+@@ -439,6 +439,7 @@ pub enum WaitSpec {
+     FullScreen { timeout_ms: Option<u64> },
+     FocusedApp { timeout_ms: Option<u64> },
+     RegionChange { rect: [f64; 4], timeout_ms: u64 },
++    RegionTextChange { rect: [f64; 4], timeout_ms: u64 },
+ }
+ 
+ impl WaitSpec {
+@@ -456,6 +457,13 @@ impl WaitSpec {
+         })
+     }
+ 
++    pub fn region_text_change(rect: [f64; 4], timeout_secs: Option<f64>) -> Result<Self, String> {
++        let Self::RegionChange { rect, timeout_ms } = Self::region_change(rect, timeout_secs)? else {
++            unreachable!()
++        };
++        Ok(Self::RegionTextChange { rect, timeout_ms })
++    }
++
+     pub fn region_change(rect: [f64; 4], timeout_secs: Option<f64>) -> Result<Self, String> {
+         if !rect
+             .iter()
+@@ -525,6 +533,9 @@ impl WaitSpec {
+             Self::RegionChange { rect, timeout_ms } => {
+                 Self::region_change(rect, Some(timeout_ms as f64 / 1000.0)).map(|_| ())
+             }
++            Self::RegionTextChange { rect, timeout_ms } => {
++                Self::region_text_change(rect, Some(timeout_ms as f64 / 1000.0)).map(|_| ())
++            }
+         }
+     }
+ 
+diff --git a/core/src/wait_coordinator.rs b/core/src/wait_coordinator.rs
+index 0863e1c..050a71d 100644
+--- a/core/src/wait_coordinator.rs
++++ b/core/src/wait_coordinator.rs
+@@ -32,6 +32,48 @@ impl Default for WaitDebounceConfig {
+ }
+ 
+ /// Unified result returned by the wait coordinator at every planning boundary.
++/// Zero-extra-capture diff between OCR text tokens of two scoped captures.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct OcrTextDiff {
++    pub added: Vec<String>,
++    pub removed: Vec<String>,
++}
++
++impl OcrTextDiff {
++    pub fn is_empty(&self) -> bool {
++        self.added.is_empty() && self.removed.is_empty()
++    }
++
++    pub fn format_terse(&self) -> String {
++        let mut parts = Vec::new();
++        if !self.added.is_empty() {
++            parts.push(format!("+{}", self.added.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
++        }
++        if !self.removed.is_empty() {
++            parts.push(format!("-{}", self.removed.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
++        }
++        parts.join(" ")
++    }
++}
++
++/// Pure, zero-extra-capture comparison of `ocr_elements` already returned by `capture_ocr_scoped_timeout`.
++pub fn region_ocr_diff(before: &VisionCapture, after: &VisionCapture) -> OcrTextDiff {
++    use std::collections::BTreeSet;
++    let to_tokens = |cap: &VisionCapture| -> BTreeSet<String> {
++        cap.ocr_elements
++            .iter()
++            .map(|el| el.text.split_whitespace().collect::<Vec<_>>().join(" "))
++            .filter(|s| !s.is_empty())
++            .collect()
++    };
++    let b = to_tokens(before);
++    let a = to_tokens(after);
++    OcrTextDiff {
++        added: a.difference(&b).cloned().collect(),
++        removed: b.difference(&a).cloned().collect(),
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct WaitExecutionResult {
+     pub spec: WaitSpec,
+@@ -39,16 +81,23 @@ pub struct WaitExecutionResult {
+     pub settled: bool,
+     pub stable_samples: u32,
+     pub fresh_capture: Option<VisionCapture>,
++    pub ocr_diff: Option<OcrTextDiff>,
+ }
+ 
+ impl WaitExecutionResult {
+     pub fn format_feedback(&self) -> String {
+         let base = self.outcome.format_terse();
+-        match &self.outcome {
++        let mut out = match &self.outcome {
+             WaitOutcome::ScreenChangedWakeup { .. } if self.settled => format!("{base} (settled)"),
+             WaitOutcome::ScreenChangedWakeup { .. } => format!("{base} (still changing)"),
+             _ => base,
++        };
++        if let Some(diff) = &self.ocr_diff {
++            if !diff.is_empty() {
++                out.push_str(&format!(" [text: {}]", diff.format_terse()));
++            }
+         }
++        out
+     }
+ }
+ 
+@@ -75,8 +124,30 @@ pub async fn execute_wait<B: NativeBridge>(
+                 .await
+         }
+         WaitSpec::RegionChange { rect, timeout_ms } => {
+-            execute_region_wait(bridge, interrupts, target_pid, spec.clone(), rect, timeout_ms, debounce)
+-                .await
++            execute_region_wait(
++                bridge,
++                interrupts,
++                target_pid,
++                spec.clone(),
++                rect,
++                timeout_ms,
++                debounce,
++                false,
++            )
++            .await
++        }
++        WaitSpec::RegionTextChange { rect, timeout_ms } => {
++            execute_region_wait(
++                bridge,
++                interrupts,
++                target_pid,
++                spec.clone(),
++                rect,
++                timeout_ms,
++                debounce,
++                true,
++            )
++            .await
+         }
+     }
+ }
+@@ -97,6 +168,7 @@ async fn execute_fixed_wait(
+                 settled: true,
+                 stable_samples: 0,
+                 fresh_capture: None,
++                ocr_diff: None,
+             }
+         }
+         reason = interrupts.wait_for_think_interrupt() => {
+@@ -109,6 +181,7 @@ async fn execute_fixed_wait(
+                 settled: false,
+                 stable_samples: 0,
+                 fresh_capture: None,
++                ocr_diff: None,
+             }
+         }
+     }
+@@ -165,6 +238,7 @@ async fn execute_scope_wait<B: NativeBridge>(
+                     settled: false,
+                     stable_samples: 0,
+                     fresh_capture: None,
++                    ocr_diff: None,
+                 };
+             }
+         }
+@@ -198,6 +272,7 @@ async fn execute_scope_wait<B: NativeBridge>(
+         settled,
+         stable_samples: u32::from(settled && changed),
+         fresh_capture,
++        ocr_diff: None,
+     }
+ }
+ 
+@@ -209,6 +284,7 @@ async fn execute_region_wait<B: NativeBridge>(
+     rect: [f64; 4],
+     timeout_ms: u64,
+     debounce: WaitDebounceConfig,
++    text_only: bool,
+ ) -> WaitExecutionResult {
+     let started = Instant::now();
+     let baseline = bridge
+@@ -233,6 +309,7 @@ async fn execute_region_wait<B: NativeBridge>(
+             settled: false,
+             stable_samples: 0,
+             fresh_capture: None,
++            ocr_diff: None,
+         };
+     };
+ 
+@@ -257,6 +334,7 @@ async fn execute_region_wait<B: NativeBridge>(
+                     settled: false,
+                     stable_samples: 0,
+                     fresh_capture: None,
++                    ocr_diff: None,
+                 };
+             }
+         }
+@@ -273,7 +351,12 @@ async fn execute_region_wait<B: NativeBridge>(
+             )
+             .await
+         {
+-            if frames_differ_in_region(&baseline_frame, &candidate, rect) {
++            let woke = if text_only {
++                !region_ocr_diff(&baseline_frame, &candidate).is_empty()
++            } else {
++                frames_differ_in_region(&baseline_frame, &candidate, rect)
++            };
++            if woke {
+                 changed_frame = Some(candidate);
+                 break;
+             }
+@@ -289,6 +372,7 @@ async fn execute_region_wait<B: NativeBridge>(
+             settled: false,
+             stable_samples: 0,
+             fresh_capture: None,
++            ocr_diff: None,
+         };
+     };
+ 
+@@ -317,6 +401,7 @@ async fn execute_region_wait<B: NativeBridge>(
+                     settled: false,
+                     stable_samples,
+                     fresh_capture: Some(latest),
++                    ocr_diff: None,
+                 };
+             }
+         }
+@@ -345,6 +430,7 @@ async fn execute_region_wait<B: NativeBridge>(
+         }
+     }
+ 
++    let diff = region_ocr_diff(&baseline_frame, &latest);
+     WaitExecutionResult {
+         spec,
+         outcome: WaitOutcome::ScreenChangedWakeup {
+@@ -353,6 +439,7 @@ async fn execute_region_wait<B: NativeBridge>(
+         settled,
+         stable_samples,
+         fresh_capture: Some(latest),
++        ocr_diff: if diff.is_empty() { None } else { Some(diff) },
+     }
+ }
+ 
+diff --git a/core/src/command_spec.rs b/core/src/command_spec.rs
+index 1cf9954..37833a0 100644
+--- a/core/src/command_spec.rs
++++ b/core/src/command_spec.rs
+@@ -147,13 +147,13 @@ pub const CANONICAL_COMMANDS: &[CommandSpec] = &[
+     CommandSpec {
+         id: CommandId::Wait,
+         name: "wait",
+-        syntax: "wait SECONDS | wait full_screen [TIMEOUT] | wait focused_app [TIMEOUT] | wait region X1 Y1 X2 Y2 [TIMEOUT]",
++        syntax: "wait SECONDS | wait full_screen [TIMEOUT] | wait focused_app [TIMEOUT] | wait region X1 Y1 X2 Y2 [TIMEOUT] | wait region_text X1 Y1 X2 Y2 [TIMEOUT]",
+         args: &[
+             CommandArgKind::DurationSeconds,
+             CommandArgKind::Coordinate,
+             CommandArgKind::TimeoutSeconds,
+         ],
+-        hosted_tools: &["wait", "wait_region", "wait_diff"],
++        hosted_tools: &["wait", "wait_region", "wait_region_text", "wait_diff"],
+     },
+     CommandSpec {
+         id: CommandId::Check,
+diff --git a/core/src/script.rs b/core/src/script.rs
+index 854cd06..6ed475c 100644
+--- a/core/src/script.rs
++++ b/core/src/script.rs
+@@ -416,15 +416,16 @@ fn parse_script_line(
+             let wait_spec = crate::action_verification::WaitSpec::focused_app(timeout_secs)?;
+             return Ok(ScriptStmt::Wait(wait_spec));
+         }
+-        // Canonical `wait region` with temporary `wait diff` migration alias.
+-        let region_tail = rest_lower
+-            .strip_prefix("region ")
+-            .map(|_| rest["region ".len()..].trim())
+-            .or_else(|| {
+-                rest_lower
+-                    .strip_prefix("diff ")
+-                    .map(|_| rest["diff ".len()..].trim())
+-            });
++        // Canonical `wait region_text` (OCR text diff only) and `wait region` (with `wait diff` alias).
++        let (region_tail, text_only) = if let Some(_) = rest_lower.strip_prefix("region_text ") {
++            (Some(rest["region_text ".len()..].trim()), true)
++        } else if let Some(_) = rest_lower.strip_prefix("region ") {
++            (Some(rest["region ".len()..].trim()), false)
++        } else if let Some(_) = rest_lower.strip_prefix("diff ") {
++            (Some(rest["diff ".len()..].trim()), false)
++        } else {
++            (None, false)
++        };
+         if let Some(raw_args) = region_tail {
+             let parts: Vec<&str> = raw_args
+                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
+@@ -448,7 +449,11 @@ fn parse_script_line(
+             } else {
+                 None
+             };
+-            let wait_spec = crate::action_verification::WaitSpec::region_change(rect, timeout_secs)?;
++            let wait_spec = if text_only {
++                crate::action_verification::WaitSpec::region_text_change(rect, timeout_secs)?
++            } else {
++                crate::action_verification::WaitSpec::region_change(rect, timeout_secs)?
++            };
+             return Ok(ScriptStmt::Wait(wait_spec));
+         }
+         let seconds = rest
+diff --git a/core/src/ui_tars.rs b/core/src/ui_tars.rs
+index 884319c..627fa7d 100644
+--- a/core/src/ui_tars.rs
++++ b/core/src/ui_tars.rs
+@@ -230,7 +230,7 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
+         "scroll_command ::= \"scroll \" (\"up\" | \"down\")".to_string(),
+         "key_command ::= \"key \" line_text".to_string(),
+         "type_command ::= \"type \" type_place \" \" line_text".to_string(),
+-        "wait_command ::= \"wait \" (unsigned_number | \"full_screen\" (\" \" unsigned_number)? | \"focused_app\" (\" \" unsigned_number)? | (\"region \" | \"diff \") coordinate \" \" coordinate \" \" coordinate \" \" coordinate (\" \" unsigned_number)?)".to_string(),
++        "wait_command ::= \"wait \" (unsigned_number | \"full_screen\" (\" \" unsigned_number)? | \"focused_app\" (\" \" unsigned_number)? | (\"region_text \" | \"region \" | \"diff \") coordinate \" \" coordinate \" \" coordinate \" \" coordinate (\" \" unsigned_number)?)".to_string(),
+         "remember_command ::= \"remember \" quoted_text".to_string(),
+         "watch_command ::= \"watch \" quoted_text".to_string(),
+         "check_command ::= (\"check visual \" | \"check ax \") quoted_text".to_string(),
+@@ -403,6 +403,18 @@ pub fn build_action_tools(constraints: &UiTarsActionConstraints) -> serde_json::
+         }),
+         &["x1", "y1", "x2", "y2"],
+     ));
++    tools.push(hosted_function(
++        "wait_region_text",
++        "Wait until OCR text inside a normalized 0..1000 region changes (ignoring pure pixel flicker), or until timeout.",
++        json!({
++            "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "x2": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "y2": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "timeout": { "type": "number", "minimum": 1.0, "maximum": 120.0 }
++        }),
++        &["x1", "y1", "x2", "y2"],
++    ));
+     tools.push(hosted_function(
+         "wait_diff",
+         "Migration alias for wait_region: wait until pixels inside a normalized 0..1000 region change, or until timeout.",
+@@ -575,6 +587,17 @@ pub fn tool_calls_to_output(calls: &[VlmToolCall]) -> Result<String, String> {
+                 one_line(tool_str(&args, "text")?, "text")?
+             ),
+             "wait" => format!("wait {}", tool_num(&args, "seconds")?),
++            "wait_region_text" => {
++                let x1 = tool_num(&args, "x1")?;
++                let y1 = tool_num(&args, "y1")?;
++                let x2 = tool_num(&args, "x2")?;
++                let y2 = tool_num(&args, "y2")?;
++                if args.get("timeout").is_some() {
++                    format!("wait region_text {x1} {y1} {x2} {y2} {}", tool_num(&args, "timeout")?)
++                } else {
++                    format!("wait region_text {x1} {y1} {x2} {y2}")
++                }
++            }
+             "wait_region" | "wait_diff" => {
+                 let x1 = tool_num(&args, "x1")?;
+                 let y1 = tool_num(&args, "y1")?;
+diff --git a/core/tests/phase3_wait_coordinator.rs b/core/tests/phase3_wait_coordinator.rs
+index 7973abe..05d344c 100644
+--- a/core/tests/phase3_wait_coordinator.rs
++++ b/core/tests/phase3_wait_coordinator.rs
+@@ -2,11 +2,11 @@
+ //! crop-scoped debounce, timeout reporting, and interruption handling.
+ 
+ use agent_core::action_verification::{WaitOutcome, WaitSpec};
+-use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge, PermissionStatus, ScreenSettleStatus};
++use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge, PermissionStatus};
+ use agent_core::executor::AgentExecutor;
+ use agent_core::interrupt::InterruptController;
+ use agent_core::policy::{PolicyConfig, PolicyEngine};
+-use agent_core::schema::{AppEntry, MenuItemEntry, UiSnapshot, VisionCapture};
++use agent_core::schema::{AppEntry, MenuItemEntry, ScreenSettleStatus, UiSnapshot, VisionCapture};
+ use agent_core::script::{parse_script, run_script, ScriptStmt, ScriptStopReason};
+ use agent_core::wait_coordinator::{execute_wait, WaitDebounceConfig};
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+@@ -279,14 +279,14 @@ async fn fixed_wait_stops_script_at_boundary_with_zero_captures_or_ax_polls() {
+     let bridge = WaitTestBridge::new(1, vec![]);
+     let capture_calls = Arc::clone(&bridge.capture_calls);
+     let snapshot_calls = Arc::clone(&bridge.snapshot_calls);
+-    let exec = AgentExecutor::new(
++    let mut exec = AgentExecutor::new(
+         bridge,
+         PolicyEngine::new(PolicyConfig::default()),
+         InterruptController::new(),
+     );
+ 
+     let script = parse_script("wait 0.1\nclick 100 100", &sample_capture(), &[]).unwrap();
+-    let outcome = run_script(&exec, &script).await;
++    let outcome = run_script(&mut exec, &script).await;
+ 
+     assert!(matches!(
+         outcome.stop_reason,
+@@ -406,3 +406,68 @@ async fn region_wait_timeout_returns_structured_timeout_without_claiming_no_effe
+     assert!(fb.contains("timed out"));
+     assert!(!fb.contains("nothing happened"));
+ }
++
++#[test]
++fn region_ocr_diff_reports_added_and_removed_tokens() {
++    use agent_core::schema::OcrElement;
++    use agent_core::wait_coordinator::region_ocr_diff;
++
++    let before = VisionCapture {
++        ocr_elements: vec![
++            OcrElement {
++                text: "Building".into(),
++                x: 10.0,
++                y: 10.0,
++                width: 80.0,
++                height: 20.0,
++            },
++            OcrElement {
++                text: "Step 1".into(),
++                x: 10.0,
++                y: 40.0,
++                width: 60.0,
++                height: 20.0,
++            },
++        ],
++        image_base64: Some("frame_a".into()),
++        window_width: 100.0,
++        window_height: 100.0,
++        window_x: 0.0,
++        window_y: 0.0,
++        image_pixel_width: 100.0,
++        image_pixel_height: 100.0,
++    };
++    let after = VisionCapture {
++        ocr_elements: vec![
++            OcrElement {
++                text: "Complete".into(),
++                x: 10.0,
++                y: 10.0,
++                width: 80.0,
++                height: 20.0,
++            },
++            OcrElement {
++                text: "Step 1".into(),
++                x: 10.0,
++                y: 40.0,
++                width: 60.0,
++                height: 20.0,
++            },
++        ],
++        image_base64: Some("frame_b".into()),
++        window_width: 100.0,
++        window_height: 100.0,
++        window_x: 0.0,
++        window_y: 0.0,
++        image_pixel_width: 100.0,
++        image_pixel_height: 100.0,
++    };
++
++    let diff = region_ocr_diff(&before, &after);
++    assert!(!diff.is_empty());
++    assert_eq!(diff.added, vec!["Complete"]);
++    assert_eq!(diff.removed, vec!["Building"]);
++    let summary = diff.format_terse();
++    assert!(summary.contains("+Complete"));
++    assert!(summary.contains("-Building"));
++}
+diff --git a/core/tests/phase6_executor_contracts.rs b/core/tests/phase6_executor_contracts.rs
+index 64f718c..d7e3a63 100644
+--- a/core/tests/phase6_executor_contracts.rs
++++ b/core/tests/phase6_executor_contracts.rs
+@@ -1,12 +1,12 @@
+ //! Phase 6A tests: contract-based `verify_postconditions` inside `AgentExecutor`.
+ 
+-use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge};
++use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge, PermissionStatus};
+ use agent_core::executor::AgentExecutor;
+ use agent_core::interrupt::InterruptController;
+ use agent_core::policy::{PolicyConfig, PolicyEngine};
+ use agent_core::schema::{
+-    Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, PermissionStatus,
+-    Precondition, Rect, UiElement, UiSnapshot, VisionCapture,
++    Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, Precondition,
++    Rect, UiElement, UiSnapshot, VisionCapture,
+ };
+ use std::collections::BTreeMap;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

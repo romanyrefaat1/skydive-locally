@@ -111,6 +111,10 @@ fn is_radio_role(role: &str) -> bool {
     matches!(role, "AXRadioButton" | "DOM:radio")
 }
 
+fn is_selectable_tab_role(role: &str) -> bool {
+    matches!(role, "AXTab" | "DOM:tab")
+}
+
 fn expected_binary_toggle(current: &str) -> Option<String> {
     match current.trim().to_ascii_lowercase().as_str() {
         "0" => Some("1".to_string()),
@@ -320,6 +324,40 @@ pub fn resolve_contract(input: &VerificationRuleInput) -> ResolverDecision {
                 (&input.target_identity, &input.ax_capabilities)
             {
                 if is_checkbox_like_role(&caps.role) {
+                    if let Some(checked) = caps.is_checked {
+                        let contract = VerificationContract {
+                            action_id: input.action.id.clone(),
+                            method: VerificationMethod::AccessibilityProperty,
+                            target: input.target_identity.clone(),
+                            expected: ExpectedPostcondition::PropertyValueEquals {
+                                property: "is_checked".to_string(),
+                                expected_value: (!checked).to_string(),
+                            },
+                            baseline: default_baseline(input),
+                            max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
+                        };
+                        return ResolverDecision::semantic(
+                            contract,
+                            "accessible checkbox/switch exposes is_checked transition",
+                        );
+                    }
+                    if let Some(selected) = caps.is_selected {
+                        let contract = VerificationContract {
+                            action_id: input.action.id.clone(),
+                            method: VerificationMethod::AccessibilityProperty,
+                            target: input.target_identity.clone(),
+                            expected: ExpectedPostcondition::PropertyValueEquals {
+                                property: "is_selected".to_string(),
+                                expected_value: (!selected).to_string(),
+                            },
+                            baseline: default_baseline(input),
+                            max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
+                        };
+                        return ResolverDecision::semantic(
+                            contract,
+                            "accessible checkbox/switch exposes is_selected transition",
+                        );
+                    }
                     if let Some(current_val) = caps.value.as_deref() {
                         if let Some(expected_value) = expected_binary_toggle(current_val) {
                             let contract = VerificationContract {
@@ -343,34 +381,80 @@ pub fn resolve_contract(input: &VerificationRuleInput) -> ResolverDecision {
                         "checkbox/switch does not expose a readable binary value yet",
                     );
                 }
-                if is_radio_role(&caps.role) {
-                    if let Some(current_val) = caps.value.as_deref() {
-                        let lower = current_val.trim().to_ascii_lowercase();
-                        if matches!(lower.as_str(), "0" | "false" | "unchecked") {
-                            let expected_value = if lower == "0" {
-                                "1".to_string()
-                            } else {
-                                "true".to_string()
-                            };
+                if is_radio_role(&caps.role) || is_selectable_tab_role(&caps.role) {
+                    if let Some(selected) = caps.is_selected {
+                        if !selected {
                             let contract = VerificationContract {
                                 action_id: input.action.id.clone(),
                                 method: VerificationMethod::AccessibilityProperty,
                                 target: input.target_identity.clone(),
                                 expected: ExpectedPostcondition::PropertyValueEquals {
-                                    property: "value".to_string(),
-                                    expected_value,
+                                    property: "is_selected".to_string(),
+                                    expected_value: "true".to_string(),
                                 },
                                 baseline: default_baseline(input),
                                 max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
                             };
                             return ResolverDecision::semantic(
                                 contract,
-                                "unselected radio button exposes state transition",
+                                "unselected radio/tab exposes is_selected transition",
                             );
                         }
                         return ResolverDecision::unavailable(
-                            "radio button appears already selected; click may be a no-op",
+                            "radio/tab appears already selected; click may be a no-op",
                         );
+                    }
+                    if let Some(checked) = caps.is_checked {
+                        if !checked {
+                            let contract = VerificationContract {
+                                action_id: input.action.id.clone(),
+                                method: VerificationMethod::AccessibilityProperty,
+                                target: input.target_identity.clone(),
+                                expected: ExpectedPostcondition::PropertyValueEquals {
+                                    property: "is_checked".to_string(),
+                                    expected_value: "true".to_string(),
+                                },
+                                baseline: default_baseline(input),
+                                max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
+                            };
+                            return ResolverDecision::semantic(
+                                contract,
+                                "unselected radio/tab exposes is_checked transition",
+                            );
+                        }
+                        return ResolverDecision::unavailable(
+                            "radio/tab appears already checked; click may be a no-op",
+                        );
+                    }
+                    if is_radio_role(&caps.role) {
+                        if let Some(current_val) = caps.value.as_deref() {
+                            let lower = current_val.trim().to_ascii_lowercase();
+                            if matches!(lower.as_str(), "0" | "false" | "unchecked") {
+                                let expected_value = if lower == "0" {
+                                    "1".to_string()
+                                } else {
+                                    "true".to_string()
+                                };
+                                let contract = VerificationContract {
+                                    action_id: input.action.id.clone(),
+                                    method: VerificationMethod::AccessibilityProperty,
+                                    target: input.target_identity.clone(),
+                                    expected: ExpectedPostcondition::PropertyValueEquals {
+                                        property: "value".to_string(),
+                                        expected_value,
+                                    },
+                                    baseline: default_baseline(input),
+                                    max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
+                                };
+                                return ResolverDecision::semantic(
+                                    contract,
+                                    "unselected radio button exposes state transition",
+                                );
+                            }
+                            return ResolverDecision::unavailable(
+                                "radio button appears already selected; click may be a no-op",
+                            );
+                        }
                     }
                 }
             }
@@ -604,6 +688,20 @@ pub fn evaluate_contract(
                             ActionVerificationStatus::NotObserved
                         }
                     }
+                    Some(el) if property == "is_checked" => match el.is_checked {
+                        Some(actual) if actual.to_string() == *expected_value => {
+                            ActionVerificationStatus::Confirmed
+                        }
+                        Some(_) => ActionVerificationStatus::NotObserved,
+                        None => ActionVerificationStatus::Indeterminate,
+                    },
+                    Some(el) if property == "is_selected" => match el.is_selected {
+                        Some(actual) if actual.to_string() == *expected_value => {
+                            ActionVerificationStatus::Confirmed
+                        }
+                        Some(_) => ActionVerificationStatus::NotObserved,
+                        None => ActionVerificationStatus::Indeterminate,
+                    },
                     Some(_) | None => ActionVerificationStatus::Indeterminate,
                 }
             }

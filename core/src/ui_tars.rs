@@ -230,7 +230,7 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
         "scroll_command ::= \"scroll \" (\"up\" | \"down\")".to_string(),
         "key_command ::= \"key \" line_text".to_string(),
         "type_command ::= \"type \" type_place \" \" line_text".to_string(),
-        "wait_command ::= \"wait \" (unsigned_number | \"diff \" coordinate \" \" coordinate \" \" coordinate \" \" coordinate (\" \" unsigned_number)?)".to_string(),
+        "wait_command ::= \"wait \" (unsigned_number | \"full_screen\" (\" \" unsigned_number)? | \"focused_app\" (\" \" unsigned_number)? | (\"region_text \" | \"region \" | \"diff \") coordinate \" \" coordinate \" \" coordinate \" \" coordinate (\" \" unsigned_number)?)".to_string(),
         "remember_command ::= \"remember \" quoted_text".to_string(),
         "watch_command ::= \"watch \" quoted_text".to_string(),
         "check_command ::= (\"check visual \" | \"check ax \") quoted_text".to_string(),
@@ -392,8 +392,32 @@ pub fn build_action_tools(constraints: &UiTarsActionConstraints) -> serde_json::
         &["seconds"],
     ));
     tools.push(hosted_function(
+        "wait_region",
+        "Wait until pixels inside a normalized 0..1000 region change and settle, or until timeout.",
+        json!({
+            "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "x2": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "y2": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "timeout": { "type": "number", "minimum": 1.0, "maximum": 120.0 }
+        }),
+        &["x1", "y1", "x2", "y2"],
+    ));
+    tools.push(hosted_function(
+        "wait_region_text",
+        "Wait until OCR text inside a normalized 0..1000 region changes (ignoring pure pixel flicker), or until timeout.",
+        json!({
+            "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "x2": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "y2": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "timeout": { "type": "number", "minimum": 1.0, "maximum": 120.0 }
+        }),
+        &["x1", "y1", "x2", "y2"],
+    ));
+    tools.push(hosted_function(
         "wait_diff",
-        "Wait until pixels inside a normalized 0..1000 region change, or until timeout.",
+        "Migration alias for wait_region: wait until pixels inside a normalized 0..1000 region change, or until timeout.",
         json!({
             "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
             "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
@@ -563,15 +587,26 @@ pub fn tool_calls_to_output(calls: &[VlmToolCall]) -> Result<String, String> {
                 one_line(tool_str(&args, "text")?, "text")?
             ),
             "wait" => format!("wait {}", tool_num(&args, "seconds")?),
-            "wait_diff" => {
+            "wait_region_text" => {
                 let x1 = tool_num(&args, "x1")?;
                 let y1 = tool_num(&args, "y1")?;
                 let x2 = tool_num(&args, "x2")?;
                 let y2 = tool_num(&args, "y2")?;
                 if args.get("timeout").is_some() {
-                    format!("wait diff {x1} {y1} {x2} {y2} {}", tool_num(&args, "timeout")?)
+                    format!("wait region_text {x1} {y1} {x2} {y2} {}", tool_num(&args, "timeout")?)
                 } else {
-                    format!("wait diff {x1} {y1} {x2} {y2}")
+                    format!("wait region_text {x1} {y1} {x2} {y2}")
+                }
+            }
+            "wait_region" | "wait_diff" => {
+                let x1 = tool_num(&args, "x1")?;
+                let y1 = tool_num(&args, "y1")?;
+                let x2 = tool_num(&args, "x2")?;
+                let y2 = tool_num(&args, "y2")?;
+                if args.get("timeout").is_some() {
+                    format!("wait region {x1} {y1} {x2} {y2} {}", tool_num(&args, "timeout")?)
+                } else {
+                    format!("wait region {x1} {y1} {x2} {y2}")
                 }
             }
             "check_visual" => format!(
@@ -785,6 +820,7 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
                 }
                 crate::script::ScriptStopReason::Completed
                 | crate::script::ScriptStopReason::CheckPoint { .. }
+                | crate::script::ScriptStopReason::WaitBoundary { .. }
                 | crate::script::ScriptStopReason::Watch { .. } => {
                     history.push(script_outcome.format_feedback());
                     continue;
@@ -1224,6 +1260,17 @@ pub fn parse_ui_tars_response(
                 keys: shortcut.split('+').map(str::to_string).collect(),
             };
             ActionType::PressShortcut
+        }
+        "check" => {
+            let kind = rest.first().copied().unwrap_or("visual");
+            if !matches!(kind, "ax" | "visual") {
+                return Err(format!("unsupported check kind `{kind}`; expected `ax` or `visual`"));
+            }
+            let expectation = rest.iter().skip(1).copied().collect::<Vec<_>>().join(" ");
+            return Ok(UiTarsDecision::HandBack(format!(
+                "Requested check ({kind}): {}",
+                expectation.trim().trim_matches('"')
+            )));
         }
         _ => return Err(format!("unsupported compact action `{name}`")),
     };
@@ -1772,6 +1819,8 @@ mod tests {
             focused: true,
             actions: vec![],
             parent_context: Some("webpage".into()),
+            is_checked: None,
+            is_selected: None,
         });
         let constraints = super::build_action_constraints(&snap, &[]);
         assert!(constraints

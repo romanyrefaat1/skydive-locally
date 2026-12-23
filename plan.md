@@ -221,6 +221,7 @@ wait 2
 wait full_screen
 wait focused_app
 wait region X1 Y1 X2 Y2 TIMEOUT_SECONDS
+wait region_text X1 Y1 X2 Y2 TIMEOUT_SECONDS
 ```
 
 `wait region` is the clearer name for the current pixel-diff wait. Keep `wait diff` only as a migration alias for a transition period, then remove it after compatibility tests and prompt/tool migrations pass.
@@ -230,7 +231,8 @@ wait region X1 Y1 X2 Y2 TIMEOUT_SECONDS
 - `wait N`: sleep for the requested duration, then return through the normal observation/planning boundary.
 - `wait full_screen`: wait for a relevant display change, then refresh the requested observation. Preserve interruption, user-update, and persistent-session behavior currently supported by `watch`.
 - `wait focused_app`: wait for a relevant change in the active application, then refresh the focused-app observation.
-- `wait region ...`: compare pixels in the specified normalized region, wake on change or timeout, then return the resulting observation.
+- `wait region ...`: compare pixels in the specified normalized region, wake on change or timeout, then return the resulting observation (automatically attaching any zero-extra-capture OCR text delta).
+- `wait region_text ...`: agent-callable OCR text diff wait on a specified normalized region. Compares normalized `ocr_elements` text returned by scoped crop captures and wakes only when visible text inside the region is added, removed, or changed — ignoring pure pixel flicker, animations, cursors, or hover highlights.
 
 Every wait is a **planning boundary**: stop the current script, carry the wait result and fresh observation context into the orchestrator, and then return to the planner. Do not let the model continue executing later script lines against state that changed while it was waiting.
 
@@ -251,6 +253,13 @@ For event-driven and region waits:
 5. Return the wait result and observation to the planner; run a task-level checkpoint only if due.
 
 Stability thresholds and sample counts must be measured and configurable. Avoid expensive repeated full-resolution captures when a small region or native screen-change generation is enough.
+
+Because scoped crop captures (`capture_ocr_scoped_timeout(..., Some(rect), ...)`) already return `ocr_elements` alongside `image_base64`, region waits can compute a **zero-extra-capture OCR diff** (`added` / `removed` normalized text tokens) between baseline and settled frames. Expose this both automatically inside `wait region` (supplementary feedback) and as an explicit agent-callable `wait region_text X1 Y1 X2 Y2 [TIMEOUT]` action when the agent specifically wants to wake on a text transition instead of any pixel movement.
+
+Typical use cases for `wait region_text`:
+- **Loading and completion states:** waiting for a status label or button inside a crop to transition (e.g., `"Loading..."` / `"Saving..."` → `"Ready"` / `"Saved"` / `"Complete"`).
+- **Turn-taking and state banners:** watching a compact status indicator where text switches to signal a state/turn change (e.g., `"Waiting..."` → `"Your turn"`), avoiding false wake-ups from animations or unrelated visual changes elsewhere on screen.
+- **Live counters, builds, and badges:** waking only when a visible number, toast, log line, or notification label changes text.
 
 ## 5. Explicit screenshot scopes; no bare `screenshot`
 
@@ -471,6 +480,7 @@ Tasks:
 - Route every wait through one wait coordinator and one observation return path.
 - Reuse existing screen-change primitives where suitable.
 - Add bounded stable-frame/debounce logic after event/pixel changes inside the *requested crop region only* (no repeated full-screen captures); keep fixed `wait` free of AX/screenshot calls.
+- Add a pure, zero-extra-capture `region_ocr_diff(before, after)` helper in `wait_coordinator.rs` that compares `ocr_elements` already returned by `capture_ocr_scoped_timeout`, surfaces terse added/removed text tokens in `WaitExecutionResult` feedback, and backs an agent-callable `wait region_text X1 Y1 X2 Y2 [TIMEOUT]` action (parser, XGrammar, hosted tool) that wakes only on text changes rather than pixel flicker/animations.
 - Preserve user interruption, user updates, session resumption, and bounded/infinite wait policy.
 - Make timeout a structured result returned to the planner.
 - Do not rerun all previous action contracts at a wait boundary; only perform due/pending bounded work and refresh the requested observation.

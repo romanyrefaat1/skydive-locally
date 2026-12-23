@@ -17,10 +17,12 @@ public enum ConfirmationOverlay {
             alert.addButton(withTitle: "Cancel")
 
             if delayMs > 0 {
-                alert.buttons.first?.isEnabled = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs))) {
-                    alert.buttons.first?.isEnabled = true
+                let approveButton = alert.buttons.first
+                approveButton?.isEnabled = false
+                let timer = Timer(timeInterval: Double(delayMs) / 1000.0, repeats: false) { _ in
+                    approveButton?.isEnabled = true
                 }
+                RunLoop.main.add(timer, forMode: .common)
             }
 
             let response = alert.runModal()

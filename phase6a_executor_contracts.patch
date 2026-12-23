@@ -1,0 +1,533 @@
+diff --git a/core/src/script.rs b/core/src/script.rs
+index 49da963..854cd06 100644
+--- a/core/src/script.rs
++++ b/core/src/script.rs
+@@ -712,7 +712,7 @@ fn format_ax_delta(
+     }
+ }
+ 
+-fn build_verification_rule_input(
++pub(crate) fn build_verification_rule_input(
+     action: &Action,
+     before_snapshot: Option<&UiSnapshot>,
+     has_marked_frame: bool,
+diff --git a/core/src/executor.rs b/core/src/executor.rs
+index 275e96f..6d1a380 100644
+--- a/core/src/executor.rs
++++ b/core/src/executor.rs
+@@ -6,7 +6,9 @@ use crate::schema::{
+     VisionCapture,
+ };
+ use crate::state::StateCache;
++use crate::action_verification::{ActionVerificationStatus, DispatchStatus};
+ use crate::trace::TimingSpan;
++use crate::verification_resolver::{evaluate_contract, resolve_contract};
+ use std::time::Instant;
+ 
+ fn text_input_role_rank(role: &str) -> u8 {
+@@ -696,7 +698,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
+ 
+         // 7. Deterministic postcondition verification + general UI diff via refreshed AX snapshot.
+         let verify_start = Instant::now();
+-        let (verified, verify_err, diff_summary) = {
++        let check = {
+             let _timing = TimingSpan::start(
+                 None,
+                 "action.verify_postconditions",
+@@ -705,6 +707,9 @@ impl<B: NativeBridge> AgentExecutor<B> {
+             self.verify_postconditions(&action, before_snap.as_ref(), screen_generation_before)
+                 .await
+         };
++        let verified = check.verified;
++        let verify_err = check.error;
++        let diff_summary = check.diff_summary;
+         let verification_ms = verify_start.elapsed().as_millis() as u64;
+         let mut open_url_status: Option<String> = None;
+         if action.action == ActionType::OpenUrl {
+@@ -772,7 +777,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
+ 
+         ActionResult {
+             action_id: action.id,
+-            success: verified,
++            success: check.success,
+             verified,
+             execution_ms,
+             verification_ms,
+@@ -816,7 +821,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
+         action: &Action,
+         before_snap: Option<&UiSnapshot>,
+         screen_generation_before: Option<u64>,
+-    ) -> (bool, Option<String>, Option<String>) {
++    ) -> PostconditionCheck {
+         let is_click_or_drag = matches!(
+             action.action,
+             ActionType::PressElement | ActionType::MouseClick | ActionType::MouseDrag
+@@ -865,9 +870,8 @@ impl<B: NativeBridge> AgentExecutor<B> {
+                 tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+             }
+             if let Err(e) = self.refresh_state(true).await {
+-                return (
+-                    false,
+-                    Some(format!("Verification refresh failed: {e}")),
++                return PostconditionCheck::failed(
++                    format!("Verification refresh failed: {e}"),
+                     None,
+                 );
+             }
+@@ -875,7 +879,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
+                 if let Some(snap) = self.cache.current() {
+                     if matches_expected(snap, action).is_ok() {
+                         let diff = summarize_ui_diff(before_snap, Some(snap));
+-                        return (true, None, diff);
++                        return PostconditionCheck::verified(diff);
+                     }
+                 }
+             }
+@@ -917,7 +921,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
+                         Some(summary) => format!("{summary}; {label}"),
+                         None => format!("Effect: {label}"),
+                     };
+-                    return (true, None, Some(effect));
++                    return PostconditionCheck::verified(Some(effect));
+                 }
+             }
+         }
+@@ -926,49 +930,138 @@ impl<B: NativeBridge> AgentExecutor<B> {
+             Some(snap) => {
+                 let diff = summarize_ui_diff(before_snap, Some(snap));
+                 if !needs_explicit {
+-                    if is_click_or_drag && screen_generation_before.is_some() {
++                    if is_click_or_drag {
+                         let ax_changed = diff
+                             .as_deref()
+                             .is_some_and(|value| !value.contains("no AX state change detected"));
+-                        if visual_change_detected {
+-                            let visual_effect = Some(match diff.as_deref() {
+-                                Some(value) if !ax_changed => {
+-                                    format!("{value}; visual screen change detected")
++                        let rule_input = crate::script::build_verification_rule_input(
++                            action,
++                            before_snap,
++                            false,
++                        );
++                        let decision = resolve_contract(&rule_input);
++                        let visual_obs = if screen_generation_before.is_some() {
++                            Some(visual_change_detected)
++                        } else {
++                            None
++                        };
++                        if let Some(contract) = decision.contract {
++                            let outcome = evaluate_contract(
++                                &contract,
++                                DispatchStatus::Accepted,
++                                0,
++                                0,
++                                Some(snap),
++                                visual_obs,
++                            );
++                            match outcome.verification {
++                                ActionVerificationStatus::Confirmed => {
++                                    PostconditionCheck::verified(diff)
+                                 }
+-                                Some(value) => format!("{value}; visual screen change detected"),
+-                                None => "Effect: visual screen change detected".to_string(),
+-                            });
+-                            (true, None, visual_effect)
++                                ActionVerificationStatus::EffectObserved => {
++                                    PostconditionCheck::verified(Some(append_verification_note(
++                                        diff,
++                                        "visual effect observed",
++                                    )))
++                                }
++                                ActionVerificationStatus::NotObserved => {
++                                    PostconditionCheck::accepted_unverified(Some(
++                                        append_verification_note(
++                                            diff,
++                                            "no post-action change observed yet",
++                                        ),
++                                    ))
++                                }
++                                ActionVerificationStatus::Indeterminate
++                                | ActionVerificationStatus::Unavailable
++                                | ActionVerificationStatus::NotApplicable => {
++                                    PostconditionCheck::accepted_unverified(Some(
++                                        append_verification_note(
++                                            diff,
++                                            "effect could not be confirmed from AX alone",
++                                        ),
++                                    ))
++                                }
++                            }
++                        } else if visual_change_detected {
++                            PostconditionCheck::verified(Some(append_verification_note(
++                                diff,
++                                "visual effect observed",
++                            )))
+                         } else if ax_changed {
+-                            (true, None, diff)
++                            PostconditionCheck::verified(diff)
+                         } else {
+-                            (
+-                                false,
+-                                Some("No accessibility or visual screen change detected after pointer action".into()),
+-                                diff,
+-                            )
++                            PostconditionCheck::accepted_unverified(Some(
++                                append_verification_note(
++                                    diff,
++                                    "no AX change observed",
++                                ),
++                            ))
+                         }
+                     } else {
+-                        (true, None, diff)
++                        PostconditionCheck::verified(diff)
+                     }
+                 } else {
+                     match matches_expected(snap, action) {
+-                        Ok(()) => (true, None, diff),
+-                        Err(reason) => {
+-                            (false, Some(format!("Postcondition failed: {reason}")), diff)
+-                        }
++                        Ok(()) => PostconditionCheck::verified(diff),
++                        Err(reason) => PostconditionCheck::failed(
++                            format!("Postcondition failed: {reason}"),
++                            diff,
++                        ),
+                     }
+                 }
+             }
+-            None => (
+-                false,
+-                Some("No UI snapshot available for verification".into()),
++            None => PostconditionCheck::failed(
++                "No UI snapshot available for verification".into(),
+                 None,
+             ),
+         }
+     }
+ }
+ 
++struct PostconditionCheck {
++    success: bool,
++    verified: bool,
++    error: Option<String>,
++    diff_summary: Option<String>,
++}
++
++impl PostconditionCheck {
++    fn verified(diff_summary: Option<String>) -> Self {
++        Self {
++            success: true,
++            verified: true,
++            error: None,
++            diff_summary,
++        }
++    }
++
++    fn accepted_unverified(diff_summary: Option<String>) -> Self {
++        Self {
++            success: true,
++            verified: false,
++            error: None,
++            diff_summary,
++        }
++    }
++
++    fn failed(error: String, diff_summary: Option<String>) -> Self {
++        Self {
++            success: false,
++            verified: false,
++            error: Some(error),
++            diff_summary,
++        }
++    }
++}
++
++fn append_verification_note(diff: Option<String>, note: &str) -> String {
++    match diff {
++        Some(value) if !value.trim().is_empty() => format!("{value}; {note}"),
++        _ => format!("Effect: {note}"),
++    }
++}
++
+ fn is_empty_expected(exp: &ExpectedResult) -> bool {
+     exp.active_bundle_id.is_none()
+         && exp.window_title_contains.is_none()
+diff --git a/skydive-locally-back-to-working/core/tests/phase6_executor_contracts.rs b/core/tests/phase6_executor_contracts.rs
+new file mode 100644
+index 0000000..64f718c
+--- /dev/null
++++ b/core/tests/phase6_executor_contracts.rs
+@@ -0,0 +1,271 @@
++//! Phase 6A tests: contract-based `verify_postconditions` inside `AgentExecutor`.
++
++use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge};
++use agent_core::executor::AgentExecutor;
++use agent_core::interrupt::InterruptController;
++use agent_core::policy::{PolicyConfig, PolicyEngine};
++use agent_core::schema::{
++    Action, ActionTarget, ActionType, AppEntry, ExpectedResult, MenuItemEntry, PermissionStatus,
++    Precondition, Rect, UiElement, UiSnapshot, VisionCapture,
++};
++use std::collections::BTreeMap;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::Arc;
++use std::time::Duration;
++use tokio::sync::Mutex;
++
++struct Phase6MockBridge {
++    snapshot: Arc<Mutex<UiSnapshot>>,
++    flip_checkbox_on_press: bool,
++    screen_changed: Arc<AtomicBool>,
++    capture_calls: Arc<AtomicUsize>,
++    action_calls: Arc<AtomicUsize>,
++}
++
++impl Phase6MockBridge {
++    fn new(
++        snapshot: UiSnapshot,
++        flip_checkbox_on_press: bool,
++        screen_changed: bool,
++    ) -> Self {
++        Self {
++            snapshot: Arc::new(Mutex::new(snapshot)),
++            flip_checkbox_on_press,
++            screen_changed: Arc::new(AtomicBool::new(screen_changed)),
++            capture_calls: Arc::new(AtomicUsize::new(0)),
++            action_calls: Arc::new(AtomicUsize::new(0)),
++        }
++    }
++}
++
++impl NativeBridge for Phase6MockBridge {
++    fn check_permissions(&self) -> BoxFuture<'_, Result<PermissionStatus, BridgeError>> {
++        Box::pin(async {
++            Ok(PermissionStatus {
++                accessibility_trusted: true,
++                screen_recording_granted: true,
++                microphone_granted: false,
++            })
++        })
++    }
++
++    fn list_apps(&self) -> BoxFuture<'_, Result<Vec<AppEntry>, BridgeError>> {
++        Box::pin(async { Ok(vec![]) })
++    }
++
++    fn list_menu_items(&self) -> BoxFuture<'_, Result<Vec<MenuItemEntry>, BridgeError>> {
++        Box::pin(async { Ok(vec![]) })
++    }
++
++    fn get_snapshot(
++        &self,
++        _force_refresh: bool,
++    ) -> BoxFuture<'_, Result<UiSnapshot, BridgeError>> {
++        let snap = Arc::clone(&self.snapshot);
++        Box::pin(async move { Ok(snap.lock().await.clone()) })
++    }
++
++    fn execute_native_action(
++        &self,
++        action: Action,
++    ) -> BoxFuture<'_, Result<Option<String>, BridgeError>> {
++        let snap = Arc::clone(&self.snapshot);
++        let flip = self.flip_checkbox_on_press;
++        let calls = Arc::clone(&self.action_calls);
++        Box::pin(async move {
++            calls.fetch_add(1, Ordering::SeqCst);
++            if flip && action.action == ActionType::PressElement {
++                let mut guard = snap.lock().await;
++                if let ActionTarget::ElementId { id } = &action.target {
++                    if let Some(el) = guard.elements.iter_mut().find(|e| e.id == *id) {
++                        el.is_checked = Some(true);
++                        el.value = Some("1".into());
++                    }
++                }
++            }
++            Ok(Some("dispatched".into()))
++        })
++    }
++
++    fn show_confirmation(
++        &self,
++        _title: String,
++        _detail: String,
++        _delay_ms: u64,
++    ) -> BoxFuture<'_, Result<bool, BridgeError>> {
++        Box::pin(async { Ok(true) })
++    }
++
++    fn set_agent_status(&self, _status: String) -> BoxFuture<'_, Result<(), BridgeError>> {
++        Box::pin(async { Ok(()) })
++    }
++
++    fn capture_ocr_with_image(
++        &self,
++        _include_image: bool,
++    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
++        let calls = Arc::clone(&self.capture_calls);
++        Box::pin(async move {
++            calls.fetch_add(1, Ordering::SeqCst);
++            Err(BridgeError::Remote(
++                "unexpected screenshot capture during Phase 6A contract evaluation".into(),
++            ))
++        })
++    }
++
++    fn screen_change_generation(&self) -> BoxFuture<'_, Result<Option<u64>, BridgeError>> {
++        Box::pin(async { Ok(Some(1)) })
++    }
++
++    fn wait_for_screen_change_since(
++        &self,
++        _since_generation: u64,
++        _timeout_ms: u64,
++    ) -> BoxFuture<'_, Result<bool, BridgeError>> {
++        let changed = self.screen_changed.load(Ordering::SeqCst);
++        Box::pin(async move { Ok(changed) })
++    }
++
++    fn wait_for_screen_change(
++        &self,
++        _timeout_ms: u64,
++    ) -> BoxFuture<'_, Result<bool, BridgeError>> {
++        let changed = self.screen_changed.load(Ordering::SeqCst);
++        Box::pin(async move { Ok(changed) })
++    }
++}
++
++fn base_snapshot(elements: Vec<UiElement>) -> UiSnapshot {
++    UiSnapshot {
++        timestamp_ms: 100,
++        app_name: "Demo".into(),
++        bundle_id: "com.example.Demo".into(),
++        pid: 42,
++        window_title: Some("Canvas".into()),
++        window_bounds: Some(Rect {
++            x: 0.0,
++            y: 0.0,
++            width: 1000.0,
++            height: 800.0,
++        }),
++        elements,
++        from_notification: true,
++        visible_windows: vec![],
++        page_ready_state: None,
++    }
++}
++
++fn make_executor(bridge: Phase6MockBridge) -> AgentExecutor<Phase6MockBridge> {
++    AgentExecutor::new(
++        bridge,
++        PolicyEngine::new(PolicyConfig {
++            min_action_interval: Duration::ZERO,
++            ..PolicyConfig::default()
++        }),
++        InterruptController::new(),
++    )
++}
++
++#[tokio::test]
++async fn opaque_canvas_click_returns_dispatch_success_without_false_failure() {
++    let bridge = Phase6MockBridge::new(base_snapshot(vec![]), false, false);
++    let capture_calls = Arc::clone(&bridge.capture_calls);
++    let action_calls = Arc::clone(&bridge.action_calls);
++    let mut exec = make_executor(bridge);
++    exec.refresh_state(true).await.unwrap();
++
++    let action = Action {
++        id: "act_canvas_click".into(),
++        action: ActionType::MouseClick,
++        target: ActionTarget::Coordinates { x: 400.0, y: 400.0 },
++        params: BTreeMap::new(),
++        preconditions: Precondition::default(),
++        expected_result: ExpectedResult::default(),
++    };
++
++    let res = exec.execute(action).await;
++    assert!(res.success, "dispatch succeeded; missing AX/pixel change must not be a false failure");
++    assert!(!res.verified, "no post-action change was observed");
++    assert!(res.error.is_none(), "no legacy error string should be emitted: {:?}", res.error);
++    assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
++    assert_eq!(action_calls.load(Ordering::SeqCst), 1, "must not auto-retry");
++}
++
++#[tokio::test]
++async fn native_checkbox_is_checked_flip_confirms_with_zero_captures() {
++    let checkbox = UiElement {
++        id: "ax_cb_1".into(),
++        role: "AXCheckBox".into(),
++        subrole: None,
++        title: Some("Enable grid".into()),
++        label: Some("Enable grid".into()),
++        value: Some("0".into()),
++        identifier: None,
++        bounds: Some(Rect {
++            x: 20.0,
++            y: 20.0,
++            width: 120.0,
++            height: 24.0,
++        }),
++        enabled: true,
++        focused: false,
++        actions: vec!["AXPress".into()],
++        parent_context: Some("toolbar".into()),
++        is_checked: Some(false),
++        is_selected: None,
++    };
++
++    let bridge = Phase6MockBridge::new(base_snapshot(vec![checkbox]), true, false);
++    let capture_calls = Arc::clone(&bridge.capture_calls);
++    let action_calls = Arc::clone(&bridge.action_calls);
++    let mut exec = make_executor(bridge);
++    exec.refresh_state(true).await.unwrap();
++
++    let action = Action {
++        id: "act_toggle_cb".into(),
++        action: ActionType::PressElement,
++        target: ActionTarget::ElementId {
++            id: "ax_cb_1".into(),
++        },
++        params: BTreeMap::new(),
++        preconditions: Precondition::default(),
++        expected_result: ExpectedResult::default(),
++    };
++
++    let res = exec.execute(action).await;
++    assert!(res.success);
++    assert!(res.verified, "semantic is_checked transition must confirm");
++    assert!(res.error.is_none());
++    assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
++    assert_eq!(action_calls.load(Ordering::SeqCst), 1);
++}
++
++#[tokio::test]
++async fn visual_screen_change_without_semantic_contract_notes_visual_effect() {
++    let bridge = Phase6MockBridge::new(base_snapshot(vec![]), false, true);
++    let capture_calls = Arc::clone(&bridge.capture_calls);
++    let mut exec = make_executor(bridge);
++    exec.refresh_state(true).await.unwrap();
++
++    let action = Action {
++        id: "act_drag_canvas".into(),
++        action: ActionType::MouseDrag,
++        target: ActionTarget::Coordinates { x: 200.0, y: 200.0 },
++        params: BTreeMap::new(),
++        preconditions: Precondition::default(),
++        expected_result: ExpectedResult::default(),
++    };
++
++    let res = exec.execute(action).await;
++    assert!(res.success);
++    assert!(res.verified);
++    assert!(res.error.is_none());
++    let obs = res.observed_value.unwrap_or_default();
++    assert!(
++        obs.contains("visual effect observed"),
++        "expected terse visual-effect label, got: {obs}"
++    );
++    assert!(!obs.contains("EffectObserved"));
++    assert!(!obs.contains("ActionVerificationStatus"));
++    assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
++}

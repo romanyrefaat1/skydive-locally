@@ -432,7 +432,9 @@ public final class AccessibilityObserver {
                 enabled: enabled,
                 focused: focused,
                 actions: actions,
-                parent_context: parentContext
+                parent_context: parentContext,
+                is_checked: extractChecked(element, role: role, valueStr: valueStr),
+                is_selected: extractSelected(element, role: role)
             )
             collected.append(dto)
             map[id] = element
@@ -577,7 +579,9 @@ public final class AccessibilityObserver {
                     enabled: enabled,
                     focused: focused,
                     actions: actions,
-                    parent_context: item.parentContext
+                    parent_context: item.parentContext,
+                    is_checked: extractChecked(item.element, role: role, valueStr: valueStr),
+                    is_selected: extractSelected(item.element, role: role)
                 )
                 collected.append(dto)
                 map[id] = item.element
@@ -680,6 +684,28 @@ public final class AccessibilityObserver {
         if let s = value as? String { return String(s.prefix(120)) }
         if let n = value as? NSNumber { return n.stringValue }
         return nil
+    }
+
+    private func extractChecked(_ el: AXUIElement, role: String, valueStr: String?) -> Bool? {
+        let isToggleRole = role == "AXCheckBox" || role == "AXRadioButton" || role == "AXSwitch" || role == "AXToggleButton"
+        guard isToggleRole else { return nil }
+        if let raw = valueStr?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch raw {
+            case "1", "true", "checked": return true
+            case "0", "false", "unchecked": return false
+            default: break
+            }
+        }
+        if let boolVal: Bool = copyAttr(el, kAXValueAttribute as CFString) {
+            return boolVal
+        }
+        return nil
+    }
+
+    private func extractSelected(_ el: AXUIElement, role: String) -> Bool? {
+        let isSelectableRole = role == "AXTab" || role == "AXRadioButton" || role == "AXRow" || role == "AXCheckBox" || role == "AXMenuItem" || role == "AXButton"
+        guard isSelectableRole else { return nil }
+        return copyAttr(el, kAXSelectedAttribute as CFString)
     }
 
     private func extractActions(_ el: AXUIElement) -> [String] {

@@ -158,6 +158,8 @@ async fn script_with_unavailable_contracts_adds_zero_captures_and_no_retries() {
         focused: false,
         actions: vec!["AXPress".into()],
         parent_context: Some("toolbar".into()),
+        is_checked: None,
+        is_selected: None,
     };
     let snap = UiSnapshot {
         timestamp_ms: 100,

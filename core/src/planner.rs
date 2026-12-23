@@ -495,8 +495,22 @@ pub fn parse_plan_json(raw: &str) -> Result<PlannerPlan, LlmError> {
         return parse_line_dsl_plan("escalate empty tier 1 response")
             .ok_or_else(|| LlmError::InvalidJson("Empty response".into()));
     }
-    parse_line_dsl_plan(json_slice)
-        .ok_or_else(|| LlmError::InvalidJson(format!("Could not parse line DSL: {json_slice}")))
+    if let Some(plan) = parse_line_dsl_plan(json_slice) {
+        return Ok(plan);
+    }
+    // Recover when a model emits brief reasoning prose before valid trailing DSL line(s).
+    let lines: Vec<&str> = json_slice.lines().collect();
+    for start in 1..lines.len() {
+        let candidate = lines[start..].join("\n");
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(plan) = parse_line_dsl_plan(trimmed) {
+            return Ok(plan);
+        }
+    }
+    Err(LlmError::InvalidJson(format!("Could not parse line DSL: {json_slice}")))
 }
 
 fn strip_matching_quotes(s: &str) -> &str {
@@ -2249,6 +2263,8 @@ mod tree_search_directive_tests {
                 focused: false,
                 actions: vec![],
                 parent_context: Some("list".into()),
+                is_checked: None,
+                is_selected: None,
             }],
             from_notification: false,
             visible_windows: vec![],

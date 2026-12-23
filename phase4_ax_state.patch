@@ -1,0 +1,702 @@
+diff --git a/native-macos/Sources/MacAgentNativeCore/Models.swift b/native-macos/Sources/MacAgentNativeCore/Models.swift
+index 0a3f77f..03bfdce 100644
+--- a/native-macos/Sources/MacAgentNativeCore/Models.swift
++++ b/native-macos/Sources/MacAgentNativeCore/Models.swift
+@@ -27,6 +27,8 @@ public struct UiElementDTO: Codable, Equatable {
+     public let focused: Bool
+     public let actions: [String]
+     public let parent_context: String?
++    public let is_checked: Bool?
++    public let is_selected: Bool?
+ 
+     public init(
+         id: String,
+@@ -40,7 +42,9 @@ public struct UiElementDTO: Codable, Equatable {
+         enabled: Bool,
+         focused: Bool,
+         actions: [String],
+-        parent_context: String? = nil
++        parent_context: String? = nil,
++        is_checked: Bool? = nil,
++        is_selected: Bool? = nil
+     ) {
+         self.id = id
+         self.role = role
+@@ -54,6 +58,8 @@ public struct UiElementDTO: Codable, Equatable {
+         self.focused = focused
+         self.actions = actions
+         self.parent_context = parent_context
++        self.is_checked = is_checked
++        self.is_selected = is_selected
+     }
+ }
+ 
+diff --git a/native-macos/Sources/MacAgentNativeCore/AccessibilityObserver.swift b/native-macos/Sources/MacAgentNativeCore/AccessibilityObserver.swift
+index 718762f..216600c 100644
+--- a/native-macos/Sources/MacAgentNativeCore/AccessibilityObserver.swift
++++ b/native-macos/Sources/MacAgentNativeCore/AccessibilityObserver.swift
+@@ -432,7 +432,9 @@ public final class AccessibilityObserver {
+                 enabled: enabled,
+                 focused: focused,
+                 actions: actions,
+-                parent_context: parentContext
++                parent_context: parentContext,
++                is_checked: extractChecked(element, role: role, valueStr: valueStr),
++                is_selected: extractSelected(element, role: role)
+             )
+             collected.append(dto)
+             map[id] = element
+@@ -577,7 +579,9 @@ public final class AccessibilityObserver {
+                     enabled: enabled,
+                     focused: focused,
+                     actions: actions,
+-                    parent_context: item.parentContext
++                    parent_context: item.parentContext,
++                    is_checked: extractChecked(item.element, role: role, valueStr: valueStr),
++                    is_selected: extractSelected(item.element, role: role)
+                 )
+                 collected.append(dto)
+                 map[id] = item.element
+@@ -682,6 +686,28 @@ public final class AccessibilityObserver {
+         return nil
+     }
+ 
++    private func extractChecked(_ el: AXUIElement, role: String, valueStr: String?) -> Bool? {
++        let isToggleRole = role == "AXCheckBox" || role == "AXRadioButton" || role == "AXSwitch" || role == "AXToggleButton"
++        guard isToggleRole else { return nil }
++        if let raw = valueStr?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
++            switch raw {
++            case "1", "true", "checked": return true
++            case "0", "false", "unchecked": return false
++            default: break
++            }
++        }
++        if let boolVal: Bool = copyAttr(el, kAXValueAttribute as CFString) {
++            return boolVal
++        }
++        return nil
++    }
++
++    private func extractSelected(_ el: AXUIElement, role: String) -> Bool? {
++        let isSelectableRole = role == "AXTab" || role == "AXRadioButton" || role == "AXRow" || role == "AXCheckBox" || role == "AXMenuItem" || role == "AXButton"
++        guard isSelectableRole else { return nil }
++        return copyAttr(el, kAXSelectedAttribute as CFString)
++    }
++
+     private func extractActions(_ el: AXUIElement) -> [String] {
+         var names: CFArray?
+         guard AXUIElementCopyActionNames(el, &names) == .success, let list = names as? [String] else {
+diff --git a/core/src/schema.rs b/core/src/schema.rs
+index 76940c3..aa808a0 100644
+--- a/core/src/schema.rs
++++ b/core/src/schema.rs
+@@ -50,6 +50,12 @@ pub struct UiElement {
+     /// Nearest meaningful semantic parent/landmark (e.g. "toolbar", "sidebar", "webpage > search").
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub parent_context: Option<String>,
++    /// Optional binary checked state exposed by checkbox/switch/radio/toggle AX roles.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub is_checked: Option<bool>,
++    /// Optional selection state exposed by `kAXSelectedAttribute` (tabs, rows, radios, toolbar buttons).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub is_selected: Option<bool>,
+ }
+ 
+ /// Summary of another visible on-screen window (e.g. tiled beside the focused app).
+diff --git a/core/src/action_verification.rs b/core/src/action_verification.rs
+index cb46ce2..d1a22a3 100644
+--- a/core/src/action_verification.rs
++++ b/core/src/action_verification.rs
+@@ -145,6 +145,10 @@ pub struct AccessibilityCapabilities {
+     pub focused: bool,
+     #[serde(default)]
+     pub actions: Vec<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub is_checked: Option<bool>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub is_selected: Option<bool>,
+ }
+ 
+ impl From<&UiElement> for AccessibilityCapabilities {
+@@ -160,6 +164,8 @@ impl From<&UiElement> for AccessibilityCapabilities {
+             enabled: el.enabled,
+             focused: el.focused,
+             actions: el.actions.clone(),
++            is_checked: el.is_checked,
++            is_selected: el.is_selected,
+         }
+     }
+ }
+diff --git a/core/src/verification_resolver.rs b/core/src/verification_resolver.rs
+index 636257d..359282a 100644
+--- a/core/src/verification_resolver.rs
++++ b/core/src/verification_resolver.rs
+@@ -111,6 +111,10 @@ fn is_radio_role(role: &str) -> bool {
+     matches!(role, "AXRadioButton" | "DOM:radio")
+ }
+ 
++fn is_selectable_tab_role(role: &str) -> bool {
++    matches!(role, "AXTab" | "DOM:tab")
++}
++
+ fn expected_binary_toggle(current: &str) -> Option<String> {
+     match current.trim().to_ascii_lowercase().as_str() {
+         "0" => Some("1".to_string()),
+@@ -320,6 +324,40 @@ pub fn resolve_contract(input: &VerificationRuleInput) -> ResolverDecision {
+                 (&input.target_identity, &input.ax_capabilities)
+             {
+                 if is_checkbox_like_role(&caps.role) {
++                    if let Some(checked) = caps.is_checked {
++                        let contract = VerificationContract {
++                            action_id: input.action.id.clone(),
++                            method: VerificationMethod::AccessibilityProperty,
++                            target: input.target_identity.clone(),
++                            expected: ExpectedPostcondition::PropertyValueEquals {
++                                property: "is_checked".to_string(),
++                                expected_value: (!checked).to_string(),
++                            },
++                            baseline: default_baseline(input),
++                            max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
++                        };
++                        return ResolverDecision::semantic(
++                            contract,
++                            "accessible checkbox/switch exposes is_checked transition",
++                        );
++                    }
++                    if let Some(selected) = caps.is_selected {
++                        let contract = VerificationContract {
++                            action_id: input.action.id.clone(),
++                            method: VerificationMethod::AccessibilityProperty,
++                            target: input.target_identity.clone(),
++                            expected: ExpectedPostcondition::PropertyValueEquals {
++                                property: "is_selected".to_string(),
++                                expected_value: (!selected).to_string(),
++                            },
++                            baseline: default_baseline(input),
++                            max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
++                        };
++                        return ResolverDecision::semantic(
++                            contract,
++                            "accessible checkbox/switch exposes is_selected transition",
++                        );
++                    }
+                     if let Some(current_val) = caps.value.as_deref() {
+                         if let Some(expected_value) = expected_binary_toggle(current_val) {
+                             let contract = VerificationContract {
+@@ -343,35 +381,81 @@ pub fn resolve_contract(input: &VerificationRuleInput) -> ResolverDecision {
+                         "checkbox/switch does not expose a readable binary value yet",
+                     );
+                 }
+-                if is_radio_role(&caps.role) {
+-                    if let Some(current_val) = caps.value.as_deref() {
+-                        let lower = current_val.trim().to_ascii_lowercase();
+-                        if matches!(lower.as_str(), "0" | "false" | "unchecked") {
+-                            let expected_value = if lower == "0" {
+-                                "1".to_string()
+-                            } else {
+-                                "true".to_string()
++                if is_radio_role(&caps.role) || is_selectable_tab_role(&caps.role) {
++                    if let Some(selected) = caps.is_selected {
++                        if !selected {
++                            let contract = VerificationContract {
++                                action_id: input.action.id.clone(),
++                                method: VerificationMethod::AccessibilityProperty,
++                                target: input.target_identity.clone(),
++                                expected: ExpectedPostcondition::PropertyValueEquals {
++                                    property: "is_selected".to_string(),
++                                    expected_value: "true".to_string(),
++                                },
++                                baseline: default_baseline(input),
++                                max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
+                             };
++                            return ResolverDecision::semantic(
++                                contract,
++                                "unselected radio/tab exposes is_selected transition",
++                            );
++                        }
++                        return ResolverDecision::unavailable(
++                            "radio/tab appears already selected; click may be a no-op",
++                        );
++                    }
++                    if let Some(checked) = caps.is_checked {
++                        if !checked {
+                             let contract = VerificationContract {
+                                 action_id: input.action.id.clone(),
+                                 method: VerificationMethod::AccessibilityProperty,
+                                 target: input.target_identity.clone(),
+                                 expected: ExpectedPostcondition::PropertyValueEquals {
+-                                    property: "value".to_string(),
+-                                    expected_value,
++                                    property: "is_checked".to_string(),
++                                    expected_value: "true".to_string(),
+                                 },
+                                 baseline: default_baseline(input),
+                                 max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
+                             };
+                             return ResolverDecision::semantic(
+                                 contract,
+-                                "unselected radio button exposes state transition",
++                                "unselected radio/tab exposes is_checked transition",
+                             );
+                         }
+                         return ResolverDecision::unavailable(
+-                            "radio button appears already selected; click may be a no-op",
++                            "radio/tab appears already checked; click may be a no-op",
+                         );
+                     }
++                    if is_radio_role(&caps.role) {
++                        if let Some(current_val) = caps.value.as_deref() {
++                            let lower = current_val.trim().to_ascii_lowercase();
++                            if matches!(lower.as_str(), "0" | "false" | "unchecked") {
++                                let expected_value = if lower == "0" {
++                                    "1".to_string()
++                                } else {
++                                    "true".to_string()
++                                };
++                                let contract = VerificationContract {
++                                    action_id: input.action.id.clone(),
++                                    method: VerificationMethod::AccessibilityProperty,
++                                    target: input.target_identity.clone(),
++                                    expected: ExpectedPostcondition::PropertyValueEquals {
++                                        property: "value".to_string(),
++                                        expected_value,
++                                    },
++                                    baseline: default_baseline(input),
++                                    max_wait_ms: DEFAULT_CONTRACT_MAX_WAIT_MS,
++                                };
++                                return ResolverDecision::semantic(
++                                    contract,
++                                    "unselected radio button exposes state transition",
++                                );
++                            }
++                            return ResolverDecision::unavailable(
++                                "radio button appears already selected; click may be a no-op",
++                            );
++                        }
++                    }
+                 }
+             }
+             if let Some(contract) = build_explicit_expected_contract(input) {
+@@ -604,6 +688,20 @@ pub fn evaluate_contract(
+                             ActionVerificationStatus::NotObserved
+                         }
+                     }
++                    Some(el) if property == "is_checked" => match el.is_checked {
++                        Some(actual) if actual.to_string() == *expected_value => {
++                            ActionVerificationStatus::Confirmed
++                        }
++                        Some(_) => ActionVerificationStatus::NotObserved,
++                        None => ActionVerificationStatus::Indeterminate,
++                    },
++                    Some(el) if property == "is_selected" => match el.is_selected {
++                        Some(actual) if actual.to_string() == *expected_value => {
++                            ActionVerificationStatus::Confirmed
++                        }
++                        Some(_) => ActionVerificationStatus::NotObserved,
++                        None => ActionVerificationStatus::Indeterminate,
++                    },
+                     Some(_) | None => ActionVerificationStatus::Indeterminate,
+                 }
+             }
+diff --git a/core/src/executor.rs b/core/src/executor.rs
+index 94f505b..275e96f 100644
+--- a/core/src/executor.rs
++++ b/core/src/executor.rs
+@@ -1193,6 +1193,8 @@ mod text_input_tests {
+             focused,
+             actions: vec![],
+             parent_context: Some("webpage".into()),
++            is_checked: None,
++            is_selected: None,
+         }
+     }
+ 
+diff --git a/core/src/loop_runner.rs b/core/src/loop_runner.rs
+index 1405b16..a3fcf36 100644
+--- a/core/src/loop_runner.rs
++++ b/core/src/loop_runner.rs
+@@ -4807,6 +4807,8 @@ mod tests {
+                 focused: false,
+                 actions: vec!["AXPress".into()],
+                 parent_context: Some("toolbar".into()),
++                is_checked: None,
++                is_selected: None,
+             }],
+             from_notification: false,
+             visible_windows: vec![],
+@@ -5264,6 +5266,8 @@ mod tree_search_context_tests {
+                         value: None,
+                         identifier: None,
+                         parent_context: Some("list".into()),
++                        is_checked: None,
++                        is_selected: None,
+                         enabled: true,
+                         actions: vec!["AXPress".into()],
+                         bounds: None,
+diff --git a/core/src/main.rs b/core/src/main.rs
+index c234d40..fb58e99 100644
+--- a/core/src/main.rs
++++ b/core/src/main.rs
+@@ -77,6 +77,8 @@ impl NativeBridge for MockTextEditBridge {
+                     focused: true,
+                     actions: vec!["AXConfirm".to_string()],
+                     parent_context: None,
++                    is_checked: None,
++                    is_selected: None,
+                 }]
+             } else {
+                 vec![]
+diff --git a/core/src/planner.rs b/core/src/planner.rs
+index 7130014..49c5dd1 100644
+--- a/core/src/planner.rs
++++ b/core/src/planner.rs
+@@ -2249,6 +2249,8 @@ mod tree_search_directive_tests {
+                 focused: false,
+                 actions: vec![],
+                 parent_context: Some("list".into()),
++                is_checked: None,
++                is_selected: None,
+             }],
+             from_notification: false,
+             visible_windows: vec![],
+diff --git a/core/src/ui_tars.rs b/core/src/ui_tars.rs
+index 381c015..884319c 100644
+--- a/core/src/ui_tars.rs
++++ b/core/src/ui_tars.rs
+@@ -1785,6 +1785,8 @@ mod tests {
+             focused: true,
+             actions: vec![],
+             parent_context: Some("webpage".into()),
++            is_checked: None,
++            is_selected: None,
+         });
+         let constraints = super::build_action_constraints(&snap, &[]);
+         assert!(constraints
+diff --git a/core/tests/phase1_tests.rs b/core/tests/phase1_tests.rs
+index 0860445..f8c9e65 100644
+--- a/core/tests/phase1_tests.rs
++++ b/core/tests/phase1_tests.rs
+@@ -31,6 +31,8 @@ fn sample_element(id: &str, role: &str, value: Option<&str>, x: f64) -> UiElemen
+         focused: false,
+         actions: vec!["AXPress".to_string()],
+         parent_context: None,
++        is_checked: None,
++        is_selected: None,
+     }
+ }
+ 
+diff --git a/core/tests/phase2_tests.rs b/core/tests/phase2_tests.rs
+index b9bf2f4..c676d8f 100644
+--- a/core/tests/phase2_tests.rs
++++ b/core/tests/phase2_tests.rs
+@@ -102,6 +102,8 @@ impl NativeBridge for MockBridge {
+                     focused: false,
+                     actions: vec!["AXPress".into()],
+                     parent_context: None,
++                    is_checked: None,
++                    is_selected: None,
+                 }];
+                 return Ok(Some("https://example.com".into()));
+             }
+@@ -179,6 +181,8 @@ fn trace_redacts_secure_fields_and_credentials() {
+             focused: true,
+             actions: vec![],
+             parent_context: None,
++            is_checked: None,
++            is_selected: None,
+         }],
+         from_notification: true,
+         visible_windows: vec![],
+@@ -234,6 +238,8 @@ async fn task_loop_executes_verifies_and_completes() {
+             focused: true,
+             actions: vec!["AXConfirm".into()],
+             parent_context: None,
++            is_checked: None,
++            is_selected: None,
+         }],
+         from_notification: true,
+         visible_windows: vec![],
+@@ -301,6 +307,8 @@ async fn executor_normalizes_pressable_element_clicks_and_rejects_stale_ids() {
+         focused: false,
+         actions: vec!["AXPress".into()],
+         parent_context: None,
++        is_checked: None,
++        is_selected: None,
+     };
+     let snapshot = UiSnapshot {
+         timestamp_ms: 1,
+diff --git a/core/tests/phase4_tests.rs b/core/tests/phase4_tests.rs
+index 9281a41..485e97e 100644
+--- a/core/tests/phase4_tests.rs
++++ b/core/tests/phase4_tests.rs
+@@ -31,6 +31,8 @@ fn make_el(role: &str, title: Option<&str>) -> UiElement {
+         focused: false,
+         actions: vec![],
+         parent_context: None,
++        is_checked: None,
++        is_selected: None,
+     }
+ }
+ 
+diff --git a/core/tests/phase1_contracts.rs b/core/tests/phase1_contracts.rs
+index 6e1bc8b..f247bc5 100644
+--- a/core/tests/phase1_contracts.rs
++++ b/core/tests/phase1_contracts.rs
+@@ -248,6 +248,8 @@ fn resolver_input_reuses_existing_action_and_ui_element_types() {
+         focused: false,
+         actions: vec!["AXPress".into()],
+         parent_context: Some("form".into()),
++        is_checked: None,
++        is_selected: None,
+     };
+     let snap = UiSnapshot {
+         timestamp_ms: 999,
+diff --git a/core/tests/phase2_resolver.rs b/core/tests/phase2_resolver.rs
+index 304b1b8..f273977 100644
+--- a/core/tests/phase2_resolver.rs
++++ b/core/tests/phase2_resolver.rs
+@@ -58,6 +58,8 @@ fn make_el(id: &str, role: &str, value: Option<&str>, bounds: Rect) -> UiElement
+         focused: false,
+         actions: vec!["AXPress".into()],
+         parent_context: None,
++        is_checked: None,
++        is_selected: None,
+     }
+ }
+ 
+diff --git a/core/tests/phase2_zero_capture.rs b/core/tests/phase2_zero_capture.rs
+index 44bba12..bafbd08 100644
+--- a/core/tests/phase2_zero_capture.rs
++++ b/core/tests/phase2_zero_capture.rs
+@@ -158,6 +158,8 @@ async fn script_with_unavailable_contracts_adds_zero_captures_and_no_retries() {
+         focused: false,
+         actions: vec!["AXPress".into()],
+         parent_context: Some("toolbar".into()),
++        is_checked: None,
++        is_selected: None,
+     };
+     let snap = UiSnapshot {
+         timestamp_ms: 100,
+diff --git a/core/tests/phase4_ax_state.rs b/core/tests/phase4_ax_state.rs
+new file mode 100644
+index 0000000..d905ed1
+--- /dev/null
++++ b/core/tests/phase4_ax_state.rs
+@@ -0,0 +1,217 @@
++//! Phase 4 tests verifying `is_checked` and `is_selected` AX state flows from
++//! `UiElement` -> `AccessibilityCapabilities` -> `resolve_contract` -> `evaluate_contract`.
++
++use agent_core::action_verification::{
++    AccessibilityCapabilities, ActionVerificationStatus, DispatchStatus, ExpectedPostcondition,
++    TargetIdentity, VerificationAvailability, VerificationRuleInput,
++};
++use agent_core::schema::{Action, ActionTarget, ActionType, Rect, UiElement, UiSnapshot};
++use agent_core::verification_resolver::{evaluate_contract, resolve_contract, ResolverDecision};
++
++fn make_el(
++    id: &str,
++    role: &str,
++    is_checked: Option<bool>,
++    is_selected: Option<bool>,
++) -> UiElement {
++    UiElement {
++        id: id.to_string(),
++        role: role.to_string(),
++        subrole: None,
++        title: Some("Rectangle".to_string()),
++        label: Some("Rectangle".to_string()),
++        value: None,
++        identifier: None,
++        bounds: Some(Rect {
++            x: 100.0,
++            y: 40.0,
++            width: 32.0,
++            height: 32.0,
++        }),
++        enabled: true,
++        focused: false,
++        actions: vec!["AXPress".to_string()],
++        parent_context: Some("toolbar".to_string()),
++        is_checked,
++        is_selected,
++    }
++}
++
++fn make_snapshot(elements: Vec<UiElement>) -> UiSnapshot {
++    UiSnapshot {
++        timestamp_ms: 0,
++        app_name: "Demo".to_string(),
++        bundle_id: "com.example.demo".to_string(),
++        pid: 100,
++        window_title: Some("Canvas".to_string()),
++        window_bounds: None,
++        elements,
++        from_notification: false,
++        visible_windows: vec![],
++        page_ready_state: None,
++    }
++}
++
++fn press_action(element_id: &str) -> Action {
++    Action {
++        id: "act_press_1".to_string(),
++        action: ActionType::PressElement,
++        target: Some(ActionTarget {
++            element_id: Some(element_id.to_string()),
++            x: None,
++            y: None,
++            end_x: None,
++            end_y: None,
++            app_name: None,
++            bundle_id: None,
++            menu_path: None,
++        }),
++        text: None,
++        keys: None,
++        scroll_direction: None,
++        scroll_amount: None,
++        rationale: "select toolbar tool".to_string(),
++        requires_confirmation: false,
++    }
++}
++
++#[test]
++fn ax_state_fields_copy_and_omit_when_none() {
++    let empty = make_el("ax_1", "AXCheckBox", None, None);
++    let json = serde_json::to_string(&empty).unwrap();
++    assert!(!json.contains("is_checked"));
++    assert!(!json.contains("is_selected"));
++
++    let caps_empty = AccessibilityCapabilities::from(&empty);
++    assert_eq!(caps_empty.is_checked, None);
++    assert_eq!(caps_empty.is_selected, None);
++
++    let populated = make_el("ax_2", "AXCheckBox", Some(true), Some(false));
++    let caps = AccessibilityCapabilities::from(&populated);
++    assert_eq!(caps.is_checked, Some(true));
++    assert_eq!(caps.is_selected, Some(false));
++}
++
++#[test]
++fn checkbox_without_value_confirms_via_is_checked_transition() {
++    let before_el = make_el("ax_rect", "AXCheckBox", Some(false), None);
++    let input = VerificationRuleInput {
++        action: press_action("ax_rect"),
++        target_identity: TargetIdentity::AxElement {
++            element_id: "ax_rect".to_string(),
++            role: "AXCheckBox".to_string(),
++        },
++        ax_capabilities: Some(AccessibilityCapabilities::from(&before_el)),
++        window_identity: None,
++        baseline: None,
++        explicit_expected: None,
++    };
++
++    let decision = resolve_contract(&input);
++    let ResolverDecision::Contract {
++        availability,
++        contract,
++        ..
++    } = decision
++    else {
++        panic!("expected Contract for checkbox with is_checked");
++    };
++    assert_eq!(availability, VerificationAvailability::AvailableSemantic);
++    assert_eq!(
++        contract.expected,
++        ExpectedPostcondition::PropertyValueEquals {
++            property: "is_checked".to_string(),
++            expected_value: "true".to_string(),
++        }
++    );
++
++    let after_confirmed = make_snapshot(vec![make_el("ax_rect", "AXCheckBox", Some(true), None)]);
++    let outcome = evaluate_contract(
++        &contract,
++        DispatchStatus::Accepted,
++        Some(&after_confirmed),
++        None,
++        None,
++        5,
++        1,
++    );
++    assert_eq!(outcome.verification, ActionVerificationStatus::Confirmed);
++
++    let after_unchanged = make_snapshot(vec![make_el("ax_rect", "AXCheckBox", Some(false), None)]);
++    let unchanged = evaluate_contract(
++        &contract,
++        DispatchStatus::Accepted,
++        Some(&after_unchanged),
++        None,
++        None,
++        5,
++        1,
++    );
++    assert_eq!(unchanged.verification, ActionVerificationStatus::NotObserved);
++}
++
++#[test]
++fn tab_uses_is_selected_and_skips_when_already_selected() {
++    let unselected_tab = make_el("ax_tab_2", "AXTab", None, Some(false));
++    let input = VerificationRuleInput {
++        action: press_action("ax_tab_2"),
++        target_identity: TargetIdentity::AxElement {
++            element_id: "ax_tab_2".to_string(),
++            role: "AXTab".to_string(),
++        },
++        ax_capabilities: Some(AccessibilityCapabilities::from(&unselected_tab)),
++        window_identity: None,
++        baseline: None,
++        explicit_expected: None,
++    };
++
++    let ResolverDecision::Contract {
++        availability,
++        contract,
++        ..
++    } = resolve_contract(&input)
++    else {
++        panic!("expected Contract for unselected tab");
++    };
++    assert_eq!(availability, VerificationAvailability::AvailableSemantic);
++    assert_eq!(
++        contract.expected,
++        ExpectedPostcondition::PropertyValueEquals {
++            property: "is_selected".to_string(),
++            expected_value: "true".to_string(),
++        }
++    );
++
++    let after = make_snapshot(vec![make_el("ax_tab_2", "AXTab", None, Some(true))]);
++    let outcome = evaluate_contract(
++        &contract,
++        DispatchStatus::Accepted,
++        Some(&after),
++        None,
++        None,
++        5,
++        1,
++    );
++    assert_eq!(outcome.verification, ActionVerificationStatus::Confirmed);
++
++    // Already selected tab must not invent a contract.
++    let selected_tab = make_el("ax_tab_1", "AXTab", None, Some(true));
++    let already_selected = VerificationRuleInput {
++        action: press_action("ax_tab_1"),
++        target_identity: TargetIdentity::AxElement {
++            element_id: "ax_tab_1".to_string(),
++            role: "AXTab".to_string(),
++        },
++        ax_capabilities: Some(AccessibilityCapabilities::from(&selected_tab)),
++        window_identity: None,
++        baseline: None,
++        explicit_expected: None,
++    };
++    assert!(matches!(
++        resolve_contract(&already_selected),
++        ResolverDecision::NoContract {
++            availability: VerificationAvailability::Unavailable,
++            ..
++        }
++    ));
++}

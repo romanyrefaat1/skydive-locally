@@ -58,6 +58,8 @@ fn make_el(id: &str, role: &str, value: Option<&str>, bounds: Rect) -> UiElement
         focused: false,
         actions: vec!["AXPress".into()],
         parent_context: None,
+        is_checked: None,
+        is_selected: None,
     }
 }
 

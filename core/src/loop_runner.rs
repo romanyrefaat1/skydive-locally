@@ -412,6 +412,8 @@ async fn run_task_loop_inner<
     let mut last_seen_capture: Option<crate::schema::VisionCapture> = None;
     let mut pending_screenshot_request: Option<String> = None;
     let mut active_crop_rect: Option<[f64; 4]> = None;
+    let mut scope_manager = crate::observation_scope::ObservationScopeManager::new();
+    let mut unverified_action_ledger: Vec<String> = Vec::new();
     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
     let mut pending_writing_ready = false;
     let initial_bundle_id = exec
@@ -1075,8 +1077,39 @@ async fn run_task_loop_inner<
                             ));
                         }
                     }
-                    if capture.image_base64.is_some() && capture_crop_rect.is_none() {
-                        last_seen_capture = Some(capture.clone());
+                    if capture.image_base64.is_some() {
+                        if capture_crop_rect.is_none() {
+                            last_seen_capture = Some(capture.clone());
+                        }
+                        if let Some(snap) = exec.cache().current() {
+                            let win = crate::action_verification::WindowIdentity::from(snap);
+                            let scope = if let Some(rect) = capture_crop_rect.or(turn_crop_rect) {
+                                crate::observation_scope::ObservationScope::region(
+                                    format!("turn_{next_turn}_region"),
+                                    Some(win.clone()),
+                                    rect,
+                                    0.0,
+                                    snap.timestamp_ms,
+                                    None,
+                                )
+                                .unwrap_or_else(|_| {
+                                    crate::observation_scope::ObservationScope::focused_app(
+                                        format!("turn_{next_turn}_focused"),
+                                        win,
+                                        snap.timestamp_ms,
+                                        None,
+                                    )
+                                })
+                            } else {
+                                crate::observation_scope::ObservationScope::focused_app(
+                                    format!("turn_{next_turn}_focused"),
+                                    win,
+                                    snap.timestamp_ms,
+                                    None,
+                                )
+                            };
+                            scope_manager.record(scope);
+                        }
                     }
                 }
                 active_crop_rect = turn_crop_rect;
@@ -1945,6 +1978,17 @@ async fn run_task_loop_inner<
                     .count();
                 ui_actions_taken += completed_ui_actions;
                 actions_since_visual_checkpoint += completed_ui_actions;
+                for step_feedback in &outcome.completed_steps {
+                    if step_feedback.contains("(result unclear)")
+                        || step_feedback.contains("(no change observed)")
+                        || step_feedback.contains("(unverified)")
+                    {
+                        if unverified_action_ledger.len() >= 8 {
+                            unverified_action_ledger.remove(0);
+                        }
+                        unverified_action_ledger.push(step_feedback.clone());
+                    }
+                }
                 if completed_ui_actions > 0 {
                     visual_checkpoints_taken = 0;
                     consecutive_visual_checkpoints_no_progress = 0;
@@ -2171,6 +2215,31 @@ async fn run_task_loop_inner<
                         ));
                         continue;
                     }
+                    crate::script::ScriptStopReason::WaitBoundary { spec, outcome, .. } => {
+                        if matches!(
+                            outcome,
+                            crate::action_verification::WaitOutcome::Interrupted { .. }
+                        ) {
+                            let reason = match outcome {
+                                crate::action_verification::WaitOutcome::Interrupted {
+                                    reason,
+                                    ..
+                                } => reason,
+                                _ => unreachable!(),
+                            };
+                            return TaskOutcome {
+                                completed: false,
+                                summary: format!("Stopped during wait: {reason}"),
+                                steps_taken,
+                                replans,
+                            };
+                        }
+                        if spec.is_event_driven() {
+                            force_visual_next_turn = true;
+                        }
+                        last_error = Some(feedback);
+                        continue;
+                    }
                     crate::script::ScriptStopReason::Watch { condition } => {
                         exit_capture.pending_watch_condition = Some(condition);
                         last_error = Some(feedback);
@@ -2207,7 +2276,6 @@ async fn run_task_loop_inner<
                                 matches!(
                                     line.stmt,
                                     crate::script::ScriptStmt::Wait(_)
-                                        | crate::script::ScriptStmt::WaitDiff { .. }
                                         | crate::script::ScriptStmt::Check { .. }
                                         | crate::script::ScriptStmt::ScreenshotMark
                                 )
@@ -2220,21 +2288,28 @@ async fn run_task_loop_inner<
                             visual_checkpoints_taken += 1;
                             actions_since_visual_checkpoint = 0;
                             force_visual_next_turn = true;
+                            if let Some(snap) = exec.cache().current() {
+                                let win = crate::action_verification::WindowIdentity::from(snap);
+                                scope_manager.invalidate_if_stale(Some(&win), None);
+                            }
+                            let active_scope = scope_manager.active().map(|s| s.capture_mode());
+                            let ledger_note = format_checkpoint_ledger_summary(
+                                &unverified_action_ledger,
+                                active_scope,
+                            );
+                            unverified_action_ledger.clear();
+                            let suffix = ledger_note
+                                .map(|n| format!(" {n}"))
+                                .unwrap_or_default();
                             last_error = Some(format!(
-                                "{feedback} | CHECKPOINT REQUIRED: {max_actions_without_visual_checkpoint}+ actions ran without visual verification. Inspect the fresh screenshot before continuing; do not redraw items already visible."
+                                "{feedback} | CHECKPOINT REQUIRED: {max_actions_without_visual_checkpoint}+ actions ran without visual verification. Inspect the fresh screenshot before continuing; do not redraw items already visible.{suffix}"
                             ));
                             continue;
                         }
-                        return TaskOutcome {
-                            completed: true,
-                            summary: format!(
-                                "Completed {} step(s): {}",
-                                outcome.completed_steps.len(),
-                                feedback
-                            ),
-                            steps_taken,
-                            replans,
-                        };
+                        // Completing a script chunk only means all emitted lines ran — let the
+                        // planner decide the next step or emit done/reply when the full goal is met.
+                        last_error = Some(feedback);
+                        continue;
                     }
                 }
             }
@@ -2361,6 +2436,18 @@ async fn run_task_loop_inner<
                         "Effect: \"{active_instruction}\" is an ongoing turn-taking task, so `done` is NOT accepted until the game or interaction genuinely ends. Make your next move or emit `watch <condition>` to wait for the external change."
                     ));
                     continue;
+                }
+                if last_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("Policy denied:"))
+                {
+                    publish_agent_status(exec.bridge(), "reply", &summary).await;
+                    return TaskOutcome {
+                        completed: false,
+                        summary,
+                        steps_taken,
+                        replans,
+                    };
                 }
                 let observation_available = match tier {
                     CompletionTier::Text => exec.cache().current().is_some(),
@@ -4783,6 +4870,8 @@ mod tests {
                 focused: false,
                 actions: vec!["AXPress".into()],
                 parent_context: Some("toolbar".into()),
+                is_checked: None,
+                is_selected: None,
             }],
             from_notification: false,
             visible_windows: vec![],
@@ -5257,4 +5346,22 @@ mod tree_search_context_tests {
         assert!(!prompt.contains("q1_hit_7"));
         assert!(prompt.len() <= 7_200);
     }
+}
+
+/// Formats a terse, jargon-free checkpoint addendum listing unverified/unresolved
+/// actions accumulated since the last visual checkpoint and the active scope mode.
+pub fn format_checkpoint_ledger_summary(
+    unresolved: &[String],
+    active_scope: Option<&str>,
+) -> Option<String> {
+    if unresolved.is_empty() {
+        return None;
+    }
+    let scope_part = active_scope
+        .map(|s| format!(" [scope: {s}]"))
+        .unwrap_or_default();
+    Some(format!(
+        "Unconfirmed steps to check in screenshot{scope_part}: {}",
+        unresolved.join("; ")
+    ))
 }

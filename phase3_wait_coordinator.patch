@@ -1,0 +1,1330 @@
+diff --git a/core/src/action_verification.rs b/core/src/action_verification.rs
+index 1b48f60..cb46ce2 100644
+--- a/core/src/action_verification.rs
++++ b/core/src/action_verification.rs
+@@ -430,6 +430,8 @@ pub const REGION_WAIT_MAX_SECS: f64 = 120.0;
+ #[serde(tag = "kind", rename_all = "snake_case")]
+ pub enum WaitSpec {
+     Fixed { duration_ms: u64 },
++    FullScreen { timeout_ms: Option<u64> },
++    FocusedApp { timeout_ms: Option<u64> },
+     RegionChange { rect: [f64; 4], timeout_ms: u64 },
+ }
+ 
+@@ -478,6 +480,16 @@ impl WaitSpec {
+         })
+     }
+ 
++    pub fn full_screen(timeout_secs: Option<f64>) -> Result<Self, String> {
++        let timeout_ms = parse_optional_event_timeout_ms("wait full_screen", timeout_secs)?;
++        Ok(Self::FullScreen { timeout_ms })
++    }
++
++    pub fn focused_app(timeout_secs: Option<f64>) -> Result<Self, String> {
++        let timeout_ms = parse_optional_event_timeout_ms("wait focused_app", timeout_secs)?;
++        Ok(Self::FocusedApp { timeout_ms })
++    }
++
+     pub fn validate(&self) -> Result<(), String> {
+         match *self {
+             Self::Fixed { duration_ms } => {
+@@ -490,11 +502,47 @@ impl WaitSpec {
+                 }
+                 Ok(())
+             }
++            Self::FullScreen { timeout_ms } => {
++                parse_optional_event_timeout_ms(
++                    "wait full_screen",
++                    timeout_ms.map(|ms| ms as f64 / 1000.0),
++                )
++                .map(|_| ())
++            }
++            Self::FocusedApp { timeout_ms } => {
++                parse_optional_event_timeout_ms(
++                    "wait focused_app",
++                    timeout_ms.map(|ms| ms as f64 / 1000.0),
++                )
++                .map(|_| ())
++            }
+             Self::RegionChange { rect, timeout_ms } => {
+                 Self::region_change(rect, Some(timeout_ms as f64 / 1000.0)).map(|_| ())
+             }
+         }
+     }
++
++    pub fn is_event_driven(&self) -> bool {
++        !matches!(self, Self::Fixed { .. })
++    }
++}
++
++fn parse_optional_event_timeout_ms(
++    label: &str,
++    timeout_secs: Option<f64>,
++) -> Result<Option<u64>, String> {
++    let Some(secs) = timeout_secs else {
++        return Ok(None);
++    };
++    if !secs.is_finite() {
++        return Err(format!("{label} timeout must be a finite number of seconds"));
++    }
++    if !(REGION_WAIT_MIN_SECS..=REGION_WAIT_MAX_SECS).contains(&secs) {
++        return Err(format!(
++            "{label} timeout {secs} must be between {REGION_WAIT_MIN_SECS} and {REGION_WAIT_MAX_SECS} seconds"
++        ));
++    }
++    Ok(Some((secs * 1000.0).round() as u64))
+ }
+ 
+ /// Typed wait result distinguishing wake-up, timeout, and interruption.
+@@ -520,4 +568,19 @@ impl WaitOutcome {
+     pub fn is_interrupted(&self) -> bool {
+         matches!(self, Self::Interrupted { .. })
+     }
++
++    pub fn format_terse(&self) -> String {
++        match self {
++            Self::Completed { elapsed_ms } => format!("waited {elapsed_ms}ms"),
++            Self::ScreenChangedWakeup { elapsed_ms } => {
++                format!("screen changed after {elapsed_ms}ms")
++            }
++            Self::TimedOut { elapsed_ms } => {
++                format!("wait timed out after {elapsed_ms}ms (no wake-up signal observed)")
++            }
++            Self::Interrupted { elapsed_ms, reason } => {
++                format!("wait interrupted after {elapsed_ms}ms: {reason}")
++            }
++        }
++    }
+ }
+diff --git a/core/src/command_spec.rs b/core/src/command_spec.rs
+index 2b9b9d4..1cf9954 100644
+--- a/core/src/command_spec.rs
++++ b/core/src/command_spec.rs
+@@ -147,13 +147,13 @@ pub const CANONICAL_COMMANDS: &[CommandSpec] = &[
+     CommandSpec {
+         id: CommandId::Wait,
+         name: "wait",
+-        syntax: "wait SECONDS or wait diff X1 Y1 X2 Y2 [TIMEOUT]",
++        syntax: "wait SECONDS | wait full_screen [TIMEOUT] | wait focused_app [TIMEOUT] | wait region X1 Y1 X2 Y2 [TIMEOUT]",
+         args: &[
+             CommandArgKind::DurationSeconds,
+             CommandArgKind::Coordinate,
+             CommandArgKind::TimeoutSeconds,
+         ],
+-        hosted_tools: &["wait", "wait_diff"],
++        hosted_tools: &["wait", "wait_region", "wait_diff"],
+     },
+     CommandSpec {
+         id: CommandId::Check,
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index ce0bddc..3eb6f5a 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -18,4 +18,5 @@ pub mod state;
+ pub mod trace;
+ pub mod ui_tars;
+ pub mod verification_resolver;
++pub mod wait_coordinator;
+ pub mod voice;
+diff --git a/core/src/loop_runner.rs b/core/src/loop_runner.rs
+index 558b6bb..1405b16 100644
+--- a/core/src/loop_runner.rs
++++ b/core/src/loop_runner.rs
+@@ -2171,6 +2171,31 @@ async fn run_task_loop_inner<
+                         ));
+                         continue;
+                     }
++                    crate::script::ScriptStopReason::WaitBoundary { spec, outcome, .. } => {
++                        if matches!(
++                            outcome,
++                            crate::action_verification::WaitOutcome::Interrupted { .. }
++                        ) {
++                            let reason = match outcome {
++                                crate::action_verification::WaitOutcome::Interrupted {
++                                    reason,
++                                    ..
++                                } => reason,
++                                _ => unreachable!(),
++                            };
++                            return TaskOutcome {
++                                completed: false,
++                                summary: format!("Stopped during wait: {reason}"),
++                                steps_taken,
++                                replans,
++                            };
++                        }
++                        if spec.is_event_driven() {
++                            force_visual_next_turn = true;
++                        }
++                        last_error = Some(feedback);
++                        continue;
++                    }
+                     crate::script::ScriptStopReason::Watch { condition } => {
+                         exit_capture.pending_watch_condition = Some(condition);
+                         last_error = Some(feedback);
+@@ -2207,7 +2232,6 @@ async fn run_task_loop_inner<
+                                 matches!(
+                                     line.stmt,
+                                     crate::script::ScriptStmt::Wait(_)
+-                                        | crate::script::ScriptStmt::WaitDiff { .. }
+                                         | crate::script::ScriptStmt::Check { .. }
+                                         | crate::script::ScriptStmt::ScreenshotMark
+                                 )
+diff --git a/core/src/script.rs b/core/src/script.rs
+index 317772e..49da963 100644
+--- a/core/src/script.rs
++++ b/core/src/script.rs
+@@ -24,11 +24,7 @@ pub enum ScriptAssert {
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum ScriptStmt {
+     Action(Action),
+-    Wait(Duration),
+-    WaitDiff {
+-        rect: [f64; 4],
+-        timeout: Duration,
+-    },
++    Wait(crate::action_verification::WaitSpec),
+     ScreenshotMark,
+     Check {
+         capability: CheckCapability,
+@@ -52,7 +48,7 @@ pub struct SkydiveScript {
+     pub lines: Vec<ScriptLine>,
+ }
+ 
+-#[derive(Debug, Clone, PartialEq, Eq)]
++#[derive(Debug, Clone, PartialEq)]
+ pub enum ScriptStopReason {
+     Completed,
+     Done,
+@@ -60,6 +56,11 @@ pub enum ScriptStopReason {
+         capability: CheckCapability,
+         expectation: String,
+     },
++    WaitBoundary {
++        spec: crate::action_verification::WaitSpec,
++        outcome: crate::action_verification::WaitOutcome,
++        settled: bool,
++    },
+     Watch {
+         condition: String,
+     },
+@@ -115,6 +116,20 @@ impl ScriptOutcome {
+                 };
+                 parts.push(format!("Checkpoint ({cap}): verify \"{expectation}\""));
+             }
++            ScriptStopReason::WaitBoundary { outcome, settled, .. } => {
++                let base = outcome.format_terse();
++                match outcome {
++                    crate::action_verification::WaitOutcome::ScreenChangedWakeup { .. }
++                        if *settled =>
++                    {
++                        parts.push(format!("{base} (settled)"));
++                    }
++                    crate::action_verification::WaitOutcome::ScreenChangedWakeup { .. } => {
++                        parts.push(format!("{base} (still changing)"));
++                    }
++                    _ => parts.push(base),
++                }
++            }
+             ScriptStopReason::Watch { condition } => {
+                 parts.push(format!("Watching for: \"{condition}\""));
+             }
+@@ -372,51 +387,75 @@ fn parse_script_line(
+         return Ok(ScriptStmt::Assert(assertion));
+     }
+ 
+-    if let Some(after) = lower.strip_prefix("wait diff ") {
+-        let raw_args = line["wait diff ".len()..].trim();
+-        let parts: Vec<&str> = raw_args
+-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+-            .filter(|t| !t.is_empty())
+-            .collect();
+-        if parts.len() != 4 && parts.len() != 5 {
+-            return Err("wait diff expects `wait diff X1 Y1 X2 Y2 [TIMEOUT_SECONDS]`".into());
++    if let Some(_after) = lower.strip_prefix("wait ") {
++        let rest = line["wait ".len()..].trim();
++        let rest_lower = rest.to_ascii_lowercase();
++        if rest_lower == "full_screen" || rest_lower.starts_with("full_screen ") {
++            let tail = rest["full_screen".len()..].trim();
++            let timeout_secs = if tail.is_empty() {
++                None
++            } else {
++                Some(
++                    tail.parse::<f64>()
++                        .map_err(|_| "wait full_screen timeout must be a positive number of seconds".to_string())?,
++                )
++            };
++            let wait_spec = crate::action_verification::WaitSpec::full_screen(timeout_secs)?;
++            return Ok(ScriptStmt::Wait(wait_spec));
+         }
+-        let coords_str = parts[..4].join(" ");
+-        let rect = parse_screenshot_crop_coords(&coords_str)
+-            .ok_or_else(|| "wait diff expects 4 normalized coordinates (0..1000)".to_string())?;
+-        let timeout_secs = if parts.len() == 5 {
+-            Some(
+-                parts[4]
+-                    .parse::<f64>()
+-                    .map_err(|_| "wait diff timeout must be a positive number of seconds".to_string())?,
+-            )
+-        } else {
+-            None
+-        };
+-        let wait_spec = crate::action_verification::WaitSpec::region_change(rect, timeout_secs)?;
+-        let timeout = match wait_spec {
+-            crate::action_verification::WaitSpec::RegionChange { timeout_ms, .. } => {
+-                Duration::from_millis(timeout_ms)
++        if rest_lower == "focused_app" || rest_lower.starts_with("focused_app ") {
++            let tail = rest["focused_app".len()..].trim();
++            let timeout_secs = if tail.is_empty() {
++                None
++            } else {
++                Some(
++                    tail.parse::<f64>()
++                        .map_err(|_| "wait focused_app timeout must be a positive number of seconds".to_string())?,
++                )
++            };
++            let wait_spec = crate::action_verification::WaitSpec::focused_app(timeout_secs)?;
++            return Ok(ScriptStmt::Wait(wait_spec));
++        }
++        // Canonical `wait region` with temporary `wait diff` migration alias.
++        let region_tail = rest_lower
++            .strip_prefix("region ")
++            .map(|_| rest["region ".len()..].trim())
++            .or_else(|| {
++                rest_lower
++                    .strip_prefix("diff ")
++                    .map(|_| rest["diff ".len()..].trim())
++            });
++        if let Some(raw_args) = region_tail {
++            let parts: Vec<&str> = raw_args
++                .split(|c: char| c.is_ascii_whitespace() || c == ',')
++                .filter(|t| !t.is_empty())
++                .collect();
++            if parts.len() != 4 && parts.len() != 5 {
++                return Err(
++                    "wait region expects `wait region X1 Y1 X2 Y2 [TIMEOUT_SECONDS]`".into(),
++                );
+             }
+-            _ => unreachable!(),
+-        };
+-        let _ = after;
+-        return Ok(ScriptStmt::WaitDiff { rect, timeout });
+-    }
+-
+-    if let Some(_after) = lower.strip_prefix("wait ") {
+-        let raw_duration = line["wait ".len()..].trim();
+-        let seconds = raw_duration
++            let coords_str = parts[..4].join(" ");
++            let rect = parse_screenshot_crop_coords(&coords_str).ok_or_else(|| {
++                "wait region expects 4 normalized coordinates (0..1000)".to_string()
++            })?;
++            let timeout_secs = if parts.len() == 5 {
++                Some(
++                    parts[4].parse::<f64>().map_err(|_| {
++                        "wait region timeout must be a positive number of seconds".to_string()
++                    })?,
++                )
++            } else {
++                None
++            };
++            let wait_spec = crate::action_verification::WaitSpec::region_change(rect, timeout_secs)?;
++            return Ok(ScriptStmt::Wait(wait_spec));
++        }
++        let seconds = rest
+             .parse::<f64>()
+-            .map_err(|_| "wait expects a finite duration in seconds (0.1..=2.0)".to_string())?;
++            .map_err(|_| "wait expects a finite duration in seconds (0.1..=2.0), `full_screen`, `focused_app`, or `region X1 Y1 X2 Y2 [TIMEOUT]`".to_string())?;
+         let wait_spec = crate::action_verification::WaitSpec::fixed_secs(seconds)?;
+-        let duration = match wait_spec {
+-            crate::action_verification::WaitSpec::Fixed { duration_ms } => {
+-                Duration::from_millis(duration_ms)
+-            }
+-            _ => unreachable!(),
+-        };
+-        return Ok(ScriptStmt::Wait(duration));
++        return Ok(ScriptStmt::Wait(wait_spec));
+     }
+ 
+     if let Some(_after) = lower.strip_prefix("remember ") {
+@@ -447,7 +486,7 @@ fn parse_script_line(
+ 
+     match parse_ui_tars_response(line, capture, targets)? {
+         UiTarsDecision::Execute(action) => Ok(ScriptStmt::Action(action)),
+-        UiTarsDecision::Wait(duration) => Ok(ScriptStmt::Wait(duration)),
++        UiTarsDecision::Wait(duration) => Ok(ScriptStmt::Wait(crate::action_verification::WaitSpec::Fixed { duration_ms: duration.as_millis() as u64 })),
+         UiTarsDecision::Finished(_) if command.eq_ignore_ascii_case("done") => Ok(ScriptStmt::Done),
+         UiTarsDecision::Finished(_) => Err(format!(
+             "`{command}` is a one-shot decision and cannot appear inside a script"
+@@ -816,85 +855,34 @@ pub async fn run_script_with_mark<B: NativeBridge>(
+                     remaining_lines: remaining(idx + 1),
+                 };
+             }
+-            ScriptStmt::Wait(duration) => {
+-                tokio::time::sleep(*duration).await;
+-                completed_steps.push(item.raw.clone());
+-            }
+-            ScriptStmt::WaitDiff { rect, timeout } => {
++            ScriptStmt::Wait(spec) => {
+                 let target_pid = exec.cache().current().map(|snap| snap.pid);
+-                let baseline = exec
+-                    .bridge()
+-                    .capture_ocr_for_pid_with_image_timeout(true, target_pid, Duration::from_secs(2))
+-                    .await
+-                    .ok();
+-                let Some(baseline_frame) = baseline else {
+-                    println!("[WaitDiff] could not capture baseline frame; continuing");
+-                    completed_steps.push(format!("{} (no baseline frame)", item.raw));
+-                    continue;
+-                };
+-                println!(
+-                    "[WaitDiff] waiting up to {:.0}s for region [{:.0},{:.0},{:.0},{:.0}] to change",
+-                    timeout.as_secs_f64(),
+-                    rect[0],
+-                    rect[1],
+-                    rect[2],
+-                    rect[3]
+-                );
+-                let started = std::time::Instant::now();
+-                let mut changed = false;
+-                while started.elapsed() < *timeout {
+-                    let wait_ms = timeout
+-                        .saturating_sub(started.elapsed())
+-                        .as_millis()
+-                        .clamp(100, 2_000) as u64;
+-                    tokio::select! {
+-                        _ = exec.bridge().wait_for_screen_change(wait_ms) => {}
+-                        reason = exec.interrupts().wait_for_think_interrupt() => {
+-                            return ScriptOutcome {
+-                                completed_steps,
+-                                stop_reason: ScriptStopReason::Interrupted { reason: reason.to_string() },
+-                                stopped_at_line: Some(item.line_number),
+-                                remaining_lines: remaining(idx),
+-                            };
+-                        }
+-                    }
+-                    if let Ok(after) = exec
+-                        .bridge()
+-                        .capture_ocr_for_pid_with_image_timeout(true, target_pid, Duration::from_secs(2))
+-                        .await
+-                    {
+-                        if crate::loop_runner::region_pixels_changed(&baseline_frame, &after, *rect)
+-                            == Some(true)
+-                        {
+-                            changed = true;
+-                            println!(
+-                                "[WaitDiff] region [{:.0},{:.0},{:.0},{:.0}] changed after {}ms",
+-                                rect[0],
+-                                rect[1],
+-                                rect[2],
+-                                rect[3],
+-                                started.elapsed().as_millis()
+-                            );
+-                            if let Some(slot) = marked_frame.as_mut() {
+-                                **slot = Some(after);
+-                            }
+-                            break;
+-                        }
++                let wait_result = crate::wait_coordinator::execute_wait(
++                    exec.bridge(),
++                    exec.interrupts(),
++                    target_pid,
++                    spec,
++                    crate::wait_coordinator::WaitDebounceConfig::default(),
++                )
++                .await;
++                if let Some(fresh) = wait_result.fresh_capture.clone() {
++                    if let Some(slot) = marked_frame.as_mut() {
++                        **slot = Some(fresh);
+                     }
+                 }
+-                if changed {
+-                    completed_steps.push(item.raw.clone());
+-                } else {
+-                    println!(
+-                        "[WaitDiff] timed out after {:.0}s with no change in region [{:.0},{:.0},{:.0},{:.0}]",
+-                        timeout.as_secs_f64(),
+-                        rect[0],
+-                        rect[1],
+-                        rect[2],
+-                        rect[3]
+-                    );
+-                    completed_steps.push(format!("{} (timeout: no change)", item.raw));
+-                }
++                completed_steps.push(format!("{} ({})", item.raw, wait_result.format_feedback()));
++                // Every wait is a planning boundary: stop the script and return to the planner
++                // so no subsequent line executes against state that changed while waiting.
++                return ScriptOutcome {
++                    completed_steps,
++                    stop_reason: ScriptStopReason::WaitBoundary {
++                        spec: wait_result.spec,
++                        outcome: wait_result.outcome,
++                        settled: wait_result.settled,
++                    },
++                    stopped_at_line: Some(item.line_number),
++                    remaining_lines: remaining(idx + 1),
++                };
+             }
+             ScriptStmt::ScreenshotMark => {
+                 if let Some(slot) = marked_frame.as_deref_mut() {
+diff --git a/core/src/ui_tars.rs b/core/src/ui_tars.rs
+index 84c5828..381c015 100644
+--- a/core/src/ui_tars.rs
++++ b/core/src/ui_tars.rs
+@@ -230,7 +230,7 @@ pub fn build_action_grammar(constraints: &UiTarsActionConstraints) -> String {
+         "scroll_command ::= \"scroll \" (\"up\" | \"down\")".to_string(),
+         "key_command ::= \"key \" line_text".to_string(),
+         "type_command ::= \"type \" type_place \" \" line_text".to_string(),
+-        "wait_command ::= \"wait \" (unsigned_number | \"diff \" coordinate \" \" coordinate \" \" coordinate \" \" coordinate (\" \" unsigned_number)?)".to_string(),
++        "wait_command ::= \"wait \" (unsigned_number | \"full_screen\" (\" \" unsigned_number)? | \"focused_app\" (\" \" unsigned_number)? | (\"region \" | \"diff \") coordinate \" \" coordinate \" \" coordinate \" \" coordinate (\" \" unsigned_number)?)".to_string(),
+         "remember_command ::= \"remember \" quoted_text".to_string(),
+         "watch_command ::= \"watch \" quoted_text".to_string(),
+         "check_command ::= (\"check visual \" | \"check ax \") quoted_text".to_string(),
+@@ -391,9 +391,21 @@ pub fn build_action_tools(constraints: &UiTarsActionConstraints) -> serde_json::
+         json!({ "seconds": { "type": "number", "minimum": 0.1, "maximum": 2.0 } }),
+         &["seconds"],
+     ));
++    tools.push(hosted_function(
++        "wait_region",
++        "Wait until pixels inside a normalized 0..1000 region change and settle, or until timeout.",
++        json!({
++            "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "x2": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "y2": { "type": "integer", "minimum": 0, "maximum": 1000 },
++            "timeout": { "type": "number", "minimum": 1.0, "maximum": 120.0 }
++        }),
++        &["x1", "y1", "x2", "y2"],
++    ));
+     tools.push(hosted_function(
+         "wait_diff",
+-        "Wait until pixels inside a normalized 0..1000 region change, or until timeout.",
++        "Migration alias for wait_region: wait until pixels inside a normalized 0..1000 region change, or until timeout.",
+         json!({
+             "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+             "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+@@ -563,15 +575,15 @@ pub fn tool_calls_to_output(calls: &[VlmToolCall]) -> Result<String, String> {
+                 one_line(tool_str(&args, "text")?, "text")?
+             ),
+             "wait" => format!("wait {}", tool_num(&args, "seconds")?),
+-            "wait_diff" => {
++            "wait_region" | "wait_diff" => {
+                 let x1 = tool_num(&args, "x1")?;
+                 let y1 = tool_num(&args, "y1")?;
+                 let x2 = tool_num(&args, "x2")?;
+                 let y2 = tool_num(&args, "y2")?;
+                 if args.get("timeout").is_some() {
+-                    format!("wait diff {x1} {y1} {x2} {y2} {}", tool_num(&args, "timeout")?)
++                    format!("wait region {x1} {y1} {x2} {y2} {}", tool_num(&args, "timeout")?)
+                 } else {
+-                    format!("wait diff {x1} {y1} {x2} {y2}")
++                    format!("wait region {x1} {y1} {x2} {y2}")
+                 }
+             }
+             "check_visual" => format!(
+@@ -785,6 +797,7 @@ pub async fn run_ui_tars_task<B: NativeBridge>(
+                 }
+                 crate::script::ScriptStopReason::Completed
+                 | crate::script::ScriptStopReason::CheckPoint { .. }
++                | crate::script::ScriptStopReason::WaitBoundary { .. }
+                 | crate::script::ScriptStopReason::Watch { .. } => {
+                     history.push(script_outcome.format_feedback());
+                     continue;
+diff --git a/core/src/wait_coordinator.rs b/core/src/wait_coordinator.rs
+new file mode 100644
+index 0000000..01af0a9
+--- /dev/null
++++ b/core/src/wait_coordinator.rs
+@@ -0,0 +1,361 @@
++use crate::action_verification::{WaitOutcome, WaitSpec};
++use crate::bridge::NativeBridge;
++use crate::interrupt::InterruptController;
++use crate::schema::VisionCapture;
++use std::time::{Duration, Instant};
++
++const WAIT_POLL_CHUNK_MS: u64 = 2_000;
++const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
++
++/// Configurable debounce parameters for event-driven and region waits.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct WaitDebounceConfig {
++    /// Quiet period requested from native `wait_for_screen_settle` for full-screen/focused-app waits.
++    pub settle_quiet_ms: u64,
++    /// Upper bound spent waiting for a screen or crop to stabilize after the first change.
++    pub max_settle_ms: u64,
++    /// Delay between consecutive crop-only samples during region debounce.
++    pub poll_interval_ms: u64,
++    /// Number of consecutive unchanged crop samples required to consider a region settled.
++    pub stable_samples_required: u32,
++}
++
++impl Default for WaitDebounceConfig {
++    fn default() -> Self {
++        Self {
++            settle_quiet_ms: 250,
++            max_settle_ms: 1_500,
++            poll_interval_ms: 150,
++            stable_samples_required: 2,
++        }
++    }
++}
++
++/// Unified result returned by the wait coordinator at every planning boundary.
++#[derive(Debug, Clone)]
++pub struct WaitExecutionResult {
++    pub spec: WaitSpec,
++    pub outcome: WaitOutcome,
++    pub settled: bool,
++    pub stable_samples: u32,
++    pub fresh_capture: Option<VisionCapture>,
++}
++
++impl WaitExecutionResult {
++    pub fn format_feedback(&self) -> String {
++        let base = self.outcome.format_terse();
++        match &self.outcome {
++            WaitOutcome::ScreenChangedWakeup { .. } if self.settled => format!("{base} (settled)"),
++            WaitOutcome::ScreenChangedWakeup { .. } => format!("{base} (still changing)"),
++            _ => base,
++        }
++    }
++}
++
++/// Executes any `WaitSpec` variant through a single wait coordinator:
++/// - `Fixed`: sleeps with interrupt support and performs ZERO AX/screenshot calls.
++/// - `FullScreen` / `FocusedApp`: waits on native screen-change events, runs bounded
++///   settle debounce, then captures one fresh observation for the requested scope.
++/// - `RegionChange`: captures only the requested crop rect for baseline, wake checks,
++///   and bounded crop-scoped stability debounce (no repeated full-screen captures).
++pub async fn execute_wait<B: NativeBridge>(
++    bridge: &B,
++    interrupts: &InterruptController,
++    target_pid: Option<i32>,
++    spec: &WaitSpec,
++    debounce: WaitDebounceConfig,
++) -> WaitExecutionResult {
++    match *spec {
++        WaitSpec::Fixed { duration_ms } => execute_fixed_wait(interrupts, spec.clone(), duration_ms).await,
++        WaitSpec::FullScreen { timeout_ms } => {
++            execute_scope_wait(bridge, interrupts, None, spec.clone(), timeout_ms, debounce).await
++        }
++        WaitSpec::FocusedApp { timeout_ms } => {
++            execute_scope_wait(bridge, interrupts, target_pid, spec.clone(), timeout_ms, debounce)
++                .await
++        }
++        WaitSpec::RegionChange { rect, timeout_ms } => {
++            execute_region_wait(bridge, interrupts, target_pid, spec.clone(), rect, timeout_ms, debounce)
++                .await
++        }
++    }
++}
++
++async fn execute_fixed_wait(
++    interrupts: &InterruptController,
++    spec: WaitSpec,
++    duration_ms: u64,
++) -> WaitExecutionResult {
++    let started = Instant::now();
++    tokio::select! {
++        _ = tokio::time::sleep(Duration::from_millis(duration_ms)) => {
++            WaitExecutionResult {
++                spec,
++                outcome: WaitOutcome::Completed {
++                    elapsed_ms: started.elapsed().as_millis() as u64,
++                },
++                settled: true,
++                stable_samples: 0,
++                fresh_capture: None,
++            }
++        }
++        reason = interrupts.wait_for_think_interrupt() => {
++            WaitExecutionResult {
++                spec,
++                outcome: WaitOutcome::Interrupted {
++                    elapsed_ms: started.elapsed().as_millis() as u64,
++                    reason: reason.to_string(),
++                },
++                settled: false,
++                stable_samples: 0,
++                fresh_capture: None,
++            }
++        }
++    }
++}
++
++async fn execute_scope_wait<B: NativeBridge>(
++    bridge: &B,
++    interrupts: &InterruptController,
++    target_pid: Option<i32>,
++    spec: WaitSpec,
++    timeout_ms: Option<u64>,
++    debounce: WaitDebounceConfig,
++) -> WaitExecutionResult {
++    let started = Instant::now();
++    let baseline_gen = bridge.screen_change_generation().await.ok().flatten();
++    let mut changed = false;
++
++    loop {
++        if let Some(limit_ms) = timeout_ms {
++            let elapsed_ms = started.elapsed().as_millis() as u64;
++            if elapsed_ms >= limit_ms {
++                break;
++            }
++        }
++        let chunk_ms = match timeout_ms {
++            Some(limit_ms) => {
++                let remaining = limit_ms.saturating_sub(started.elapsed().as_millis() as u64);
++                remaining.clamp(50, WAIT_POLL_CHUNK_MS)
++            }
++            None => WAIT_POLL_CHUNK_MS,
++        };
++
++        let wait_fut = async {
++            match baseline_gen {
++                Some(since) => bridge.wait_for_screen_change_since(since, chunk_ms).await,
++                None => bridge.wait_for_screen_change(chunk_ms).await,
++            }
++        };
++
++        tokio::select! {
++            res = wait_fut => {
++                if res.ok().unwrap_or(false) {
++                    changed = true;
++                    break;
++                }
++            }
++            reason = interrupts.wait_for_think_interrupt() => {
++                return WaitExecutionResult {
++                    spec,
++                    outcome: WaitOutcome::Interrupted {
++                        elapsed_ms: started.elapsed().as_millis() as u64,
++                        reason: reason.to_string(),
++                    },
++                    settled: false,
++                    stable_samples: 0,
++                    fresh_capture: None,
++                };
++            }
++        }
++    }
++
++    let settled = if changed && debounce.max_settle_ms > 0 {
++        bridge
++            .wait_for_screen_settle(debounce.settle_quiet_ms, debounce.max_settle_ms)
++            .await
++            .map(|status| status.settled)
++            .unwrap_or(false)
++    } else {
++        !changed
++    };
++
++    let fresh_capture = bridge
++        .capture_ocr_for_pid_with_image_timeout(true, target_pid, CAPTURE_TIMEOUT)
++        .await
++        .ok();
++
++    let elapsed_ms = started.elapsed().as_millis() as u64;
++    let outcome = if changed {
++        WaitOutcome::ScreenChangedWakeup { elapsed_ms }
++    } else {
++        WaitOutcome::TimedOut { elapsed_ms }
++    };
++
++    WaitExecutionResult {
++        spec,
++        outcome,
++        settled,
++        stable_samples: u32::from(settled && changed),
++        fresh_capture,
++    }
++}
++
++async fn execute_region_wait<B: NativeBridge>(
++    bridge: &B,
++    interrupts: &InterruptController,
++    target_pid: Option<i32>,
++    spec: WaitSpec,
++    rect: [f64; 4],
++    timeout_ms: u64,
++    debounce: WaitDebounceConfig,
++) -> WaitExecutionResult {
++    let started = Instant::now();
++    let baseline = bridge
++        .capture_ocr_for_pid_with_region_timeout(true, target_pid, None, Some(rect), CAPTURE_TIMEOUT)
++        .await
++        .ok();
++
++    let Some(baseline_frame) = baseline else {
++        return WaitExecutionResult {
++            spec,
++            outcome: WaitOutcome::TimedOut {
++                elapsed_ms: started.elapsed().as_millis() as u64,
++            },
++            settled: false,
++            stable_samples: 0,
++            fresh_capture: None,
++        };
++    };
++
++    let deadline = Duration::from_millis(timeout_ms);
++    let mut changed_frame: Option<VisionCapture> = None;
++
++    while started.elapsed() < deadline {
++        let wait_ms = deadline
++            .saturating_sub(started.elapsed())
++            .as_millis()
++            .clamp(50, WAIT_POLL_CHUNK_MS) as u64;
++
++        tokio::select! {
++            _ = bridge.wait_for_screen_change(wait_ms) => {}
++            reason = interrupts.wait_for_think_interrupt() => {
++                return WaitExecutionResult {
++                    spec,
++                    outcome: WaitOutcome::Interrupted {
++                        elapsed_ms: started.elapsed().as_millis() as u64,
++                        reason: reason.to_string(),
++                    },
++                    settled: false,
++                    stable_samples: 0,
++                    fresh_capture: None,
++                };
++            }
++        }
++
++        if let Ok(candidate) = bridge
++            .capture_ocr_for_pid_with_region_timeout(
++                true,
++                target_pid,
++                None,
++                Some(rect),
++                CAPTURE_TIMEOUT,
++            )
++            .await
++        {
++            if frames_differ_in_region(&baseline_frame, &candidate, rect) {
++                changed_frame = Some(candidate);
++                break;
++            }
++        }
++    }
++
++    let Some(mut latest) = changed_frame else {
++        return WaitExecutionResult {
++            spec,
++            outcome: WaitOutcome::TimedOut {
++                elapsed_ms: started.elapsed().as_millis() as u64,
++            },
++            settled: false,
++            stable_samples: 0,
++            fresh_capture: None,
++        };
++    };
++
++    // Bounded crop-scoped debounce: poll ONLY the requested crop rect until consecutive
++    // samples stop changing or `max_settle_ms` expires.
++    let mut stable_samples: u32 = 0;
++    let mut settled = debounce.stable_samples_required == 0 || debounce.max_settle_ms == 0;
++    let settle_started = Instant::now();
++    let max_settle = Duration::from_millis(debounce.max_settle_ms);
++
++    while !settled && settle_started.elapsed() < max_settle {
++        let sleep_ms = debounce
++            .poll_interval_ms
++            .min(max_settle.saturating_sub(settle_started.elapsed()).as_millis() as u64)
++            .max(1);
++
++        tokio::select! {
++            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
++            reason = interrupts.wait_for_think_interrupt() => {
++                return WaitExecutionResult {
++                    spec,
++                    outcome: WaitOutcome::Interrupted {
++                        elapsed_ms: started.elapsed().as_millis() as u64,
++                        reason: reason.to_string(),
++                    },
++                    settled: false,
++                    stable_samples,
++                    fresh_capture: Some(latest),
++                };
++            }
++        }
++
++        if let Ok(next_crop) = bridge
++            .capture_ocr_for_pid_with_region_timeout(
++                true,
++                target_pid,
++                None,
++                Some(rect),
++                CAPTURE_TIMEOUT,
++            )
++            .await
++        {
++            if !frames_differ_in_region(&latest, &next_crop, rect) {
++                stable_samples += 1;
++                if stable_samples >= debounce.stable_samples_required {
++                    settled = true;
++                }
++            } else {
++                stable_samples = 0;
++            }
++            latest = next_crop;
++        }
++    }
++
++    WaitExecutionResult {
++        spec,
++        outcome: WaitOutcome::ScreenChangedWakeup {
++            elapsed_ms: started.elapsed().as_millis() as u64,
++        },
++        settled,
++        stable_samples,
++        fresh_capture: Some(latest),
++    }
++}
++
++fn frames_differ_in_region(before: &VisionCapture, after: &VisionCapture, rect: [f64; 4]) -> bool {
++    if before.image_base64 == after.image_base64 {
++        return false;
++    }
++    if let Some(changed) = crate::loop_runner::region_pixels_changed(before, after, rect) {
++        return changed;
++    }
++    // Fallback for test/non-JPEG payloads (e.g., stub base64 frames) where bitmap decoding
++    // isn't available: compare raw payload equality so crop-scoped wake-up and debounce stay
++    // deterministic without performing any full-screen capture.
++    match (before.image_base64.as_deref(), after.image_base64.as_deref()) {
++        (Some(a), Some(b)) => a != b,
++        _ => false,
++    }
++}
+diff --git a/core/tests/phase1_contracts.rs b/core/tests/phase1_contracts.rs
+index d46d7ff..6e1bc8b 100644
+--- a/core/tests/phase1_contracts.rs
++++ b/core/tests/phase1_contracts.rs
+@@ -490,7 +490,7 @@ fn wait_contracts_validate_bounds_and_distinguish_timeout_from_interruption() {
+     let parsed_wait = parse_script("wait 0.5", &capture, &[]).unwrap();
+     assert!(matches!(
+         parsed_wait.lines[0].stmt,
+-        ScriptStmt::Wait(d) if d == Duration::from_millis(500)
++        ScriptStmt::Wait(WaitSpec::Fixed { duration_ms }) if duration_ms == 500
+     ));
+     assert!(parse_script("wait 5", &capture, &[]).is_err());
+     assert!(parse_script("wait diff 10 10 200 200 121", &capture, &[]).is_err());
+@@ -498,7 +498,7 @@ fn wait_contracts_validate_bounds_and_distinguish_timeout_from_interruption() {
+     let parsed_diff = parse_script("wait diff 10 10 200 200", &capture, &[]).unwrap();
+     assert!(matches!(
+         parsed_diff.lines[0].stmt,
+-        ScriptStmt::WaitDiff { timeout, .. } if timeout == Duration::from_secs(30)
++        ScriptStmt::Wait(WaitSpec::RegionChange { timeout_ms, .. }) if timeout_ms == 30_000
+     ));
+ 
+     // Distinct wait outcomes.
+diff --git a/core/tests/phase3_wait_coordinator.rs b/core/tests/phase3_wait_coordinator.rs
+new file mode 100644
+index 0000000..a900ea7
+--- /dev/null
++++ b/core/tests/phase3_wait_coordinator.rs
+@@ -0,0 +1,404 @@
++//! Phase 3 tests for the unified wait coordinator, planning boundaries,
++//! crop-scoped debounce, timeout reporting, and interruption handling.
++
++use agent_core::action_verification::{WaitOutcome, WaitSpec};
++use agent_core::bridge::{BoxFuture, BridgeError, NativeBridge, PermissionStatus, ScreenSettleStatus};
++use agent_core::executor::AgentExecutor;
++use agent_core::interrupt::InterruptController;
++use agent_core::policy::{PolicyConfig, PolicyEngine};
++use agent_core::schema::{AppEntry, MenuItemEntry, UiSnapshot, VisionCapture};
++use agent_core::script::{parse_script, run_script, ScriptStmt, ScriptStopReason};
++use agent_core::wait_coordinator::{execute_wait, WaitDebounceConfig};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::Arc;
++use std::time::Duration;
++use tokio::sync::Mutex;
++
++struct WaitTestBridge {
++    snapshot: UiSnapshot,
++    capture_calls: Arc<AtomicUsize>,
++    crop_rects: Arc<Mutex<Vec<Option<[f64; 4]>>>>,
++    capture_pids: Arc<Mutex<Vec<Option<i32>>>>,
++    snapshot_calls: Arc<AtomicUsize>,
++    settle_calls: Arc<AtomicUsize>,
++    wait_change_calls: Arc<AtomicUsize>,
++    change_on_call: usize,
++    frames: Arc<Mutex<Vec<String>>>,
++    frame_idx: Arc<AtomicUsize>,
++    always_timeout: Arc<AtomicBool>,
++}
++
++impl WaitTestBridge {
++    fn new(change_on_call: usize, frames: Vec<&str>) -> Self {
++        Self {
++            snapshot: UiSnapshot {
++                timestamp_ms: 0,
++                app_name: "Demo".into(),
++                bundle_id: "com.example.demo".into(),
++                pid: 4242,
++                window_title: Some("Window".into()),
++                window_bounds: None,
++                elements: vec![],
++                from_notification: false,
++                visible_windows: vec![],
++                page_ready_state: None,
++            },
++            capture_calls: Arc::new(AtomicUsize::new(0)),
++            crop_rects: Arc::new(Mutex::new(vec![])),
++            capture_pids: Arc::new(Mutex::new(vec![])),
++            snapshot_calls: Arc::new(AtomicUsize::new(0)),
++            settle_calls: Arc::new(AtomicUsize::new(0)),
++            wait_change_calls: Arc::new(AtomicUsize::new(0)),
++            change_on_call,
++            frames: Arc::new(Mutex::new(frames.into_iter().map(str::to_string).collect())),
++            frame_idx: Arc::new(AtomicUsize::new(0)),
++            always_timeout: Arc::new(AtomicBool::new(false)),
++        }
++    }
++
++    fn capture_with_payload(payload: String) -> VisionCapture {
++        VisionCapture {
++            ocr_elements: vec![],
++            image_base64: Some(payload),
++            window_width: 100.0,
++            window_height: 100.0,
++            window_x: 0.0,
++            window_y: 0.0,
++            image_pixel_width: 100.0,
++            image_pixel_height: 100.0,
++        }
++    }
++}
++
++impl NativeBridge for WaitTestBridge {
++    fn check_permissions(&self) -> BoxFuture<'_, Result<PermissionStatus, BridgeError>> {
++        Box::pin(async {
++            Ok(PermissionStatus {
++                accessibility_trusted: true,
++                screen_recording_granted: true,
++                microphone_granted: false,
++            })
++        })
++    }
++
++    fn list_apps(&self) -> BoxFuture<'_, Result<Vec<AppEntry>, BridgeError>> {
++        Box::pin(async { Ok(vec![]) })
++    }
++
++    fn list_menu_items(&self) -> BoxFuture<'_, Result<Vec<MenuItemEntry>, BridgeError>> {
++        Box::pin(async { Ok(vec![]) })
++    }
++
++    fn get_snapshot(
++        &self,
++        _force_refresh: bool,
++    ) -> BoxFuture<'_, Result<UiSnapshot, BridgeError>> {
++        let snap = self.snapshot.clone();
++        let calls = Arc::clone(&self.snapshot_calls);
++        Box::pin(async move {
++            calls.fetch_add(1, Ordering::SeqCst);
++            Ok(snap)
++        })
++    }
++
++    fn execute_native_action(
++        &self,
++        _action: agent_core::schema::Action,
++    ) -> BoxFuture<'_, Result<Option<String>, BridgeError>> {
++        Box::pin(async { Ok(None) })
++    }
++
++    fn show_confirmation(
++        &self,
++        _title: String,
++        _detail: String,
++        _delay_ms: u64,
++    ) -> BoxFuture<'_, Result<bool, BridgeError>> {
++        Box::pin(async { Ok(true) })
++    }
++
++    fn set_agent_status(&self, _status: String) -> BoxFuture<'_, Result<(), BridgeError>> {
++        Box::pin(async { Ok(()) })
++    }
++
++    fn capture_ocr_with_image(
++        &self,
++        _include_image: bool,
++    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
++        self.capture_ocr_for_pid_with_region_timeout(true, None, None, None, Duration::from_secs(2))
++    }
++
++    fn capture_ocr_for_pid_with_image_timeout(
++        &self,
++        include_image: bool,
++        target_pid: Option<i32>,
++        timeout: Duration,
++    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
++        self.capture_ocr_for_pid_with_region_timeout(
++            include_image,
++            target_pid,
++            None,
++            None,
++            timeout,
++        )
++    }
++
++    fn capture_ocr_for_pid_with_region_timeout(
++        &self,
++        _include_image: bool,
++        target_pid: Option<i32>,
++        _target_window_bounds: Option<[f64; 4]>,
++        crop_rect: Option<[f64; 4]>,
++        _timeout: Duration,
++    ) -> BoxFuture<'_, Result<VisionCapture, BridgeError>> {
++        let calls = Arc::clone(&self.capture_calls);
++        let rects = Arc::clone(&self.crop_rects);
++        let pids = Arc::clone(&self.capture_pids);
++        let frames = Arc::clone(&self.frames);
++        let idx = Arc::clone(&self.frame_idx);
++        Box::pin(async move {
++            calls.fetch_add(1, Ordering::SeqCst);
++            rects.lock().await.push(crop_rect);
++            pids.lock().await.push(target_pid);
++            let frames = frames.lock().await;
++            let i = idx.fetch_add(1, Ordering::SeqCst);
++            let payload = frames
++                .get(i)
++                .or_else(|| frames.last())
++                .cloned()
++                .unwrap_or_else(|| "frame_default".into());
++            Ok(Self::capture_with_payload(payload))
++        })
++    }
++
++    fn wait_for_screen_settle(
++        &self,
++        _quiet_ms: u64,
++        _timeout_ms: u64,
++    ) -> BoxFuture<'_, Result<ScreenSettleStatus, BridgeError>> {
++        let calls = Arc::clone(&self.settle_calls);
++        Box::pin(async move {
++            calls.fetch_add(1, Ordering::SeqCst);
++            Ok(ScreenSettleStatus {
++                settled: true,
++                last_diff: 0.0,
++                quiet_for_ms: 250,
++                elapsed_ms: 250,
++            })
++        })
++    }
++
++    fn screen_change_generation(&self) -> BoxFuture<'_, Result<Option<u64>, BridgeError>> {
++        Box::pin(async { Ok(Some(7)) })
++    }
++
++    fn wait_for_screen_change_since(
++        &self,
++        _since_generation: u64,
++        timeout_ms: u64,
++    ) -> BoxFuture<'_, Result<bool, BridgeError>> {
++        self.wait_for_screen_change(timeout_ms)
++    }
++
++    fn wait_for_screen_change(&self, _timeout_ms: u64) -> BoxFuture<'_, Result<bool, BridgeError>> {
++        let calls = Arc::clone(&self.wait_change_calls);
++        let change_on = self.change_on_call;
++        let always_timeout = Arc::clone(&self.always_timeout);
++        Box::pin(async move {
++            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
++            if always_timeout.load(Ordering::SeqCst) {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++                return Ok(false);
++            }
++            Ok(n >= change_on)
++        })
++    }
++}
++
++fn sample_capture() -> VisionCapture {
++    VisionCapture {
++        ocr_elements: vec![],
++        image_base64: None,
++        window_width: 1000.0,
++        window_height: 800.0,
++        window_x: 0.0,
++        window_y: 0.0,
++        image_pixel_width: 1000.0,
++        image_pixel_height: 800.0,
++    }
++}
++
++#[test]
++fn parses_canonical_wait_variants_and_diff_alias() {
++    let cap = sample_capture();
++    let s1 = parse_script("wait 0.2", &cap, &[]).unwrap();
++    assert!(matches!(
++        s1.lines[0].stmt,
++        ScriptStmt::Wait(WaitSpec::Fixed { duration_ms: 200 })
++    ));
++
++    let s2 = parse_script("wait full_screen", &cap, &[]).unwrap();
++    assert!(matches!(
++        s2.lines[0].stmt,
++        ScriptStmt::Wait(WaitSpec::FullScreen { timeout_ms: None })
++    ));
++
++    let s3 = parse_script("wait focused_app 15", &cap, &[]).unwrap();
++    assert!(matches!(
++        s3.lines[0].stmt,
++        ScriptStmt::Wait(WaitSpec::FocusedApp {
++            timeout_ms: Some(15_000)
++        })
++    ));
++
++    let s4 = parse_script("wait region 10 20 200 300 12", &cap, &[]).unwrap();
++    assert!(matches!(
++        s4.lines[0].stmt,
++        ScriptStmt::Wait(WaitSpec::RegionChange {
++            timeout_ms: 12_000,
++            ..
++        })
++    ));
++
++    // Migration alias routes to the exact same WaitSpec variant.
++    let s5 = parse_script("wait diff 10 20 200 300 12", &cap, &[]).unwrap();
++    assert_eq!(s4.lines[0].stmt, s5.lines[0].stmt);
++
++    // Invalid bounds rejected.
++    assert!(parse_script("wait full_screen 0.2", &cap, &[]).is_err());
++    assert!(parse_script("wait focused_app 121", &cap, &[]).is_err());
++    assert!(parse_script("wait region 200 20 100 300", &cap, &[]).is_err());
++}
++
++#[tokio::test]
++async fn fixed_wait_stops_script_at_boundary_with_zero_captures_or_ax_polls() {
++    let bridge = WaitTestBridge::new(1, vec![]);
++    let capture_calls = Arc::clone(&bridge.capture_calls);
++    let snapshot_calls = Arc::clone(&bridge.snapshot_calls);
++    let exec = AgentExecutor::new(
++        bridge,
++        PolicyEngine::new(PolicyConfig::default()),
++        InterruptController::new(),
++    );
++
++    let script = parse_script("wait 0.1\nclick 100 100", &sample_capture(), &[]).unwrap();
++    let outcome = run_script(&exec, &script).await;
++
++    assert!(matches!(
++        outcome.stop_reason,
++        ScriptStopReason::WaitBoundary {
++            spec: WaitSpec::Fixed { duration_ms: 100 },
++            outcome: WaitOutcome::Completed { .. },
++            settled: true,
++        }
++    ));
++    assert_eq!(outcome.remaining_lines, vec!["click 100 100"]);
++    assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
++    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 0);
++}
++
++#[tokio::test]
++async fn full_screen_and_focused_app_waits_settle_and_preserve_scope() {
++    let bridge = WaitTestBridge::new(1, vec!["full_after"]);
++    let capture_pids = Arc::clone(&bridge.capture_pids);
++    let settle_calls = Arc::clone(&bridge.settle_calls);
++    let interrupts = InterruptController::new();
++
++    let full_res = execute_wait(
++        &bridge,
++        &interrupts,
++        Some(4242),
++        &WaitSpec::FullScreen {
++            timeout_ms: Some(2_000),
++        },
++        WaitDebounceConfig::default(),
++    )
++    .await;
++    assert!(matches!(
++        full_res.outcome,
++        WaitOutcome::ScreenChangedWakeup { .. }
++    ));
++    assert!(full_res.settled);
++    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
++
++    let app_res = execute_wait(
++        &bridge,
++        &interrupts,
++        Some(4242),
++        &WaitSpec::FocusedApp {
++            timeout_ms: Some(2_000),
++        },
++        WaitDebounceConfig::default(),
++    )
++    .await;
++    assert!(matches!(
++        app_res.outcome,
++        WaitOutcome::ScreenChangedWakeup { .. }
++    ));
++    assert!(app_res.settled);
++    assert_eq!(settle_calls.load(Ordering::SeqCst), 2);
++    assert_eq!(*capture_pids.lock().await, vec![None, Some(4242)]);
++}
++
++#[tokio::test]
++async fn region_wait_uses_crop_only_and_debounces_until_stable() {
++    // Baseline "a" -> wake "b" -> debounce sample "b" (stable 1) -> "b" (stable 2, done).
++    let rect = [100.0, 150.0, 400.0, 450.0];
++    let bridge = WaitTestBridge::new(1, vec!["a", "b", "b", "b"]);
++    let crop_rects = Arc::clone(&bridge.crop_rects);
++    let interrupts = InterruptController::new();
++
++    let debounce = WaitDebounceConfig {
++        settle_quiet_ms: 50,
++        max_settle_ms: 500,
++        poll_interval_ms: 10,
++        stable_samples_required: 2,
++    };
++    let result = execute_wait(
++        &bridge,
++        &interrupts,
++        Some(4242),
++        &WaitSpec::RegionChange {
++            rect,
++            timeout_ms: 2_000,
++        },
++        debounce,
++    )
++    .await;
++
++    assert!(matches!(
++        result.outcome,
++        WaitOutcome::ScreenChangedWakeup { .. }
++    ));
++    assert!(result.settled);
++    assert_eq!(result.stable_samples, 2);
++    // Every single capture during region wait + debounce stayed inside the crop rect.
++    let rects = crop_rects.lock().await;
++    assert_eq!(rects.len(), 4);
++    assert!(rects.iter().all(|r| *r == Some(rect)));
++}
++
++#[tokio::test]
++async fn region_wait_timeout_returns_structured_timeout_without_claiming_no_effect() {
++    let rect = [50.0, 50.0, 200.0, 200.0];
++    let bridge = WaitTestBridge::new(999, vec!["same"]);
++    bridge.always_timeout.store(true, Ordering::SeqCst);
++    let interrupts = InterruptController::new();
++
++    let result = execute_wait(
++        &bridge,
++        &interrupts,
++        Some(4242),
++        &WaitSpec::RegionChange {
++            rect,
++            timeout_ms: 100,
++        },
++        WaitDebounceConfig::default(),
++    )
++    .await;
++
++    assert!(matches!(result.outcome, WaitOutcome::TimedOut { .. }));
++    let fb = result.format_feedback();
++    assert!(fb.contains("timed out"));
++    assert!(!fb.contains("nothing happened"));
++}

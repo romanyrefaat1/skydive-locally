@@ -24,11 +24,7 @@ pub enum ScriptAssert {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptStmt {
     Action(Action),
-    Wait(Duration),
-    WaitDiff {
-        rect: [f64; 4],
-        timeout: Duration,
-    },
+    Wait(crate::action_verification::WaitSpec),
     ScreenshotMark,
     Check {
         capability: CheckCapability,
@@ -52,13 +48,18 @@ pub struct SkydiveScript {
     pub lines: Vec<ScriptLine>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScriptStopReason {
     Completed,
     Done,
     CheckPoint {
         capability: CheckCapability,
         expectation: String,
+    },
+    WaitBoundary {
+        spec: crate::action_verification::WaitSpec,
+        outcome: crate::action_verification::WaitOutcome,
+        settled: bool,
     },
     Watch {
         condition: String,
@@ -114,6 +115,20 @@ impl ScriptOutcome {
                     CheckCapability::Ax => "ax",
                 };
                 parts.push(format!("Checkpoint ({cap}): verify \"{expectation}\""));
+            }
+            ScriptStopReason::WaitBoundary { outcome, settled, .. } => {
+                let base = outcome.format_terse();
+                match outcome {
+                    crate::action_verification::WaitOutcome::ScreenChangedWakeup { .. }
+                        if *settled =>
+                    {
+                        parts.push(format!("{base} (settled)"));
+                    }
+                    crate::action_verification::WaitOutcome::ScreenChangedWakeup { .. } => {
+                        parts.push(format!("{base} (still changing)"));
+                    }
+                    _ => parts.push(base),
+                }
             }
             ScriptStopReason::Watch { condition } => {
                 parts.push(format!("Watching for: \"{condition}\""));
@@ -372,51 +387,82 @@ fn parse_script_line(
         return Ok(ScriptStmt::Assert(assertion));
     }
 
-    if let Some(after) = lower.strip_prefix("wait diff ") {
-        let raw_args = line["wait diff ".len()..].trim();
-        let parts: Vec<&str> = raw_args
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|t| !t.is_empty())
-            .collect();
-        if parts.len() != 4 && parts.len() != 5 {
-            return Err("wait diff expects `wait diff X1 Y1 X2 Y2 [TIMEOUT_SECONDS]`".into());
-        }
-        let coords_str = parts[..4].join(" ");
-        let rect = parse_screenshot_crop_coords(&coords_str)
-            .ok_or_else(|| "wait diff expects 4 normalized coordinates (0..1000)".to_string())?;
-        let timeout_secs = if parts.len() == 5 {
-            Some(
-                parts[4]
-                    .parse::<f64>()
-                    .map_err(|_| "wait diff timeout must be a positive number of seconds".to_string())?,
-            )
-        } else {
-            None
-        };
-        let wait_spec = crate::action_verification::WaitSpec::region_change(rect, timeout_secs)?;
-        let timeout = match wait_spec {
-            crate::action_verification::WaitSpec::RegionChange { timeout_ms, .. } => {
-                Duration::from_millis(timeout_ms)
-            }
-            _ => unreachable!(),
-        };
-        let _ = after;
-        return Ok(ScriptStmt::WaitDiff { rect, timeout });
-    }
-
     if let Some(_after) = lower.strip_prefix("wait ") {
-        let raw_duration = line["wait ".len()..].trim();
-        let seconds = raw_duration
-            .parse::<f64>()
-            .map_err(|_| "wait expects a finite duration in seconds (0.1..=2.0)".to_string())?;
-        let wait_spec = crate::action_verification::WaitSpec::fixed_secs(seconds)?;
-        let duration = match wait_spec {
-            crate::action_verification::WaitSpec::Fixed { duration_ms } => {
-                Duration::from_millis(duration_ms)
-            }
-            _ => unreachable!(),
+        let rest = line["wait ".len()..].trim();
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower == "full_screen" || rest_lower.starts_with("full_screen ") {
+            let tail = rest["full_screen".len()..].trim();
+            let timeout_secs = if tail.is_empty() {
+                None
+            } else {
+                Some(
+                    tail.parse::<f64>()
+                        .map_err(|_| "wait full_screen timeout must be a positive number of seconds".to_string())?,
+                )
+            };
+            let wait_spec = crate::action_verification::WaitSpec::full_screen(timeout_secs)?;
+            return Ok(ScriptStmt::Wait(wait_spec));
+        }
+        if rest_lower == "focused_app" || rest_lower.starts_with("focused_app ") {
+            let tail = rest["focused_app".len()..].trim();
+            let timeout_secs = if tail.is_empty() {
+                None
+            } else {
+                Some(
+                    tail.parse::<f64>()
+                        .map_err(|_| "wait focused_app timeout must be a positive number of seconds".to_string())?,
+                )
+            };
+            let wait_spec = crate::action_verification::WaitSpec::focused_app(timeout_secs)?;
+            return Ok(ScriptStmt::Wait(wait_spec));
+        }
+        // Canonical `wait region_text` (OCR text diff only) and `wait region` (with `wait diff` alias).
+        let (region_tail, text_only) = if let Some(_) = rest_lower.strip_prefix("region_text ") {
+            (Some(rest["region_text ".len()..].trim()), true)
+        } else if let Some(_) = rest_lower.strip_prefix("region ") {
+            (Some(rest["region ".len()..].trim()), false)
+        } else if let Some(_) = rest_lower.strip_prefix("diff ") {
+            (Some(rest["diff ".len()..].trim()), false)
+        } else {
+            (None, false)
         };
-        return Ok(ScriptStmt::Wait(duration));
+        if let Some(raw_args) = region_tail {
+            let parts: Vec<&str> = raw_args
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|t| !t.is_empty())
+                .collect();
+            if parts.len() != 4 && parts.len() != 5 {
+                return Err(
+                    "wait region expects `wait region X1 Y1 X2 Y2 [TIMEOUT_SECONDS]`".into(),
+                );
+            }
+            let rect: [f64; 4] = [
+                parts[0].parse::<f64>().map_err(|_| "wait region expects 4 normalized coordinates (0..1000)".to_string())?,
+                parts[1].parse::<f64>().map_err(|_| "wait region expects 4 normalized coordinates (0..1000)".to_string())?,
+                parts[2].parse::<f64>().map_err(|_| "wait region expects 4 normalized coordinates (0..1000)".to_string())?,
+                parts[3].parse::<f64>().map_err(|_| "wait region expects 4 normalized coordinates (0..1000)".to_string())?,
+            ];
+            let timeout_secs = if parts.len() == 5 {
+                Some(
+                    parts[4].parse::<f64>().map_err(|_| {
+                        "wait region timeout must be a positive number of seconds".to_string()
+                    })?,
+                )
+            } else {
+                None
+            };
+            let wait_spec = if text_only {
+                crate::action_verification::WaitSpec::region_text_change(rect, timeout_secs)?
+            } else {
+                crate::action_verification::WaitSpec::region_change(rect, timeout_secs)?
+            };
+            return Ok(ScriptStmt::Wait(wait_spec));
+        }
+        let seconds = rest
+            .parse::<f64>()
+            .map_err(|_| "wait expects a finite duration in seconds (0.1..=2.0), `full_screen`, `focused_app`, or `region X1 Y1 X2 Y2 [TIMEOUT]`".to_string())?;
+        let wait_spec = crate::action_verification::WaitSpec::fixed_secs(seconds)?;
+        return Ok(ScriptStmt::Wait(wait_spec));
     }
 
     if let Some(_after) = lower.strip_prefix("remember ") {
@@ -447,7 +493,7 @@ fn parse_script_line(
 
     match parse_ui_tars_response(line, capture, targets)? {
         UiTarsDecision::Execute(action) => Ok(ScriptStmt::Action(action)),
-        UiTarsDecision::Wait(duration) => Ok(ScriptStmt::Wait(duration)),
+        UiTarsDecision::Wait(duration) => Ok(ScriptStmt::Wait(crate::action_verification::WaitSpec::Fixed { duration_ms: duration.as_millis() as u64 })),
         UiTarsDecision::Finished(_) if command.eq_ignore_ascii_case("done") => Ok(ScriptStmt::Done),
         UiTarsDecision::Finished(_) => Err(format!(
             "`{command}` is a one-shot decision and cannot appear inside a script"
@@ -673,7 +719,7 @@ fn format_ax_delta(
     }
 }
 
-fn build_verification_rule_input(
+pub(crate) fn build_verification_rule_input(
     action: &Action,
     before_snapshot: Option<&UiSnapshot>,
     has_marked_frame: bool,
@@ -816,85 +862,34 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     remaining_lines: remaining(idx + 1),
                 };
             }
-            ScriptStmt::Wait(duration) => {
-                tokio::time::sleep(*duration).await;
-                completed_steps.push(item.raw.clone());
-            }
-            ScriptStmt::WaitDiff { rect, timeout } => {
+            ScriptStmt::Wait(spec) => {
                 let target_pid = exec.cache().current().map(|snap| snap.pid);
-                let baseline = exec
-                    .bridge()
-                    .capture_ocr_for_pid_with_image_timeout(true, target_pid, Duration::from_secs(2))
-                    .await
-                    .ok();
-                let Some(baseline_frame) = baseline else {
-                    println!("[WaitDiff] could not capture baseline frame; continuing");
-                    completed_steps.push(format!("{} (no baseline frame)", item.raw));
-                    continue;
+                let wait_result = crate::wait_coordinator::execute_wait(
+                    exec.bridge(),
+                    exec.interrupts(),
+                    target_pid,
+                    spec,
+                    crate::wait_coordinator::WaitDebounceConfig::default(),
+                )
+                .await;
+                if let Some(fresh) = wait_result.fresh_capture.clone() {
+                    if let Some(slot) = marked_frame.as_mut() {
+                        **slot = Some(fresh);
+                    }
+                }
+                completed_steps.push(format!("{} ({})", item.raw, wait_result.format_feedback()));
+                // Every wait is a planning boundary: stop the script and return to the planner
+                // so no subsequent line executes against state that changed while waiting.
+                return ScriptOutcome {
+                    completed_steps,
+                    stop_reason: ScriptStopReason::WaitBoundary {
+                        spec: wait_result.spec,
+                        outcome: wait_result.outcome,
+                        settled: wait_result.settled,
+                    },
+                    stopped_at_line: Some(item.line_number),
+                    remaining_lines: remaining(idx + 1),
                 };
-                println!(
-                    "[WaitDiff] waiting up to {:.0}s for region [{:.0},{:.0},{:.0},{:.0}] to change",
-                    timeout.as_secs_f64(),
-                    rect[0],
-                    rect[1],
-                    rect[2],
-                    rect[3]
-                );
-                let started = std::time::Instant::now();
-                let mut changed = false;
-                while started.elapsed() < *timeout {
-                    let wait_ms = timeout
-                        .saturating_sub(started.elapsed())
-                        .as_millis()
-                        .clamp(100, 2_000) as u64;
-                    tokio::select! {
-                        _ = exec.bridge().wait_for_screen_change(wait_ms) => {}
-                        reason = exec.interrupts().wait_for_think_interrupt() => {
-                            return ScriptOutcome {
-                                completed_steps,
-                                stop_reason: ScriptStopReason::Interrupted { reason: reason.to_string() },
-                                stopped_at_line: Some(item.line_number),
-                                remaining_lines: remaining(idx),
-                            };
-                        }
-                    }
-                    if let Ok(after) = exec
-                        .bridge()
-                        .capture_ocr_for_pid_with_image_timeout(true, target_pid, Duration::from_secs(2))
-                        .await
-                    {
-                        if crate::loop_runner::region_pixels_changed(&baseline_frame, &after, *rect)
-                            == Some(true)
-                        {
-                            changed = true;
-                            println!(
-                                "[WaitDiff] region [{:.0},{:.0},{:.0},{:.0}] changed after {}ms",
-                                rect[0],
-                                rect[1],
-                                rect[2],
-                                rect[3],
-                                started.elapsed().as_millis()
-                            );
-                            if let Some(slot) = marked_frame.as_mut() {
-                                **slot = Some(after);
-                            }
-                            break;
-                        }
-                    }
-                }
-                if changed {
-                    completed_steps.push(item.raw.clone());
-                } else {
-                    println!(
-                        "[WaitDiff] timed out after {:.0}s with no change in region [{:.0},{:.0},{:.0},{:.0}]",
-                        timeout.as_secs_f64(),
-                        rect[0],
-                        rect[1],
-                        rect[2],
-                        rect[3]
-                    );
-                    completed_steps.push(format!("{} (timeout: no change)", item.raw));
-                }
             }
             ScriptStmt::ScreenshotMark => {
                 if let Some(slot) = marked_frame.as_deref_mut() {
@@ -1263,6 +1258,9 @@ pub async fn run_script_with_mark<B: NativeBridge>(
                     let allow_continue = matches!(
                         action_outcome.verification,
                         crate::action_verification::ActionVerificationStatus::Confirmed
+                            | crate::action_verification::ActionVerificationStatus::EffectObserved
+                            | crate::action_verification::ActionVerificationStatus::NotObserved
+                            | crate::action_verification::ActionVerificationStatus::Indeterminate
                             | crate::action_verification::ActionVerificationStatus::Unavailable
                             | crate::action_verification::ActionVerificationStatus::NotApplicable
                     ) || (action.action == ActionType::TypeText

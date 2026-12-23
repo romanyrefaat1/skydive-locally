@@ -248,6 +248,8 @@ fn resolver_input_reuses_existing_action_and_ui_element_types() {
         focused: false,
         actions: vec!["AXPress".into()],
         parent_context: Some("form".into()),
+        is_checked: None,
+        is_selected: None,
     };
     let snap = UiSnapshot {
         timestamp_ms: 999,
@@ -490,7 +492,7 @@ fn wait_contracts_validate_bounds_and_distinguish_timeout_from_interruption() {
     let parsed_wait = parse_script("wait 0.5", &capture, &[]).unwrap();
     assert!(matches!(
         parsed_wait.lines[0].stmt,
-        ScriptStmt::Wait(d) if d == Duration::from_millis(500)
+        ScriptStmt::Wait(WaitSpec::Fixed { duration_ms }) if duration_ms == 500
     ));
     assert!(parse_script("wait 5", &capture, &[]).is_err());
     assert!(parse_script("wait diff 10 10 200 200 121", &capture, &[]).is_err());
@@ -498,7 +500,7 @@ fn wait_contracts_validate_bounds_and_distinguish_timeout_from_interruption() {
     let parsed_diff = parse_script("wait diff 10 10 200 200", &capture, &[]).unwrap();
     assert!(matches!(
         parsed_diff.lines[0].stmt,
-        ScriptStmt::WaitDiff { timeout, .. } if timeout == Duration::from_secs(30)
+        ScriptStmt::Wait(WaitSpec::RegionChange { timeout_ms, .. }) if timeout_ms == 30_000
     ));
 
     // Distinct wait outcomes.

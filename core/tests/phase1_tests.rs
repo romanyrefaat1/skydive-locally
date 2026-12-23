@@ -31,6 +31,8 @@ fn sample_element(id: &str, role: &str, value: Option<&str>, x: f64) -> UiElemen
         focused: false,
         actions: vec!["AXPress".to_string()],
         parent_context: None,
+        is_checked: None,
+        is_selected: None,
     }
 }
 

@@ -6,7 +6,9 @@ use crate::schema::{
     VisionCapture,
 };
 use crate::state::StateCache;
+use crate::action_verification::{ActionVerificationStatus, DispatchStatus};
 use crate::trace::TimingSpan;
+use crate::verification_resolver::{evaluate_contract, resolve_contract};
 use std::time::Instant;
 
 fn text_input_role_rank(role: &str) -> u8 {
@@ -696,7 +698,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
         // 7. Deterministic postcondition verification + general UI diff via refreshed AX snapshot.
         let verify_start = Instant::now();
-        let (verified, verify_err, diff_summary) = {
+        let check = {
             let _timing = TimingSpan::start(
                 None,
                 "action.verify_postconditions",
@@ -705,6 +707,9 @@ impl<B: NativeBridge> AgentExecutor<B> {
             self.verify_postconditions(&action, before_snap.as_ref(), screen_generation_before)
                 .await
         };
+        let verified = check.verified;
+        let verify_err = check.error;
+        let diff_summary = check.diff_summary;
         let verification_ms = verify_start.elapsed().as_millis() as u64;
         let mut open_url_status: Option<String> = None;
         if action.action == ActionType::OpenUrl {
@@ -772,7 +777,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
 
         ActionResult {
             action_id: action.id,
-            success: verified,
+            success: check.success,
             verified,
             execution_ms,
             verification_ms,
@@ -816,7 +821,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
         action: &Action,
         before_snap: Option<&UiSnapshot>,
         screen_generation_before: Option<u64>,
-    ) -> (bool, Option<String>, Option<String>) {
+    ) -> PostconditionCheck {
         let is_click_or_drag = matches!(
             action.action,
             ActionType::PressElement | ActionType::MouseClick | ActionType::MouseDrag
@@ -865,9 +870,8 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             }
             if let Err(e) = self.refresh_state(true).await {
-                return (
-                    false,
-                    Some(format!("Verification refresh failed: {e}")),
+                return PostconditionCheck::failed(
+                    format!("Verification refresh failed: {e}"),
                     None,
                 );
             }
@@ -875,7 +879,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                 if let Some(snap) = self.cache.current() {
                     if matches_expected(snap, action).is_ok() {
                         let diff = summarize_ui_diff(before_snap, Some(snap));
-                        return (true, None, diff);
+                        return PostconditionCheck::verified(diff);
                     }
                 }
             }
@@ -917,7 +921,7 @@ impl<B: NativeBridge> AgentExecutor<B> {
                         Some(summary) => format!("{summary}; {label}"),
                         None => format!("Effect: {label}"),
                     };
-                    return (true, None, Some(effect));
+                    return PostconditionCheck::verified(Some(effect));
                 }
             }
         }
@@ -926,46 +930,135 @@ impl<B: NativeBridge> AgentExecutor<B> {
             Some(snap) => {
                 let diff = summarize_ui_diff(before_snap, Some(snap));
                 if !needs_explicit {
-                    if is_click_or_drag && screen_generation_before.is_some() {
+                    if is_click_or_drag {
                         let ax_changed = diff
                             .as_deref()
                             .is_some_and(|value| !value.contains("no AX state change detected"));
-                        if visual_change_detected {
-                            let visual_effect = Some(match diff.as_deref() {
-                                Some(value) if !ax_changed => {
-                                    format!("{value}; visual screen change detected")
-                                }
-                                Some(value) => format!("{value}; visual screen change detected"),
-                                None => "Effect: visual screen change detected".to_string(),
-                            });
-                            (true, None, visual_effect)
-                        } else if ax_changed {
-                            (true, None, diff)
+                        let rule_input = crate::script::build_verification_rule_input(
+                            action,
+                            before_snap,
+                            false,
+                        );
+                        let decision = resolve_contract(&rule_input);
+                        let visual_obs = if screen_generation_before.is_some() {
+                            Some(visual_change_detected)
                         } else {
-                            (
-                                false,
-                                Some("No accessibility or visual screen change detected after pointer action".into()),
+                            None
+                        };
+                        if let Some(contract) = decision.contract {
+                            let outcome = evaluate_contract(
+                                &contract,
+                                DispatchStatus::Accepted,
+                                0,
+                                0,
+                                Some(snap),
+                                visual_obs,
+                            );
+                            match outcome.verification {
+                                ActionVerificationStatus::Confirmed => {
+                                    PostconditionCheck::verified(diff)
+                                }
+                                ActionVerificationStatus::EffectObserved => {
+                                    PostconditionCheck::verified(Some(append_verification_note(
+                                        diff,
+                                        "visual effect observed",
+                                    )))
+                                }
+                                ActionVerificationStatus::NotObserved => {
+                                    PostconditionCheck::accepted_unverified(Some(
+                                        append_verification_note(
+                                            diff,
+                                            "no post-action change observed yet",
+                                        ),
+                                    ))
+                                }
+                                ActionVerificationStatus::Indeterminate
+                                | ActionVerificationStatus::Unavailable
+                                | ActionVerificationStatus::NotApplicable => {
+                                    PostconditionCheck::accepted_unverified(Some(
+                                        append_verification_note(
+                                            diff,
+                                            "effect could not be confirmed from AX alone",
+                                        ),
+                                    ))
+                                }
+                            }
+                        } else if visual_change_detected {
+                            PostconditionCheck::verified(Some(append_verification_note(
                                 diff,
-                            )
+                                "visual effect observed",
+                            )))
+                        } else if ax_changed {
+                            PostconditionCheck::verified(diff)
+                        } else {
+                            PostconditionCheck::accepted_unverified(Some(
+                                append_verification_note(
+                                    diff,
+                                    "no AX change observed",
+                                ),
+                            ))
                         }
                     } else {
-                        (true, None, diff)
+                        PostconditionCheck::verified(diff)
                     }
                 } else {
                     match matches_expected(snap, action) {
-                        Ok(()) => (true, None, diff),
-                        Err(reason) => {
-                            (false, Some(format!("Postcondition failed: {reason}")), diff)
-                        }
+                        Ok(()) => PostconditionCheck::verified(diff),
+                        Err(reason) => PostconditionCheck::failed(
+                            format!("Postcondition failed: {reason}"),
+                            diff,
+                        ),
                     }
                 }
             }
-            None => (
-                false,
-                Some("No UI snapshot available for verification".into()),
+            None => PostconditionCheck::failed(
+                "No UI snapshot available for verification".into(),
                 None,
             ),
         }
+    }
+}
+
+struct PostconditionCheck {
+    success: bool,
+    verified: bool,
+    error: Option<String>,
+    diff_summary: Option<String>,
+}
+
+impl PostconditionCheck {
+    fn verified(diff_summary: Option<String>) -> Self {
+        Self {
+            success: true,
+            verified: true,
+            error: None,
+            diff_summary,
+        }
+    }
+
+    fn accepted_unverified(diff_summary: Option<String>) -> Self {
+        Self {
+            success: true,
+            verified: false,
+            error: None,
+            diff_summary,
+        }
+    }
+
+    fn failed(error: String, diff_summary: Option<String>) -> Self {
+        Self {
+            success: false,
+            verified: false,
+            error: Some(error),
+            diff_summary,
+        }
+    }
+}
+
+fn append_verification_note(diff: Option<String>, note: &str) -> String {
+    match diff {
+        Some(value) if !value.trim().is_empty() => format!("{value}; {note}"),
+        _ => format!("Effect: {note}"),
     }
 }
 
@@ -1193,6 +1286,8 @@ mod text_input_tests {
             focused,
             actions: vec![],
             parent_context: Some("webpage".into()),
+            is_checked: None,
+            is_selected: None,
         }
     }
 

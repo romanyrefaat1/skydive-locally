@@ -77,6 +77,8 @@ impl NativeBridge for MockTextEditBridge {
                     focused: true,
                     actions: vec!["AXConfirm".to_string()],
                     parent_context: None,
+                    is_checked: None,
+                    is_selected: None,
                 }]
             } else {
                 vec![]

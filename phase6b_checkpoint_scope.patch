@@ -1,0 +1,193 @@
+diff --git a/core/src/loop_runner.rs b/core/src/loop_runner.rs
+index f733ac8..f6a9010 100644
+--- a/core/src/loop_runner.rs
++++ b/core/src/loop_runner.rs
+@@ -412,6 +412,8 @@ async fn run_task_loop_inner<
+     let mut last_seen_capture: Option<crate::schema::VisionCapture> = None;
+     let mut pending_screenshot_request: Option<String> = None;
+     let mut active_crop_rect: Option<[f64; 4]> = None;
++    let mut scope_manager = crate::observation_scope::ObservationScopeManager::new();
++    let mut unverified_action_ledger: Vec<String> = Vec::new();
+     let mut pending_writing_job: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+     let mut pending_writing_ready = false;
+     let initial_bundle_id = exec
+@@ -1075,8 +1077,39 @@ async fn run_task_loop_inner<
+                             ));
+                         }
+                     }
+-                    if capture.image_base64.is_some() && capture_crop_rect.is_none() {
+-                        last_seen_capture = Some(capture.clone());
++                    if capture.image_base64.is_some() {
++                        if capture_crop_rect.is_none() {
++                            last_seen_capture = Some(capture.clone());
++                        }
++                        if let Some(snap) = exec.cache().current() {
++                            let win = crate::action_verification::WindowIdentity::from(snap);
++                            let scope = if let Some(rect) = capture_crop_rect.or(turn_crop_rect) {
++                                crate::observation_scope::ObservationScope::region(
++                                    format!("turn_{next_turn}_region"),
++                                    Some(win.clone()),
++                                    rect,
++                                    0.0,
++                                    snap.timestamp_ms,
++                                    None,
++                                )
++                                .unwrap_or_else(|_| {
++                                    crate::observation_scope::ObservationScope::focused_app(
++                                        format!("turn_{next_turn}_focused"),
++                                        win,
++                                        snap.timestamp_ms,
++                                        None,
++                                    )
++                                })
++                            } else {
++                                crate::observation_scope::ObservationScope::focused_app(
++                                    format!("turn_{next_turn}_focused"),
++                                    win,
++                                    snap.timestamp_ms,
++                                    None,
++                                )
++                            };
++                            scope_manager.record(scope);
++                        }
+                     }
+                 }
+                 active_crop_rect = turn_crop_rect;
+@@ -1945,6 +1978,17 @@ async fn run_task_loop_inner<
+                     .count();
+                 ui_actions_taken += completed_ui_actions;
+                 actions_since_visual_checkpoint += completed_ui_actions;
++                for step_feedback in &outcome.completed_steps {
++                    if step_feedback.contains("(result unclear)")
++                        || step_feedback.contains("(no change observed)")
++                        || step_feedback.contains("(unverified)")
++                    {
++                        if unverified_action_ledger.len() >= 8 {
++                            unverified_action_ledger.remove(0);
++                        }
++                        unverified_action_ledger.push(step_feedback.clone());
++                    }
++                }
+                 if completed_ui_actions > 0 {
+                     visual_checkpoints_taken = 0;
+                     consecutive_visual_checkpoints_no_progress = 0;
+@@ -2244,8 +2288,21 @@ async fn run_task_loop_inner<
+                             visual_checkpoints_taken += 1;
+                             actions_since_visual_checkpoint = 0;
+                             force_visual_next_turn = true;
++                            if let Some(snap) = exec.cache().current() {
++                                let win = crate::action_verification::WindowIdentity::from(snap);
++                                scope_manager.invalidate_if_stale(Some(&win), None);
++                            }
++                            let active_scope = scope_manager.active().map(|s| s.capture_mode());
++                            let ledger_note = format_checkpoint_ledger_summary(
++                                &unverified_action_ledger,
++                                active_scope,
++                            );
++                            unverified_action_ledger.clear();
++                            let suffix = ledger_note
++                                .map(|n| format!(" {n}"))
++                                .unwrap_or_default();
+                             last_error = Some(format!(
+-                                "{feedback} | CHECKPOINT REQUIRED: {max_actions_without_visual_checkpoint}+ actions ran without visual verification. Inspect the fresh screenshot before continuing; do not redraw items already visible."
++                                "{feedback} | CHECKPOINT REQUIRED: {max_actions_without_visual_checkpoint}+ actions ran without visual verification. Inspect the fresh screenshot before continuing; do not redraw items already visible.{suffix}"
+                             ));
+                             continue;
+                         }
+@@ -5284,3 +5341,21 @@ mod tree_search_context_tests {
+         assert!(prompt.len() <= 7_200);
+     }
+ }
++
++/// Formats a terse, jargon-free checkpoint addendum listing unverified/unresolved
++/// actions accumulated since the last visual checkpoint and the active scope mode.
++pub fn format_checkpoint_ledger_summary(
++    unresolved: &[String],
++    active_scope: Option<&str>,
++) -> Option<String> {
++    if unresolved.is_empty() {
++        return None;
++    }
++    let scope_part = active_scope
++        .map(|s| format!(" [scope: {s}]"))
++        .unwrap_or_default();
++    Some(format!(
++        "Unconfirmed steps to check in screenshot{scope_part}: {}",
++        unresolved.join("; ")
++    ))
++}
+diff --git a/skydive-locally-back-to-working/core/tests/phase6b_checkpoint_scope.rs b/core/tests/phase6b_checkpoint_scope.rs
+new file mode 100644
+index 0000000..63dd70d
+--- /dev/null
++++ b/core/tests/phase6b_checkpoint_scope.rs
+@@ -0,0 +1,69 @@
++//! Phase 6B tests: checkpoint ledger formatting and ObservationScopeManager invalidation.
++
++use agent_core::action_verification::WindowIdentity;
++use agent_core::loop_runner::format_checkpoint_ledger_summary;
++use agent_core::observation_scope::{ObservationScope, ObservationScopeManager};
++use agent_core::schema::Rect;
++
++fn win(pid: i32, width: f64, height: f64) -> WindowIdentity {
++    WindowIdentity {
++        app_name: "Demo".into(),
++        bundle_id: "com.example.demo".into(),
++        pid,
++        window_title: Some("Canvas".into()),
++        window_bounds: Some(Rect {
++            x: 0.0,
++            y: 0.0,
++            width,
++            height,
++        }),
++    }
++}
++
++#[test]
++fn checkpoint_ledger_summary_is_empty_when_all_steps_confirmed() {
++    assert_eq!(
++        format_checkpoint_ledger_summary(&[], Some("focused_app")),
++        None
++    );
++}
++
++#[test]
++fn checkpoint_ledger_summary_is_terse_and_hides_enum_jargon() {
++    let unresolved = vec![
++        "drag 300 300 500 500 (no change observed)".to_string(),
++        "press ax_1 (result unclear)".to_string(),
++    ];
++    let text = format_checkpoint_ledger_summary(&unresolved, Some("region"))
++        .expect("expected summary for unresolved steps");
++    assert!(text.contains("drag 300 300 500 500"));
++    assert!(text.contains("press ax_1"));
++    assert!(text.contains("[scope: region]"));
++    assert!(!text.contains("ActionVerificationStatus"));
++    assert!(!text.contains("Indeterminate"));
++    assert!(!text.contains("Unavailable"));
++}
++
++#[test]
++fn scope_manager_reuses_valid_scope_and_invalidates_on_resize_or_pid_change() {
++    let mut mgr = ObservationScopeManager::new();
++    let w1 = win(100, 1000.0, 800.0);
++    let scope = ObservationScope::region("r1", Some(w1.clone()), [100.0, 100.0, 500.0, 500.0], 0.0, 10, Some(3))
++        .expect("valid region scope");
++    mgr.record(scope);
++
++    assert!(mgr.reusable_for(Some(&w1), Some(3)).is_some());
++    assert!(!mgr.invalidate_if_stale(Some(&w1), Some(3)));
++
++    // Window resize invalidates cached scope.
++    let resized = win(100, 1200.0, 800.0);
++    assert!(mgr.invalidate_if_stale(Some(&resized), Some(3)));
++    assert!(mgr.active().is_none());
++
++    // PID change invalidates cached scope.
++    let scope2 = ObservationScope::focused_app("f2", w1.clone(), 20, Some(4));
++    mgr.record(scope2);
++    let other_app = win(200, 1000.0, 800.0);
++    assert!(mgr.invalidate_if_stale(Some(&other_app), Some(4)));
++    assert!(mgr.active().is_none());
++}

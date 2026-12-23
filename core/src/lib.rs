@@ -1,4 +1,5 @@
 pub mod action_verification;
+pub mod observation_scope;
 pub mod bridge;
 pub mod command_spec;
 pub mod executor;
@@ -18,4 +19,5 @@ pub mod state;
 pub mod trace;
 pub mod ui_tars;
 pub mod verification_resolver;
+pub mod wait_coordinator;
 pub mod voice;

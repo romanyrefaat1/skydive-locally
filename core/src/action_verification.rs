@@ -145,6 +145,10 @@ pub struct AccessibilityCapabilities {
     pub focused: bool,
     #[serde(default)]
     pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
 }
 
 impl From<&UiElement> for AccessibilityCapabilities {
@@ -160,6 +164,8 @@ impl From<&UiElement> for AccessibilityCapabilities {
             enabled: el.enabled,
             focused: el.focused,
             actions: el.actions.clone(),
+            is_checked: el.is_checked,
+            is_selected: el.is_selected,
         }
     }
 }
@@ -430,7 +436,10 @@ pub const REGION_WAIT_MAX_SECS: f64 = 120.0;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WaitSpec {
     Fixed { duration_ms: u64 },
+    FullScreen { timeout_ms: Option<u64> },
+    FocusedApp { timeout_ms: Option<u64> },
     RegionChange { rect: [f64; 4], timeout_ms: u64 },
+    RegionTextChange { rect: [f64; 4], timeout_ms: u64 },
 }
 
 impl WaitSpec {
@@ -446,6 +455,13 @@ impl WaitSpec {
         Ok(Self::Fixed {
             duration_ms: (seconds * 1000.0).round() as u64,
         })
+    }
+
+    pub fn region_text_change(rect: [f64; 4], timeout_secs: Option<f64>) -> Result<Self, String> {
+        let Self::RegionChange { rect, timeout_ms } = Self::region_change(rect, timeout_secs)? else {
+            unreachable!()
+        };
+        Ok(Self::RegionTextChange { rect, timeout_ms })
     }
 
     pub fn region_change(rect: [f64; 4], timeout_secs: Option<f64>) -> Result<Self, String> {
@@ -478,6 +494,16 @@ impl WaitSpec {
         })
     }
 
+    pub fn full_screen(timeout_secs: Option<f64>) -> Result<Self, String> {
+        let timeout_ms = parse_optional_event_timeout_ms("wait full_screen", timeout_secs)?;
+        Ok(Self::FullScreen { timeout_ms })
+    }
+
+    pub fn focused_app(timeout_secs: Option<f64>) -> Result<Self, String> {
+        let timeout_ms = parse_optional_event_timeout_ms("wait focused_app", timeout_secs)?;
+        Ok(Self::FocusedApp { timeout_ms })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match *self {
             Self::Fixed { duration_ms } => {
@@ -490,11 +516,50 @@ impl WaitSpec {
                 }
                 Ok(())
             }
+            Self::FullScreen { timeout_ms } => {
+                parse_optional_event_timeout_ms(
+                    "wait full_screen",
+                    timeout_ms.map(|ms| ms as f64 / 1000.0),
+                )
+                .map(|_| ())
+            }
+            Self::FocusedApp { timeout_ms } => {
+                parse_optional_event_timeout_ms(
+                    "wait focused_app",
+                    timeout_ms.map(|ms| ms as f64 / 1000.0),
+                )
+                .map(|_| ())
+            }
             Self::RegionChange { rect, timeout_ms } => {
                 Self::region_change(rect, Some(timeout_ms as f64 / 1000.0)).map(|_| ())
             }
+            Self::RegionTextChange { rect, timeout_ms } => {
+                Self::region_text_change(rect, Some(timeout_ms as f64 / 1000.0)).map(|_| ())
+            }
         }
     }
+
+    pub fn is_event_driven(&self) -> bool {
+        !matches!(self, Self::Fixed { .. })
+    }
+}
+
+fn parse_optional_event_timeout_ms(
+    label: &str,
+    timeout_secs: Option<f64>,
+) -> Result<Option<u64>, String> {
+    let Some(secs) = timeout_secs else {
+        return Ok(None);
+    };
+    if !secs.is_finite() {
+        return Err(format!("{label} timeout must be a finite number of seconds"));
+    }
+    if !(REGION_WAIT_MIN_SECS..=REGION_WAIT_MAX_SECS).contains(&secs) {
+        return Err(format!(
+            "{label} timeout {secs} must be between {REGION_WAIT_MIN_SECS} and {REGION_WAIT_MAX_SECS} seconds"
+        ));
+    }
+    Ok(Some((secs * 1000.0).round() as u64))
 }
 
 /// Typed wait result distinguishing wake-up, timeout, and interruption.
@@ -519,5 +584,20 @@ impl WaitOutcome {
 
     pub fn is_interrupted(&self) -> bool {
         matches!(self, Self::Interrupted { .. })
+    }
+
+    pub fn format_terse(&self) -> String {
+        match self {
+            Self::Completed { elapsed_ms } => format!("waited {elapsed_ms}ms"),
+            Self::ScreenChangedWakeup { elapsed_ms } => {
+                format!("screen changed after {elapsed_ms}ms")
+            }
+            Self::TimedOut { elapsed_ms } => {
+                format!("wait timed out after {elapsed_ms}ms (no wake-up signal observed)")
+            }
+            Self::Interrupted { elapsed_ms, reason } => {
+                format!("wait interrupted after {elapsed_ms}ms: {reason}")
+            }
+        }
     }
 }

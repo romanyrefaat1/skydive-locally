@@ -102,6 +102,8 @@ impl NativeBridge for MockBridge {
                     focused: false,
                     actions: vec!["AXPress".into()],
                     parent_context: None,
+                    is_checked: None,
+                    is_selected: None,
                 }];
                 return Ok(Some("https://example.com".into()));
             }
@@ -179,6 +181,8 @@ fn trace_redacts_secure_fields_and_credentials() {
             focused: true,
             actions: vec![],
             parent_context: None,
+            is_checked: None,
+            is_selected: None,
         }],
         from_notification: true,
         visible_windows: vec![],
@@ -234,6 +238,8 @@ async fn task_loop_executes_verifies_and_completes() {
             focused: true,
             actions: vec!["AXConfirm".into()],
             parent_context: None,
+            is_checked: None,
+            is_selected: None,
         }],
         from_notification: true,
         visible_windows: vec![],
@@ -301,6 +307,8 @@ async fn executor_normalizes_pressable_element_clicks_and_rejects_stale_ids() {
         focused: false,
         actions: vec!["AXPress".into()],
         parent_context: None,
+        is_checked: None,
+        is_selected: None,
     };
     let snapshot = UiSnapshot {
         timestamp_ms: 1,

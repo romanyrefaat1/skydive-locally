@@ -50,6 +50,12 @@ pub struct UiElement {
     /// Nearest meaningful semantic parent/landmark (e.g. "toolbar", "sidebar", "webpage > search").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_context: Option<String>,
+    /// Optional binary checked state exposed by checkbox/switch/radio/toggle AX roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_checked: Option<bool>,
+    /// Optional selection state exposed by `kAXSelectedAttribute` (tabs, rows, radios, toolbar buttons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
 }
 
 /// Summary of another visible on-screen window (e.g. tiled beside the focused app).

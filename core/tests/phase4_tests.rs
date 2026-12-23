@@ -31,6 +31,8 @@ fn make_el(role: &str, title: Option<&str>) -> UiElement {
         focused: false,
         actions: vec![],
         parent_context: None,
+        is_checked: None,
+        is_selected: None,
     }
 }
 
